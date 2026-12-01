@@ -1,0 +1,4 @@
+# Same compiler as the subtensor release we build against (see its rust-toolchain.toml).
+[toolchain]
+channel = "1.89"
+profile = "minimal"
