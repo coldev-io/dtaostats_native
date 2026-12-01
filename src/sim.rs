@@ -270,3 +270,57 @@ pub fn forecast(base: &Trajectory, miners: &Trajectory) -> Forecast {
     out
 }
 
+/// Time the phases of `blocks` simulated blocks, committing every `chunk` blocks.
+pub fn bench(mut ext: Ext, blocks: u32, chunk: u32) {
+    use std::time::Duration;
+    let (mut init, mut apply, mut fin, mut commit) =
+        (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+    let mut parent = ext.header.clone();
+    let mut done = 0;
+    let mut slowest = (Duration::ZERO, 0u32);
+    while done < blocks {
+        let steps = chunk.min(blocks - done);
+        parent = ext.execute_with(|| {
+            let mut header = parent.clone();
+            for _ in 0..steps {
+                let t0 = Instant::now();
+                let slot = u64::from(pallet_aura::CurrentSlot::<Runtime>::get()) + 1;
+                let digest = Digest {
+                    logs: vec![DigestItem::PreRuntime(AURA_ENGINE_ID, Slot::from(slot).encode())],
+                };
+                let h = Header::new(
+                    header.number + 1,
+                    Default::default(),
+                    Default::default(),
+                    header.hash(),
+                    digest,
+                );
+                Executive::initialize_block(&h);
+                let t1 = Instant::now();
+                let xt = UncheckedExtrinsic::new_bare(RuntimeCall::Timestamp(
+                    pallet_timestamp::Call::set { now: slot * SLOT_MS },
+                ));
+                let _ = Executive::apply_extrinsic(xt);
+                let t2 = Instant::now();
+                header = Executive::finalize_block();
+                let t3 = Instant::now();
+                init += t1 - t0;
+                apply += t2 - t1;
+                fin += t3 - t2;
+                if t3 - t0 > slowest.0 {
+                    slowest = (t3 - t0, header.number);
+                }
+            }
+            header
+        });
+        let t = Instant::now();
+        ext.commit_all().expect("in-memory commit cannot fail");
+        commit += t.elapsed();
+        done += steps;
+    }
+    let per = |d: Duration| d.as_secs_f64() * 1e3 / blocks as f64;
+    log::info!(
+        "{blocks} blocks, chunk {chunk}: per block init {:.2} ms, timestamp {:.2} ms, finalize {:.2} ms, commit {:.2} ms; slowest block #{} {:.0} ms",
+        per(init), per(apply), per(fin), per(commit), slowest.1, slowest.0.as_secs_f64() * 1e3
+    );
+}

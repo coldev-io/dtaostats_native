@@ -28,6 +28,16 @@ enum Cmd {
         #[command(flatten)]
         state: chain::StateArgs,
     },
+    /// Time the phases of simulated blocks.
+    Bench {
+        #[command(flatten)]
+        state: chain::StateArgs,
+        #[arg(long, default_value_t = 720)]
+        blocks: u32,
+        /// Commit the overlay to the backend every this many blocks.
+        #[arg(long, default_value_t = 1)]
+        chunk: u32,
+    },
     /// Compute dtaostats once and write the JSON.
     Report {
         #[command(flatten)]
@@ -65,6 +75,10 @@ async fn run(cmd: Cmd) -> Result<(), String> {
         Cmd::Stats { state } => {
             let (mut ext, _) = chain::load(&state).await?;
             ext.execute_with(report::print_storage_stats);
+        }
+        Cmd::Bench { state, blocks, chunk } => {
+            let (ext, _) = chain::load(&state).await?;
+            sim::bench(ext, blocks, chunk);
         }
         Cmd::Report { state, days, out } => {
             let t = Instant::now();
