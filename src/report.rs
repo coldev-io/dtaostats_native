@@ -6,7 +6,7 @@ use frame_support::traits::StorageInfoTrait;
 use node_subtensor_runtime::AllPalletsWithSystem;
 use serde_json::{Map, Value, json};
 
-use crate::metrics::Snapshot;
+use crate::{metrics::Snapshot, sim::Forecast};
 
 /// JSON number, or null for NaN/inf (JSON has no representation for those).
 fn num(v: f64) -> Value {
@@ -20,7 +20,7 @@ fn ratio(a: f64, b: f64) -> f64 {
 /// The document served as dtaostats.json: `time`, `block`, then one `snNN` object per
 /// subnet. The first 15 keys are those of the original site, same names and units;
 /// the rest are additions a frontend may ignore.
-pub fn dtaostats_json(s: &Snapshot) -> Value {
+pub fn dtaostats_json(s: &Snapshot, forecast: Option<&Forecast>) -> Value {
     let mut doc = Map::new();
     doc.insert("time".into(), json!(s.time));
     doc.insert("block".into(), json!(s.block));
@@ -43,7 +43,8 @@ pub fn dtaostats_json(s: &Snapshot) -> Value {
         put("tao_dereg_excess", num(n.tao_dereg_excess));
         put("liq_price", num(ratio(n.tao_in, n.dereg_base)));
         put("root_prop", num(n.root_prop));
-        put("yield_4wpct", Value::Null); // needs the forward simulation
+        let f = forecast.and_then(|f| f.subnets.get(&n.netuid));
+        put("yield_4wpct", f.map_or(Value::Null, |f| num(100.0 * f.est_yield_4w)));
         put("burnpct", num(n.burn_fraction()));
         // --- additions ---
         put("registered_at", json!(n.registered_at));
@@ -64,6 +65,16 @@ pub fn dtaostats_json(s: &Snapshot) -> Value {
                     .collect::<Map<_, _>>()
             ),
         );
+        if let Some(f) = f {
+            for (day, y) in &f.yield_pct {
+                put(&format!("yield_{day}d"), num(*y));
+            }
+            for (day, d) in &f.price_drop_pct {
+                put(&format!("price_drop_{day}d"), num(*d));
+            }
+            put("net_yield_per_4week", num(100.0 * f.net_yield_4w));
+            put("est_yield_per_4week", num(100.0 * f.est_yield_4w));
+        }
         doc.insert(format!("sn{}", n.netuid), Value::Object(o));
     }
     Value::Object(doc)

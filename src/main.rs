@@ -3,6 +3,7 @@
 mod chain;
 mod metrics;
 mod report;
+mod sim;
 
 use std::{path::PathBuf, time::Instant};
 
@@ -31,6 +32,9 @@ enum Cmd {
     Report {
         #[command(flatten)]
         state: chain::StateArgs,
+        /// Days to simulate forward (0: current metrics only).
+        #[arg(long, default_value_t = 28)]
+        days: u32,
         /// Output file ("-" for stdout).
         #[arg(long, default_value = "dtaostats.json")]
         out: PathBuf,
@@ -62,15 +66,35 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             let (mut ext, _) = chain::load(&state).await?;
             ext.execute_with(report::print_storage_stats);
         }
-        Cmd::Report { state, out } => {
+        Cmd::Report { state, days, out } => {
             let t = Instant::now();
-            let (mut ext, _) = chain::load(&state).await?;
+            let (mut ext, snapshot_file) = chain::load(&state).await?;
             log::info!("block #{} loaded in {:.1?}", ext.header.number, t.elapsed());
             let t = Instant::now();
             let snapshot = ext.execute_with(metrics::collect);
             log::info!("{} subnets measured in {:.1?}", snapshot.subnets.len(), t.elapsed());
 
-            report::write(&out, &report::dtaostats_json(&snapshot))?;
+            let forecast = if days > 0 {
+                // Two independent copies of the state, one per scenario, run in parallel.
+                let base = ext;
+                let (miners, _) = chain::load(&chain::StateArgs {
+                    snapshot: Some(snapshot_file),
+                    ..state
+                })
+                .await?;
+                let a = std::thread::spawn(move || sim::simulate(base, days, false));
+                let b = std::thread::spawn(move || sim::simulate(miners, days, true));
+                let (a, b) = (a.join(), b.join());
+                let (a, b) = (a.map_err(|_| "simulation panicked")?, b.map_err(|_| "simulation panicked")?);
+                log::info!(
+                    "simulated {} blocks per scenario in {:.0}s / {:.0}s",
+                    a.blocks, a.seconds, b.seconds
+                );
+                Some(sim::forecast(&a, &b))
+            } else {
+                None
+            };
+            report::write(&out, &report::dtaostats_json(&snapshot, forecast.as_ref()))?;
         }
     }
     Ok(())
