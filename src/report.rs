@@ -1,9 +1,89 @@
-//! Output: diagnostics about the loaded state.
+//! Output: the dtaostats.json document and diagnostics.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, io::Write, path::Path};
 
 use frame_support::traits::StorageInfoTrait;
 use node_subtensor_runtime::AllPalletsWithSystem;
+use serde_json::{Map, Value, json};
+
+use crate::metrics::Snapshot;
+
+/// JSON number, or null for NaN/inf (JSON has no representation for those).
+fn num(v: f64) -> Value {
+    if v.is_finite() { json!(v) } else { Value::Null }
+}
+
+fn ratio(a: f64, b: f64) -> f64 {
+    if b > 0.0 { a / b } else { f64::NAN }
+}
+
+/// The document served as dtaostats.json: `time`, `block`, then one `snNN` object per
+/// subnet. The first 15 keys are those of the original site, same names and units;
+/// the rest are additions a frontend may ignore.
+pub fn dtaostats_json(s: &Snapshot) -> Value {
+    let mut doc = Map::new();
+    doc.insert("time".into(), json!(s.time));
+    doc.insert("block".into(), json!(s.block));
+    for n in &s.subnets {
+        let held = n.alpha_held();
+        let mut o = Map::new();
+        let mut put = |k: &str, v: Value| {
+            o.insert(k.to_string(), v);
+        };
+        put("price", num(n.price));
+        put("trading_price", num(n.spot));
+        put("low_price", num(n.low_price));
+        put("tao_in", num(n.tao_in));
+        put("alpha_in", num(n.alpha_in));
+        put("alpha_out", num(n.alpha_out));
+        put("alpha_held", num(held));
+        put("alpha_burned", num((n.alpha_out - held).max(0.0)));
+        put("alpha_ratio", num(ratio(n.alpha_in, held)));
+        put("tao_locked", num(n.tao_locked));
+        put("tao_dereg_excess", num(n.tao_dereg_excess));
+        put("liq_price", num(ratio(n.tao_in, n.dereg_base)));
+        put("root_prop", num(n.root_prop));
+        put("yield_4wpct", Value::Null); // needs the forward simulation
+        put("burnpct", num(n.burn_fraction()));
+        // --- additions ---
+        put("registered_at", json!(n.registered_at));
+        put("moving_price", num(n.moving_price));
+        put("alpha_staked", num(n.alpha_staked));
+        put("alpha_protocol", num(n.alpha_protocol));
+        put("alpha_pending", num(n.alpha_pending));
+        put("miner_burn", num(100.0 * n.miner_burned));
+        put("emitting", json!(n.emitting));
+        put("dereg_unfavorable", json!(n.dereg_unfavorable));
+        put(
+            "emission_split",
+            json!(
+                ["burn", "recycle", "owner", "validator", "miner"]
+                    .iter()
+                    .zip(n.split)
+                    .map(|(k, v)| (k.to_string(), num(v)))
+                    .collect::<Map<_, _>>()
+            ),
+        );
+        doc.insert(format!("sn{}", n.netuid), Value::Object(o));
+    }
+    Value::Object(doc)
+}
+
+/// Write atomically (temp file + rename) so a web server never serves half a file.
+pub fn write(path: &Path, doc: &Value) -> Result<(), String> {
+    let text = serde_json::to_string(doc).map_err(|e| e.to_string())?;
+    if path == Path::new("-") {
+        println!("{text}");
+        return Ok(());
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .map_err(|e| format!("writing {}: {e}", path.display()))?;
+    log::info!("wrote {}", path.display());
+    Ok(())
+}
 
 /// Keys and bytes per storage item of the loaded state (run inside externalities).
 pub fn print_storage_stats() {

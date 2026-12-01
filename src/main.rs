@@ -1,9 +1,10 @@
 //! dtaostats-native: dtaostats.json produced by the subtensor runtime itself.
 
 mod chain;
+mod metrics;
 mod report;
 
-use std::time::Instant;
+use std::{path::PathBuf, time::Instant};
 
 use clap::{Parser, Subcommand};
 
@@ -25,6 +26,14 @@ enum Cmd {
     Stats {
         #[command(flatten)]
         state: chain::StateArgs,
+    },
+    /// Compute dtaostats once and write the JSON.
+    Report {
+        #[command(flatten)]
+        state: chain::StateArgs,
+        /// Output file ("-" for stdout).
+        #[arg(long, default_value = "dtaostats.json")]
+        out: PathBuf,
     },
 }
 
@@ -52,6 +61,16 @@ async fn run(cmd: Cmd) -> Result<(), String> {
         Cmd::Stats { state } => {
             let (mut ext, _) = chain::load(&state).await?;
             ext.execute_with(report::print_storage_stats);
+        }
+        Cmd::Report { state, out } => {
+            let t = Instant::now();
+            let (mut ext, _) = chain::load(&state).await?;
+            log::info!("block #{} loaded in {:.1?}", ext.header.number, t.elapsed());
+            let t = Instant::now();
+            let snapshot = ext.execute_with(metrics::collect);
+            log::info!("{} subnets measured in {:.1?}", snapshot.subnets.len(), t.elapsed());
+
+            report::write(&out, &report::dtaostats_json(&snapshot))?;
         }
     }
     Ok(())
