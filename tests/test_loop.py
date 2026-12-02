@@ -647,6 +647,15 @@ class Choices(unittest.TestCase):
         parts, _, _ = document.rows_at_h(golden_seed("golden2"))
         self.assertEqual(sorted(n for n, p in parts.items() if "gate" not in p["observed"]), GOLDEN2_GATELESS)
         self.assertTrue(all(("gate" in p["observed"]) == ("gate_bits" in p["observed"]) for p in parts.values()))
+        # NetworkRegistrationAllowed unset is the chain's default: registration allowed
+        seed = golden_seed("golden2")
+        kv, unset = dict(seed["kv"]), 0
+        for n in seed["netuids"]:
+            key = seeder.map_key(document.SUB, "NetworkRegistrationAllowed", "Identity", n)
+            if kv.get(key) == "0x01":
+                kv[key], unset = None, unset + 1
+        self.assertGreater(unset, 0)
+        self.assertEqual(document.gated(dict(seed, kv=kv)), document.gated(seed))
 
 
 @needs_bin
