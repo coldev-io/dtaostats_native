@@ -84,8 +84,9 @@ enum Cmd {
         /// Start a new forecast run every this many minutes (runs overlap).
         #[arg(long, env = "DTAOSTATS_FORECAST_EVERY", default_value_t = 60)]
         forecast_every: u64,
-        /// At most this many forecast runs at a time (3 cores and ~2 GB each).
-        #[arg(long, env = "DTAOSTATS_FORECAST_JOBS", default_value_t = 4)]
+        /// At most this many forecast runs at a time (3 cores each). 0: as many as the
+        /// machine's cores allow, keeping 2 for following the chain, at most 4.
+        #[arg(long, env = "DTAOSTATS_FORECAST_JOBS", default_value_t = 0)]
         forecast_jobs: usize,
     },
     /// Per-block trace of one subnet's root dividends (accrual, epoch, basket queue,
@@ -196,8 +197,15 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             metadata_hash::check()?;
             let schedule = follow::Schedule {
                 every: std::time::Duration::from_secs(60 * forecast_every),
-                jobs: forecast_jobs.max(1),
+                jobs: match forecast_jobs {
+                    0 => {
+                        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+                        cores.saturating_sub(2).div_euclid(3).clamp(1, 4)
+                    }
+                    n => n,
+                },
             };
+            log::info!("forecast: a run every {forecast_every} min, at most {} at a time", schedule.jobs);
             follow::serve(state, out, days, schedule, json_extras).await?
         }
         Cmd::Verify { state, blocks } => {

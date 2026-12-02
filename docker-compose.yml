@@ -44,7 +44,7 @@ services:
       DTAOSTATS_DAYS: ${DTAOSTATS_DAYS:-28}
       DTAOSTATS_JSON_EXTRAS: ${DTAOSTATS_JSON_EXTRAS:-0}
       DTAOSTATS_FORECAST_EVERY: ${DTAOSTATS_FORECAST_EVERY:-60}   # minutes between forecast starts
-      DTAOSTATS_FORECAST_JOBS: ${DTAOSTATS_FORECAST_JOBS:-4}      # overlapping runs (3 cores, ~2 GB each)
+      DTAOSTATS_FORECAST_JOBS: ${DTAOSTATS_FORECAST_JOBS:-0}      # overlapping runs, 3 cores each; 0 = fit the CPU limit
       DTAOSTATS_OUT: /out
       DTAOSTATS_CACHE: /cache
       RUST_LOG: ${RUST_LOG:-info,runtime=warn,frame_executive=warn,remote-ext=warn}
