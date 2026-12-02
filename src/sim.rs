@@ -23,7 +23,7 @@ use sp_runtime::{AccountId32, DispatchError};
 use subtensor_runtime_common::{AlphaBalance, NetUid, TaoBalance, Token};
 use subtensor_swap_interface::SwapHandler;
 
-use crate::ext::{Gaps, MemExt, SkippedWalk, Source};
+use crate::ext::{Gaps, MemExt, SkippedWalk, Source, Unpublished};
 use crate::state::Snapshot;
 
 type Subtensor = pallet_subtensor::Pallet<Runtime>;
@@ -45,8 +45,14 @@ fn skipped_walks() -> Vec<SkippedWalk> {
 }
 
 /// Externalities over a snapshot, as every runtime call here uses them.
+/// Drand pulses newer than the snapshot do not exist yet: commits waiting
+/// for them stay unrevealed, as other pallets' hooks do not run here.
 pub fn externalities(snap: &Snapshot) -> MemExt {
-    MemExt::new(&snap.state, &snap.coverage).skipping(skipped_walks())
+    let mut ext = MemExt::new(&snap.state, &snap.coverage).skipping(skipped_walks());
+    let last = ext.execute_with(pallet_drand::LastStoredRound::<Runtime>::get);
+    let prefix = pallet_drand::Pulses::<Runtime>::final_prefix().to_vec();
+    ext.set_unpublished(vec![Unpublished { prefix, last }]);
+    ext
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

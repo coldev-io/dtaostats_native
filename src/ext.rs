@@ -116,6 +116,23 @@ impl SkippedWalk {
     }
 }
 
+/// A map keyed by a counter that only grows (drand pulses by round, the
+/// counter last in the key): entries past `last` are not published yet at
+/// the snapshot, so their absence is the truth, not a gap.
+#[derive(Clone, Debug)]
+pub struct Unpublished {
+    pub prefix: Key,
+    pub last: u64,
+}
+
+impl Unpublished {
+    fn covers(&self, key: &[u8]) -> bool {
+        key.len() >= self.prefix.len() + 8
+            && key.starts_with(&self.prefix)
+            && key[key.len() - 8..].try_into().map(u64::from_le_bytes).is_ok_and(|n| n > self.last)
+    }
+}
+
 /// Where a `MemExt` gets state it lacks while running: the node, at the
 /// snapshot's block.
 pub trait Source: Send {
@@ -135,6 +152,7 @@ pub struct MemExt {
     /// Prefixes whose keys are all here: loaded, fetched, or cleared by the run.
     complete: PrefixSet,
     skipped: Vec<SkippedWalk>,
+    unpublished: Vec<Unpublished>,
     /// How many walks were answered by `skipped`.
     pub walks_skipped: u64,
     /// Gaps are recorded either way; with a source they are also filled in
@@ -158,6 +176,7 @@ impl MemExt {
             absent: coverage.absent.clone(),
             complete: coverage.prefixes.clone(),
             skipped: Vec::new(),
+            unpublished: Vec::new(),
             walks_skipped: 0,
             source: None,
             fetches: 0,
@@ -170,6 +189,10 @@ impl MemExt {
     pub fn skipping(mut self, walks: Vec<SkippedWalk>) -> Self {
         self.skipped = walks;
         self
+    }
+
+    pub fn set_unpublished(&mut self, rules: Vec<Unpublished>) {
+        self.unpublished = rules;
     }
 
     /// Fill gaps in from `source` from now on.
@@ -200,7 +223,7 @@ impl MemExt {
         if self.absent.contains(key) {
             return None;
         }
-        if self.complete.contains_key_of(key) {
+        if self.known(key) {
             // Remember it: ValueQuery reads of absent keys repeat every block.
             self.absent.insert(key.to_vec());
             return None;
@@ -217,7 +240,9 @@ impl MemExt {
 
     /// Whether the absence of `key` from the state is the chain's truth.
     fn known(&self, key: &[u8]) -> bool {
-        self.absent.contains(key) || self.complete.contains_key_of(key)
+        self.absent.contains(key)
+            || self.complete.contains_key_of(key)
+            || self.unpublished.iter().any(|u| u.covers(key))
     }
 
     fn fetch_failed(&mut self, err: &anyhow::Error) {
@@ -551,6 +576,17 @@ mod tests {
         let fetches = e.fetches;
         assert_eq!(e.storage(b"zz"), None);
         assert_eq!(e.fetches, fetches, "known absent keys are not fetched again");
+    }
+
+    #[test]
+    fn unpublished_entries_are_absent_not_missing() {
+        let mut e = ext(&[]);
+        e.set_unpublished(vec![Unpublished { prefix: b"pulse".to_vec(), last: 100 }]);
+        let round = |n: u64| [b"pulse".as_slice(), &n.to_le_bytes()].concat();
+        assert_eq!(e.storage(&round(101)), None);
+        assert!(e.gaps.is_empty(), "a future round is not a gap");
+        assert_eq!(e.storage(&round(100)), None);
+        assert!(e.gaps.missing.contains(&round(100)), "a published round is real data");
     }
 
     #[test]

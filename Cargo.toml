@@ -14,6 +14,7 @@ publish = false
 node-subtensor-runtime = { workspace = true, features = ["std"] }
 pallet-subtensor = { workspace = true, features = ["std"] }
 pallet-alpha-assets = { workspace = true, features = ["std"] }
+pallet-drand = { workspace = true, features = ["std"] }
 pallet-subtensor-swap = { workspace = true, features = ["std"] }
 subtensor-runtime-common = { workspace = true, features = ["std"] }
 subtensor-swap-interface = { workspace = true, features = ["std"] }
