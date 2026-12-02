@@ -165,25 +165,64 @@ Measured on a 32 vCPU AMD EPYC (Milan) machine with 125 GB RAM, finney block ~9.
 | --- | --- |
 | first build, native (cold cargo cache, incl. git checkouts) | 12 min |
 | `docker compose build` from scratch (official rust image) | 3 min 44 s compile, 179 MB image |
-| rebuild after a change in this crate | 1 min |
-| full state fetch from a local lite node (3.56 M keys) | 2 min 39 s |
+| rebuild after a change in this crate | 1 min (thin LTO: 3.5 min) |
+| full state fetch from a local lite node (3.56 M keys) | 2 min 20 s - 2 min 39 s |
 | snapshot load (full state) | 7-9 s |
 | current metrics, 128 subnets | 3-5 s |
 | import of one real block incl. root check | 110-330 ms, typ. 200 ms |
 | catch-up of 246 blocks from a cached state | 70 s |
 | copy of the state for the forecast | 6 s |
 | simulated block, trie backend | 110 ms (init 85, finalize 22.5, commit 2.6) |
-| simulated block, flat backend | 55 ms (init 52, finalize 0.3, commit 2) |
-| forecast, 1 day, 3 scenarios in parallel (flat backend) | 634 s (hold 520 s, root sells 576 s, root+miners 634 s) |
-| forecast, 28 days | ~4.9 h, extrapolated from the 1-day run (not yet run end to end) |
+| simulated block, flat backend | 52.6 ms (init 51.4, finalize 0.2, commit 1.0) |
+| forecast, 1 day, 3 scenarios in parallel | 464 s (hold 370 s, root sells 422 s, root+miners 464 s) |
+| forecast, 28 days, 3 scenarios in parallel | 3 h 03 min (hold 10,660 s, root sells 10,978 s, root+miners 9,331 s); 1 week after 51 min |
 
-What remains in a simulated block is the runtime's own work: about half of it is the
-balancer's fixed-point power function (`safe_bigmath` `ln`/`exp`) in the coinbase chain
-buys and in the basket flush quotes, i.e. code that must run for the result to be the
-chain's. Update frequency is therefore: current metrics every block (one block of
-latency), forecast columns refreshed every few hours (`meta.simulation_from_block`).
+### Speed-up of the forecast
 
-Memory: ~2.5 GB resident for the full state, ~3 GB while a forecast runs.
+Profile of the simulated blocks (`perf`, 600 blocks from 9631100), by inclusive time:
+the balancer's fixed-point power function (`safe_bigmath` `ln1p`/`exp_scaled`, used by
+every swap and swap quote) 53 %; the basket flush 46 % (of which its
+`try_realizable_tao_for_alpha` quotes 41 %); `run_coinbase` 41 % (its chain buys 16 %);
+storage reads 20 % (hashing of keys 7 %); memory allocation 13 %. Nearly all of it is
+the runtime's own arithmetic, which has to run for the result to be the chain's. What
+was changed, each step measured on the same snapshot and the same machine:
+
+| change | init per simulated block | 1 day, 3 scenarios | 28 days | output |
+| --- | --- | --- | --- | --- |
+| before (system allocator) | 69.5 ms | 692 s | 3 h 59 min | |
+| fat LTO, 1 codegen unit | 62.3 ms | | | |
+| mimalloc | 53.3 ms | | | |
+| mimalloc + fat LTO | 49.7 ms | 548 s | | JSON and CSV byte-identical to before |
+| mimalloc + thin LTO / + x86-64-v3 | 51.4 / 50.8 ms | | | |
+| adopted: mimalloc + thin LTO, miners' sales batched | 51.4 ms | 464 s | 3 h 03 min | identical except `est_yield_per_4week` (median 0.003 pp, max 0.15 pp) |
+
+The "before" and "after" 28-day runs ran at the same time on the same machine, so
+they shared its memory bandwidth (and, for part of the "after" run, a test `serve` and a
+build); the 1-day runs also ran next to a 28-day run. Before the change the 28-day time
+had been extrapolated to 4.9 h. The two 28-day outputs are identical (to the 7
+significant digits of the JSON) except `est_yield_per_4week`, the only column the
+batched miner sales touch; the root sells scenario sold 15,439.9 τ in both. Thin LTO
+was kept over fat LTO (3 % slower, half the build time) and over `x86-64-v3` (the image
+should run on any x86-64). Tried and dropped: a hash map for the flat backend's point
+reads (no gain: 68.3 vs 69.5 ms); sharing the scenarios' common prefix (they diverge
+after 10 blocks, see above); per-subnet parallelism (subnets share the coinbase, the
+TAO issuance and the root network inside one block, so they cannot be split). Skipping
+hooks or blocks between epochs was not done: every block moves pool prices, moving
+averages and the basket queue, so a skipped block would no longer be the chain's
+result.
+
+So a 28-day run stays a matter of hours, and freshness comes from publishing each
+horizon as soon as it is reached and from overlapping runs (Forecasting, above): with
+the defaults (a run every 60 minutes, at most 4 at a time) every horizon, the 4-week one
+included, is replaced every hour. That needs 12 cores for the forecasts. Memory: `serve`
+measured 2.8 GB resident with two runs in flight; one 28-day `report` peaks at 3.0 GB.
+
+Update frequency is therefore: current metrics every block (one block of latency); the
+1-day columns ~8 minutes after a run starts, 1-week after ~51 minutes, 4-week after
+~3 hours; a new run every hour, so each horizon is at most about an hour older than
+that.
+
+Memory: ~2.5 GB resident for the full state, 3.0 GB peak for a 28-day `report`.
 
 ## Merging subtensor upgrades
 
