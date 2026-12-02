@@ -103,6 +103,39 @@ async fn load_snapshot(path: &Path) -> Result<Ext, String> {
     Ok(at_block(ext))
 }
 
+/// A state written by `scripts/fetch_state.py` (an archive node fetched one request at
+/// a time): length-prefixed key/value pairs, the header in `<path>.header.json`.
+pub fn load_pairs(path: &Path) -> Result<Ext, String> {
+    log::info!("loading state from {}", path.display());
+    let bytes = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    fn take(rest: &mut &[u8]) -> Option<Vec<u8>> {
+        let (len, tail) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*len) as usize;
+        let item = tail.get(..len)?.to_vec();
+        *rest = &tail[len..];
+        Some(item)
+    }
+    let mut rest = bytes.as_slice();
+    let mut top = std::collections::BTreeMap::new();
+    while !rest.is_empty() {
+        let pair = take(&mut rest).zip(take(&mut rest));
+        let (key, value) = pair.ok_or_else(|| format!("{} is truncated", path.display()))?;
+        top.insert(key, value);
+    }
+    let header_path = format!("{}.header.json", path.display());
+    let header: Header = serde_json::from_str(
+        &std::fs::read_to_string(&header_path).map_err(|e| format!("reading {header_path}: {e}"))?,
+    )
+    .map_err(|e| format!("parsing {header_path}: {e}"))?;
+    log::info!("{} keys of block #{}", top.len(), header.number);
+    let storage = sp_core::storage::Storage { top, children_default: Default::default() };
+    let inner_ext = sp_state_machine::TestExternalities::new_with_state_version(
+        storage,
+        sp_core::storage::StateVersion::V1,
+    );
+    Ok(at_block(RemoteExternalities { inner_ext, header }))
+}
+
 /// The stored state is the post-state of `header`, where `System::Number` is no longer
 /// set. Put it back so pallet code sees the block it is reading.
 fn at_block(mut ext: Ext) -> Ext {
