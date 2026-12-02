@@ -10,8 +10,9 @@ block loop (the golden-2 fixture: two blocks, a simulation result carried) again
   - the values this build computes equal that program's own row code on the same seed (pinned below);
   - the keys both programs write with the same meaning are listed in SHARED_ROW_KEYS; drain_note is one
     of them, agreed for both programs with the same text, though the fixture commit does not write it yet;
-  - the top-level keys are that program's, in its order; the three that need a runtime API answer are
-    null with their reason, the others equal that program's own code on the same seed.
+  - the top-level keys are that program's, in its order; block_emission and dereg_next are the two
+    runtime API answers of the info post (the fake node gives 1 TAO a block and no subnet to prune, so
+    dereg_next is null with that reason); the others equal that program's own code on the same seed.
 Run: LOOP_TEST_REAL_BIN=<binary> unshare -rn python3 -I -B -m unittest discover -s tests -p test_schema_parity.py
 """
 import hashlib
@@ -19,8 +20,8 @@ import json
 import os
 import unittest
 
-from test_loop import (FIX, SIM_CMD, Harness, check_file, document, fake_node, golden_seed, legacy, needs_bin,
-                       set_env, wait_for)
+from test_loop import (FIX, RAO, SIM_CMD, Harness, check_file, document, fake_node, golden_seed, legacy,
+                       needs_bin, seeder, set_env, wait_for)
 
 with open(os.path.join(FIX, "p2-keys.json")) as _f:
     PY = json.load(_f)
@@ -36,12 +37,18 @@ PYTHON_TOP = {"emission_gate_bar": 87896486709448646 / 2**64, "emission_gate_bar
               "emission_bar_rank": 48, "totals": {"tao_in_total": 1893244.973753916,
                                                   "root_sell_tao_observed_rao": "0", "root_sell_tao_per_block": None}}
 
+# SubtensorModule.TaoInRefundDeploymentBlock at the golden-2 block, as the Python program's own site test
+# records it. The fixture seed does not hold this item; the fake node serves it in the info post.
+REFUND_BLOCK = 8_334_450
+REGISTERED_AFTER_REFUND = 24  # rows of the golden-2 seed registered after that block
+
 # The Python program's own row code (its writer's subnet_record at commit cf4d649, run read-only on the
-# golden-2 seed values that its own storage decoder gives, with no emission terms and refund block 0, which
-# change only keys this build leaves null) gives these values for the 128 rows: today's keys but the four
-# nulls (11 a row) and the observed keys but the nine nulls (26 a row), 4,736 values. Pinned as the sha256
-# of their canonical JSON ({netuid: {"legacy": {...}, "observed": {...}}}, sorted keys, no spaces).
-PYTHON_ROW_CODE_SHA256 = "821c0132c3513f4a38459a785fb53b6566ce69f27adff417530d9e226cb5f82b"
+# golden-2 seed values that its own storage decoder gives, with refund block REFUND_BLOCK and no emission
+# terms, which change only the seven observed keys this build leaves null) gives these values for the 128
+# rows: today's keys but yield_4wpct (14 a row) and the observed keys but the seven nulls (28 a row), 5,376
+# values. Pinned as the sha256 of their canonical JSON ({netuid: {"legacy": {...}, "observed": {...}}},
+# sorted keys, no spaces).
+PYTHON_ROW_CODE_SHA256 = "5d64e67b81d8cdc35b637a839428a79ccadde4a693e9ce0dca9ef715daed97f1"
 COMPARED_LEGACY = [k for k in PY["legacy_keys"] if k not in legacy.NULL_REASONS and k != "yield_4wpct"]
 COMPARED_OBSERVED = [k for k in PY["observed_keys"] if k not in legacy.OBSERVED_NULL_REASONS]
 
@@ -52,7 +59,10 @@ def output(test):
     """The newest file of a two-block run on the golden-2 fixture with a simulation carried (made once)."""
     if "doc" not in _OUTPUT:
         set_env(test, FAKE_SIM_SLEEP="0.05")
-        h = Harness(test, fake_node.chain_from_seed(golden_seed("golden2"), 2), env={"SIM_CMD": SIM_CMD}).start()
+        seed = golden_seed("golden2")
+        refund = "0x" + REFUND_BLOCK.to_bytes(8, "little").hex()
+        served = dict(seed, kv={**seed["kv"], seeder.REFUND_BLOCK: refund})
+        h = Harness(test, fake_node.chain_from_seed(served, 2), env={"SIM_CMD": SIM_CMD}).start()
         h.at(0)
         test.assertTrue(wait_for(lambda: h.loop.sims.poll() == "finished"))
         path = h.at(1)
@@ -76,9 +86,10 @@ class Fixture(unittest.TestCase):
 
     def test_every_key_left_null_says_what_it_needs(self):
         self.assertEqual(PY["top_level_keys"], ["time", "block", *document.TOP_KEYS, "next", "meta"])
-        for table in (legacy.NULL_REASONS, legacy.OBSERVED_NULL_REASONS, document.TOP_NULL_REASONS):
-            self.assertTrue(all(why.strip() for why in table.values()))
-        self.assertEqual((len(COMPARED_LEGACY), len(COMPARED_OBSERVED)), (11, 26))
+        self.assertEqual(legacy.NULL_REASONS, {})
+        self.assertTrue(all(why.strip() for why in legacy.OBSERVED_NULL_REASONS.values()))
+        self.assertTrue(document.NO_DEREG.strip())
+        self.assertEqual((len(COMPARED_LEGACY), len(COMPARED_OBSERVED)), (14, 28))
 
 
 @needs_bin
@@ -129,6 +140,12 @@ class Parity(unittest.TestCase):
                   for name, row in rows_of(doc).items()}
         canonical = json.dumps(subset, sort_keys=True, separators=(",", ":")).encode()
         self.assertEqual(hashlib.sha256(canonical).hexdigest(), PYTHON_ROW_CODE_SHA256)
+        after = [name for name, row in rows_of(doc).items() if row["observed"]["registered_at"] > REFUND_BLOCK]
+        self.assertEqual(len(after), REGISTERED_AFTER_REFUND)
+        for name in after:  # the second regime: tao_in / (alpha_in + alpha_held), here from rounded inputs
+            row = rows_of(doc)[name]
+            self.assertAlmostEqual(row["liq_price"] * (row["alpha_in"] + row["alpha_held"]) / row["tao_in"], 1.0,
+                                   places=12, msg=name)
 
     def test_the_shared_keys_have_the_same_names_and_the_agreed_text(self):
         doc = output(self)
@@ -142,9 +159,10 @@ class Parity(unittest.TestCase):
         doc = output(self)
         self.assertEqual([k for k in doc if not k.startswith("sn")], PY["top_level_keys"])
         self.assertEqual({k: doc[k] for k in PYTHON_TOP}, PYTHON_TOP)
-        nulls = sorted(k for k in PY["top_level_keys"] if doc[k] is None)
-        self.assertEqual(nulls, sorted(document.TOP_NULL_REASONS))
-        self.assertEqual(doc["meta"]["native_null_reasons"]["top"], document.TOP_NULL_REASONS)
+        self.assertEqual((doc["block_emission"], doc["block_emission_rao"]),
+                         (fake_node.FAKE_BLOCK_EMISSION / RAO, str(fake_node.FAKE_BLOCK_EMISSION)))
+        self.assertEqual([k for k in PY["top_level_keys"] if doc[k] is None], ["dereg_next"])
+        self.assertEqual(doc["meta"]["native_null_reasons"]["top"], {"dereg_next": document.NO_DEREG})
         self.assertIn("root_sell_tao_per_block", doc["meta"]["model_pending"])
 
 

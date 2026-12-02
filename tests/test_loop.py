@@ -8,6 +8,7 @@ the spec the fixtures were recorded at.
 """
 import fcntl
 import hashlib
+import http.server
 import json
 import logging
 import os
@@ -20,7 +21,9 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.parse
+import urllib.request
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(TESTS)
@@ -49,6 +52,9 @@ FAKE_SIM = os.path.join(TESTS, "fake_sim.py")
 REAL_BIN = os.environ.get("LOOP_TEST_REAL_BIN")
 needs_bin = unittest.skipUnless(REAL_BIN and os.access(REAL_BIN, os.X_OK), "LOOP_TEST_REAL_BIN names no binary")
 GOLDEN = {"golden1": 9632036, "golden2": 9631888}
+# sha256 of the sorted public host names joined by commas: the test pins config.PUBLIC_HOSTS without
+# naming a public host in this file.
+PUBLIC_HOSTS_SHA256 = "283a718a5e8e77a8a5bcad3c189fa7bde9e035b095213f81d9229f2947b1d304"
 SIM_CMD = f"{sys.executable} -I -B {FAKE_SIM}"
 
 
@@ -198,17 +204,19 @@ class Settings(unittest.TestCase):
         changes = {"NODE_URL": local_url(9955), "REQUEST_SPACING": "0.5", "RETENTION_BLOCKS": "5", "HORIZONS": "10,20",
                    "OUT_DIR": "/elsewhere", "BIN": "/other/bin", "SIM_CMD": "sim --x", "POLL_SECONDS": "1.5",
                    "MAX_CALLS_PER_BLOCK": "7", "BATCH_REQUESTS": "4", "LOG_LEVEL": "debug", "MAX_BLOCKS": "3",
-                   "MAX_CALLS": "9"}
+                   "MAX_CALLS": "9", "CATCHUP_MAX_BLOCKS": "5", "SIM_MAX_SECONDS": "60"}
         self.assertEqual(set(changes), set(config.DEFAULTS))
         default = config.load({})
         self.assertEqual((default.request_spacing, default.retention_blocks, default.horizons, default.out_dir,
                           default.sim_cmd, default.max_blocks, default.max_calls, default.log_level),
                          (0.0, 7200, (7200, 50400, 201600), "/data", (default.bin, "simulate"), 0, 0, "INFO"))
+        self.assertEqual((default.catchup_max_blocks, default.sim_max_seconds), (100, 21600))
         fields = {"NODE_URL": "node_url", "REQUEST_SPACING": "request_spacing", "RETENTION_BLOCKS": "retention_blocks",
                   "HORIZONS": "horizons", "OUT_DIR": "out_dir", "BIN": "bin", "SIM_CMD": "sim_cmd",
                   "POLL_SECONDS": "poll_seconds", "MAX_CALLS_PER_BLOCK": "max_calls_per_block",
                   "BATCH_REQUESTS": "batch_requests", "LOG_LEVEL": "log_level", "MAX_BLOCKS": "max_blocks",
-                  "MAX_CALLS": "max_calls"}
+                  "MAX_CALLS": "max_calls", "CATCHUP_MAX_BLOCKS": "catchup_max_blocks",
+                  "SIM_MAX_SECONDS": "sim_max_seconds"}
         for name, value in changes.items():
             with self.subTest(name=name):
                 self.assertNotEqual(getattr(config.load({name: value}), fields[name]), getattr(default, fields[name]))
@@ -217,14 +225,17 @@ class Settings(unittest.TestCase):
     def test_bad_settings_are_refused(self):
         for name, value in (("HORIZONS", "7200,7200"), ("HORIZONS", "50400,7200"), ("HORIZONS", "x"),
                             ("RETENTION_BLOCKS", "0"), ("REQUEST_SPACING", "-1"), ("POLL_SECONDS", "0"),
-                            ("NODE_URL", "no scheme"), ("LOG_LEVEL", "loud"), ("MAX_CALLS", "-2")):
+                            ("NODE_URL", "no scheme"), ("LOG_LEVEL", "loud"), ("MAX_CALLS", "-2"),
+                            ("CATCHUP_MAX_BLOCKS", "-1"), ("CATCHUP_MAX_BLOCKS", "x"), ("SIM_MAX_SECONDS", "0")):
             with self.subTest(name=name, value=value), self.assertRaises(config.ConfigError):
                 config.load({name: value})
 
     def test_the_public_endpoint_list_and_floor_are_pinned(self):
-        domain = "opentensor" + ".ai"
-        self.assertEqual(config.PUBLIC_HOSTS, {"entrypoint-" + "fin" + "ney." + domain, "archive.chain." + domain})
-        self.assertEqual(config.PUBLIC_SPACING_FLOOR, 2.0)
+        names = ",".join(sorted(config.PUBLIC_HOSTS))
+        self.assertEqual(hashlib.sha256(names.encode()).hexdigest(), PUBLIC_HOSTS_SHA256)
+        self.assertEqual((len(config.PUBLIC_HOSTS), config.PUBLIC_SPACING_FLOOR), (2, 2.0))
+        with open(os.path.join(LOOP_DIR, "config.py")) as f:  # one literal line, the only place
+            self.assertEqual(sum(ln.startswith("PUBLIC_HOSTS = frozenset({") for ln in f), 1)
 
     def test_a_public_endpoint_gets_the_floor_with_one_warning(self):
         for host in sorted(config.PUBLIC_HOSTS):
@@ -306,34 +317,99 @@ class Seeder(unittest.TestCase):
         self.assertEqual(extra, {"0x" + k.hex() for k in extra_exact})
         self.assertTrue(all(rebuilt["kv"][k] is None for k in extra))
         c = rpc.counters
-        self.assertEqual((c.calls, c.requests), (3, 30))
+        self.assertEqual((c.calls, c.requests), (3, 33))  # 6 info reads + 3 key pages, then 24 storage reads
         for post in node.posts[1:]:  # every read after the head read names the head hash
             for method, params in post:
                 self.assertIn(head, params, method)
 
+    def test_the_transport_opener_has_no_proxy_and_no_redirect_handler(self):
+        opener = seeder.HttpTransport(config.DEFAULT_NODE_URL).opener
+        self.assertEqual([type(h) for h in opener.handle_open["http"]], [urllib.request.HTTPHandler])
+        self.assertEqual(set(opener.handle_error["http"]), {"default"})  # no handler for a 3xx code
+        self.assertFalse(any(isinstance(h, (urllib.request.HTTPRedirectHandler, urllib.request.ProxyHandler))
+                             for h in opener.handlers))
 
-SITE_ROW = dict(tao_in=3.0, alpha_in=10.0, alpha_out=6.0, alpha_held=5.0, alpha_burned=1.0, alpha_protocol=0.0)
+
+SITE_ROW = dict(tao_in=3.0, alpha_in=10.0, alpha_out=6.0, alpha_held=5.0, alpha_burned=1.0, alpha_protocol=0.0,
+                weight=(1, 2), registered_at=1, refund_block=2, miner_burned=0.5, miner_slot=0.41)
 DUMP = "alpha_in + alpha_held - alpha_protocol <= 0"
 RAO = 10**9
+Q64 = 1 << 64
+QUARTER = legacy.U64_MAX // 4  # four slot parts: just under a quarter
+# The Python program's writer test values for one subnet, as this port's raw inputs.
+RAW_ROW = dict(tao_in=300 * RAO, alpha_in=1000 * RAO, alpha_out=600 * RAO, alpha_burned=100 * RAO,
+               alpha_protocol=5 * RAO, quote=4 * 10**17, fee_rate=65_535, root_prop_bits=1 << 31,
+               miner_burned=1 << 32, moving_price_bits=-(1 << 30), registered_at=7, emission_enabled=False,
+               participant_alpha=2 * RAO, pool_alpha=3 * RAO, chain_buy_tao=1 << 70, tao_reservoir=11,
+               alpha_reservoir=12, mechanism=1,
+               emission_weights=(0, 0, QUARTER, QUARTER, legacy.U64_MAX - 2 * QUARTER), refund_block=10)
 
 
 class LegacyKeys(unittest.TestCase):
-    """The Python program's own test vectors (its tests of the writer and of the field code)."""
+    """The Python program's own test vectors (its writer, field and price tests), without the outputs this
+    port does not compute (the emission terms of the block-start hook and two site-fitted values)."""
 
     def test_the_writer_vector(self):
-        row, undefined = legacy.legacy_row(tao_in=300 * RAO, alpha_in=1000 * RAO, alpha_out=600 * RAO,
-                                           alpha_burned=100 * RAO, alpha_protocol=5 * RAO, root_prop_bits=1 << 31)
+        row, observed, undefined = legacy.subnet_row(RAW_ROW)
         self.assertEqual(tuple(row), legacy.LEGACY_KEYS)
         self.assertEqual(row, {
-            "price": 0.3, "trading_price": None, "low_price": 300_000 / 1495**2, "tao_in": 300.0,
+            "price": 0.3, "trading_price": 0.45, "low_price": 300_000 / 1495**2, "tao_in": 300.0,
             "alpha_in": 1000.0, "alpha_out": 600.0, "alpha_held": 500.0, "alpha_burned": 100.0, "alpha_ratio": 2.0,
-            "tao_locked": 300_000 / 1495, "tao_dereg_excess": 300 / 9, "liq_price": None, "root_prop": 0.5,
-            "yield_4wpct": None, "burnpct": None})
-        self.assertEqual(undefined, {})
-        self.assertEqual(set(legacy.NULL_REASONS), {"trading_price", "liq_price", "burnpct"})
+            "tao_locked": 300_000 / 1495, "tao_dereg_excess": 300 / 9, "liq_price": 0.6, "root_prop": 0.5,
+            "yield_4wpct": None, "burnpct": 0.5})
+        self.assertEqual((undefined, legacy.NULL_REASONS), ({}, {}))
+        expect = {
+            "moving_price": -0.25, "registered_at": 7, "alpha_protocol": 5.0, "balancer_weight": 0.4,
+            "fee_rate": 65_535, "emission_enabled": False, "alpha_emission": 2.0, "alpha_injected": 3.0,
+            "chain_buy_tao": (1 << 70) / RAO, "eq_price": 1_200_000 / 1500**2,
+            "low_ratio_pct": 100 * (300_000 / 1495**2) / 0.3, "liq_ratio_pct": 100 * 0.6 / 0.3,
+            "alpha_burned_pct": 100 / 6, "tao_in_rao": "300000000000", "alpha_in_rao": "1000000000000",
+            "alpha_out_rao": "600000000000", "alpha_held_rao": "500000000000", "alpha_burned_rao": "100000000000",
+            "alpha_protocol_rao": "5000000000", "alpha_emission_rao": "2000000000",
+            "alpha_injected_rao": "3000000000", "chain_buy_tao_rao": "1180591620717411303424",
+            "tao_reservoir_rao": "11", "alpha_reservoir_rao": "12",
+            "trading_price_bits": str(((3 << 63) * ((300 << 64) // 1000)) >> 64), "root_prop_bits": str(1 << 31),
+            "moving_price_bits": str(-(1 << 30)), "balancer_weight_bits": "400000000000000000"}
+        self.assertEqual(tuple(observed), legacy.OBSERVED_KEYS)
+        self.assertEqual({k: v for k, v in observed.items() if k in expect}, expect)
+        self.assertEqual({k for k, v in observed.items() if v is None}, set(legacy.OBSERVED_NULL_REASONS))
+        self.assertEqual(len(expect) + len(legacy.OBSERVED_NULL_REASONS), 35)
 
-    # The vectors below are the Python program's own (its field tests), without the outputs this port
-    # does not compute (liq_price, liq_ratio_pct and two site-fitted ones).
+    def test_liq_price_after_the_refund_deployment_block_uses_alpha_in_plus_held(self):
+        row, observed, _ = legacy.subnet_row({**RAW_ROW, "registered_at": 11})
+        self.assertEqual((row["liq_price"], observed["registered_at"]), (300 / 1500, 11))
+
+    def test_the_trading_price_is_the_chains_spot_one_on_a_mechanism_0_subnet(self):
+        pool = {**RAW_ROW, "tao_in": 120 * RAO, "alpha_in": 60 * RAO, "quote": 25 * 10**16}
+        stable, observed, _ = legacy.subnet_row({**pool, "mechanism": 0})
+        self.assertEqual((stable["trading_price"], observed["trading_price_bits"]), (1.0, str(Q64)))
+        dynamic, observed, _ = legacy.subnet_row(pool)
+        self.assertEqual((dynamic["trading_price"], observed["trading_price_bits"]), (6.0, str(6 * Q64)))
+
+    def test_the_spot_price_takes_two_quotients_and_saturates(self):
+        p = legacy.spot(1, 5, 7, legacy.PERQUINTILL * 3 // 5)
+        self.assertEqual(p, ((2 * Q64 // 3) * (5 * Q64 // 7)) >> 64)
+        self.assertNotEqual(p, 10 * Q64 // 21)
+        self.assertEqual(legacy.spot(1, legacy.U64_MAX, 1, legacy.PERQUINTILL // 100), legacy.U128_MAX)
+        self.assertEqual(legacy.spot(1, 77, 0, legacy.PERQUINTILL // 2), 0)
+
+    def test_burnpct_uses_the_subnets_own_miner_slot(self):
+        self.assertEqual(legacy.site_metrics(**SITE_ROW)["burnpct"], 0.41 * 0.5)
+        self.assertEqual(legacy.site_metrics(**{**SITE_ROW, "miner_slot": 0.33001})["burnpct"], 0.33001 * 0.5)
+        default = legacy.udiv(legacy.canonical_weights()[4], legacy.U64_MAX, 32) / 2**32
+        self.assertEqual(round(default, 8), 0.41000229)
+        raw = {**RAW_ROW, "tao_in": 3, "alpha_in": 10, "alpha_out": 6, "alpha_burned": 1, "alpha_protocol": 0,
+               "quote": 5 * 10**17, "registered_at": 1, "miner_burned": 1 << 31, "emission_weights": None,
+               "refund_block": 2}
+        self.assertEqual(legacy.subnet_row(raw)[0]["burnpct"], default * 0.5)
+        self.assertEqual((legacy.miner_slot(None), legacy.miner_slot((1, 2, 3, 4, 5)), legacy.miner_slot((1, 2, 3))),
+                         (legacy.canonical_weights()[4], 5, 0))
+
+    def test_liq_price_switches_regime_after_the_refund_block(self):
+        before = legacy.site_metrics(**{**SITE_ROW, "registered_at": 2})
+        after = legacy.site_metrics(**{**SITE_ROW, "registered_at": 3})
+        self.assertEqual((before["liq_price"], before["dissolve_regime_b"]), (3 / 5, False))
+        self.assertEqual((after["liq_price"], after["dissolve_regime_b"]), (3 / 15, True))
 
     def test_inconsistent_holdings_are_undefined_never_a_negative_number(self):
         row = {**SITE_ROW, "tao_in": 120.0, "alpha_in": 60.0, "alpha_out": 70.0, "alpha_held": 60.0, "alpha_burned": 10.0}
@@ -341,7 +417,7 @@ class LegacyKeys(unittest.TestCase):
             m = legacy.site_metrics(**{**row, "alpha_protocol": protocol})
             self.assertEqual((m["tao_locked"], m["low_price"], m["low_ratio_pct"]), (0.0, 0.0, 0.0))
             self.assertEqual(m["undefined"], {"low_price": DUMP, "tao_locked": DUMP, "low_ratio_pct": DUMP})
-            self.assertEqual((m["price"], m["eq_price"]), (2.0, 2.0))
+            self.assertEqual((m["price"], m["eq_price"], m["liq_price"]), (2.0, 2.0, 2.0))
         m = legacy.site_metrics(**{**row, "alpha_protocol": 119.0})
         self.assertEqual((m["tao_locked"], m["low_price"], m["undefined"]), (7200.0, 7200.0, {}))
 
@@ -350,75 +426,85 @@ class LegacyKeys(unittest.TestCase):
             return legacy.site_metrics(**{**SITE_ROW, **change})["undefined"]
 
         self.assertEqual(undefined(), {})
-        self.assertEqual(undefined(alpha_in=0.0), dict.fromkeys(("price", "low_ratio_pct"), "alpha_in = 0"))
-        self.assertEqual(undefined(alpha_held=0.0), {"alpha_ratio": "alpha_held = 0"})
-        self.assertEqual(undefined(alpha_in=0.0, alpha_held=0.0), {
+        self.assertEqual(undefined(alpha_in=0.0),
+                         dict.fromkeys(("price", "low_ratio_pct", "liq_ratio_pct"), "alpha_in = 0"))
+        self.assertEqual(undefined(alpha_held=0.0),
+                         dict.fromkeys(("liq_price", "alpha_ratio", "liq_ratio_pct"), "alpha_held = 0"))
+        self.assertEqual(undefined(alpha_in=0.0, alpha_held=0.0, registered_at=3), {
             "low_price": DUMP, "tao_locked": DUMP, "price": "alpha_in = 0", "eq_price": "alpha_in + alpha_held = 0",
-            "alpha_ratio": "alpha_held = 0", "low_ratio_pct": DUMP})
+            "liq_price": "alpha_in + alpha_held = 0", "alpha_ratio": "alpha_held = 0", "low_ratio_pct": DUMP,
+            "liq_ratio_pct": "alpha_in + alpha_held = 0"})
         self.assertEqual(undefined(alpha_out=0.0), {"alpha_burned_pct": "alpha_out = 0"})
-        self.assertEqual(undefined(tao_in=0.0), {"low_ratio_pct": "price = 0"})
-        m = legacy.site_metrics(**{**SITE_ROW, "alpha_in": 0.0, "alpha_held": 0.0})
+        self.assertEqual(undefined(tao_in=0.0), {"low_ratio_pct": "price = 0", "liq_ratio_pct": "price = 0"})
+        m = legacy.site_metrics(**{**SITE_ROW, "alpha_in": 0.0, "alpha_held": 0.0, "registered_at": 3})
         self.assertTrue(all(m[key] == 0.0 for key in m["undefined"]))
 
     def test_a_negative_alpha_held_is_undefined_in_every_output_that_uses_it(self):
         held = dict.fromkeys(legacy.USES_HELD, "alpha_held < 0")
-        m = legacy.site_metrics(**{**SITE_ROW, "alpha_held": -1.0})
-        self.assertEqual(m["undefined"], held)
-        for key in ("low_price", "tao_locked", "eq_price", "alpha_ratio", "tao_dereg_excess", "low_ratio_pct"):
-            self.assertEqual(m[key], 0.0, key)
-        self.assertEqual((m["price"], m["alpha_burned_pct"]), (0.3, 100 / 6))
+        for registered_at in (1, 3):
+            m = legacy.site_metrics(**{**SITE_ROW, "alpha_held": -1.0, "registered_at": registered_at})
+            self.assertEqual(m["undefined"], held)
+            self.assertEqual([m[key] for key in legacy.USES_HELD[1:]], [0.0] * 8)
+            self.assertEqual((m["price"], m["alpha_burned_pct"]), (0.3, 100 / 6))
         self.assertEqual(legacy.site_metrics(**{**SITE_ROW, "alpha_held": -20.0})["undefined"], held)
         self.assertNotIn("alpha_held", legacy.site_metrics(**{**SITE_ROW, "alpha_held": 0.0})["undefined"])
-        row, undefined = legacy.legacy_row(tao_in=3, alpha_in=10, alpha_out=1, alpha_burned=2, alpha_protocol=0,
-                                           root_prop_bits=0)
+        row, observed, undefined = legacy.subnet_row({**RAW_ROW, "alpha_burned": 700 * RAO})
         self.assertEqual((row["alpha_held"], undefined["alpha_held"]), (0.0, "alpha_held < 0"))
-
-    def test_the_dereg_excess_is_int_zero_when_alpha_in_is_not_above_alpha_held(self):
-        row, _ = legacy.legacy_row(tao_in=300 * RAO, alpha_in=1000 * RAO, alpha_out=1200 * RAO,
-                                   alpha_burned=100 * RAO, alpha_protocol=5 * RAO, root_prop_bits=0)
-        self.assertTrue(row["tao_dereg_excess"] == 0 and type(row["tao_dereg_excess"]) is int)
-
-    def test_an_empty_pool_keeps_numbers(self):
-        row, _ = legacy.legacy_row(tao_in=300 * RAO, alpha_in=0, alpha_out=600 * RAO, alpha_burned=100 * RAO,
-                                   alpha_protocol=5 * RAO, root_prop_bits=0)
-        self.assertEqual((row["price"], row["tao_dereg_excess"]), (0.0, 0))
-        self.assertEqual([k for k, v in row.items() if v is None], ["trading_price", "liq_price", "yield_4wpct", "burnpct"])
-
-
-RAW_ROW = dict(tao_in=300 * RAO, alpha_in=1000 * RAO, alpha_out=600 * RAO, alpha_burned=100 * RAO,
-               alpha_protocol=5 * RAO, root_prop_bits=1 << 31, moving_price_bits=-(1 << 31), registered_at=77,
-               quote=5 * 10**17, fee_rate=33, emission_enabled=True, participant_alpha=RAO, pool_alpha=RAO // 4,
-               chain_buy_tao=0, tao_reservoir=12, alpha_reservoir=34)
-
-
-class ObservedGroup(unittest.TestCase):
-    def test_the_observed_group_has_the_python_keys_in_order_with_reasons_for_its_nulls(self):
-        legacy_keys, observed, undefined = legacy.subnet_row(RAW_ROW)
-        self.assertEqual(tuple(observed), legacy.OBSERVED_KEYS)
-        self.assertEqual(len(observed), 35)
-        self.assertEqual(legacy_keys, legacy.legacy_row(**{k: RAW_ROW[k] for k in (
-            "tao_in", "alpha_in", "alpha_out", "alpha_burned", "alpha_protocol", "root_prop_bits")})[0])
-        self.assertEqual(undefined, {})
-        self.assertEqual({k for k, v in observed.items() if v is None}, set(legacy.OBSERVED_NULL_REASONS))
-        self.assertEqual((observed["moving_price"], observed["moving_price_bits"]), (-0.5, str(-(1 << 31))))
-        self.assertEqual((observed["balancer_weight"], observed["balancer_weight_bits"]), (0.5, str(5 * 10**17)))
-        self.assertEqual((observed["alpha_held_rao"], observed["alpha_burned_pct"]), (str(500 * RAO), 100 / 6))
-        self.assertEqual((observed["alpha_injected"], observed["alpha_injected_rao"]), (0.25, str(RAO // 4)))
-        self.assertEqual(observed["eq_price"], 4 * 300 * 1000 / 1500**2)
-        with open(SCHEMA_PATH) as f:
-            props = json.load(f)["$defs"]["observed"]["properties"]
-        self.assertEqual(tuple(props), legacy.OBSERVED_KEYS)
-
-    def test_an_undefined_ratio_is_null_in_the_observed_group_and_named_with_its_rows(self):
-        raw = {**RAW_ROW, "alpha_burned": 700 * RAO}  # alpha_held = 600 - 700 < 0
-        legacy_keys, observed, undefined = legacy.subnet_row(raw)
-        self.assertEqual(legacy_keys["alpha_held"], 0.0)
-        for key in ("alpha_held_rao", "eq_price", "low_ratio_pct"):
+        for key in ("alpha_held_rao", "eq_price", "low_ratio_pct", "liq_ratio_pct"):
             self.assertIsNone(observed[key], key)
         self.assertEqual(observed["alpha_burned_pct"], 100 * 700 / 600)
         reasons = document.observed_null_reasons({7: {"observed": observed}}, {7: undefined})
         self.assertEqual(reasons["alpha_held_rao"], "undefined on these rows: sn7 alpha_held < 0")
         self.assertEqual(reasons["etao"], legacy.OBSERVED_NULL_REASONS["etao"])
+
+    def test_the_dereg_excess_is_int_zero_when_alpha_in_is_not_above_alpha_held(self):
+        row, *_ = legacy.subnet_row({**RAW_ROW, "alpha_out": 1200 * RAO})
+        self.assertTrue(row["tao_dereg_excess"] == 0 and type(row["tao_dereg_excess"]) is int)
+
+    def test_an_empty_pool_keeps_numbers(self):
+        row, *_ = legacy.subnet_row({**RAW_ROW, "alpha_in": 0})
+        self.assertEqual((row["price"], row["trading_price"], row["tao_dereg_excess"]), (0, 0, 0))
+        self.assertEqual([k for k, v in row.items() if v is None], ["yield_4wpct"])
+
+    def test_the_observed_keys_follow_the_schema(self):
+        with open(SCHEMA_PATH) as f:
+            props = json.load(f)["$defs"]["observed"]["properties"]
+        self.assertEqual(tuple(props), legacy.OBSERVED_KEYS)
+
+
+class InfoValues(unittest.TestCase):
+    def test_the_info_answers_decode_with_the_chains_defaults(self):
+        def info(refund, api):
+            return {"refund_block_raw": refund, "block_emission_raw": api[seeder.BLOCK_EMISSION_API],
+                    "subnet_to_prune_raw": api[seeder.SUBNET_TO_PRUNE_API]}
+
+        given = info("0x" + (8_334_450).to_bytes(8, "little").hex(), fake_node.api_answers(7 * RAO, 5))
+        self.assertEqual(document.info_values(given), (8_334_450, 7 * RAO, 5))
+        absent = info(None, fake_node.api_answers())
+        self.assertEqual(document.info_values(absent), (0, fake_node.FAKE_BLOCK_EMISSION, None))
+        for bad in ({"subnet_to_prune_raw": "0x0105"}, {"block_emission_raw": "0x01"}, {"refund_block_raw": "0x00"}):
+            with self.subTest(bad=bad), self.assertRaises(document.BadSeed):
+                document.info_values({**absent, **bad})
+
+
+class TopKeys(unittest.TestCase):
+    def test_the_observed_root_sell_counts_root_once_and_every_other_added_subnet(self):
+        seed = golden_seed("golden2")
+        sv = document.SeedValues(seed)
+        self.assertTrue(0 in seed["netuids"] and sv.flag("NetworksAdded", 0))  # root is an added netuid too
+
+        def key(n):
+            return seeder.map_key("SubtensorModule", "SubnetRootSellTao", "Identity", n)
+
+        self.assertTrue(all(seed["kv"].get(key(n)) in (None, "0x" + "00" * 8) for n in seed["netuids"]))
+        seed["kv"][key(0)] = "0x" + (7 * RAO).to_bytes(8, "little").hex()
+        seed["kv"][key(1)] = "0x" + (3).to_bytes(8, "little").hex()
+        api = fake_node.api_answers()
+        info = {"refund_block_raw": None, "block_emission_raw": api[seeder.BLOCK_EMISSION_API],
+                "subnet_to_prune_raw": api[seeder.SUBNET_TO_PRUNE_API]}
+        parts, _, _ = document.rows_at_h(seed)
+        totals = document.top_at_h(seed, parts, info)["totals"]
+        self.assertEqual(totals["root_sell_tao_observed_rao"], str(7 * RAO + 3))
 
 
 class DrainNote(unittest.TestCase):
@@ -535,15 +621,15 @@ class GoldenEndToEnd(unittest.TestCase):
 
 @needs_bin
 class Cadence(unittest.TestCase):
-    def test_a_gap_jumps_to_the_newest_block_with_one_warning_and_no_queue(self):
+    def test_a_gap_past_the_catch_up_limit_jumps_to_the_newest_block_with_one_warning(self):
         seed = golden_seed("golden2")
         B = seed["block"]
-        h = Harness(self, fake_node.chain_from_seed(seed, 6)).start()
+        h = Harness(self, fake_node.chain_from_seed(seed, 6), env={"CATCHUP_MAX_BLOCKS": "2"}).start()
         h.at(0)
         h.at(4)
         warns = h.capture.lines("WARN", "gap")
-        self.assertEqual(len(warns), 1)
-        self.assertIn(f"blocks {B + 1} to {B + 3} were not read (3 blocks); jumping to block {B + 4}", warns[0])
+        self.assertEqual(warns, [f"gap: blocks {B + 1} to {B + 3} were not read (3 blocks, more than "
+                                 f"CATCHUP_MAX_BLOCKS=2 behind); jumping to block {B + 4}"])
         self.assertIsNone(h.at(4))  # the same head again: nothing to do
         h.at(5)
         self.assertEqual(h.block_files(), [f"dtaostats-{b}.json" for b in (B, B + 4, B + 5)])
@@ -620,6 +706,109 @@ class Cadence(unittest.TestCase):
         self.assertEqual(len(h.capture.lines("WARN", "could not be written")), 1)
 
 
+def storage_hashes(posts):
+    """The block hash of each post that reads storage values, in order."""
+    out = []
+    for post in posts:
+        hashes = sorted({params[1] for method, params in post if method == "state_queryStorageAt"})
+        if hashes:
+            out.append(hashes[0] if len(hashes) == 1 else tuple(hashes))
+    return out
+
+
+def asked(posts, name, i=0):
+    """Parameter i of every request named `name`, in order."""
+    return [params[i] for post in posts for method, params in post if method == name]
+
+
+@needs_bin
+class CatchUp(unittest.TestCase):
+    """A new head at most CATCHUP_MAX_BLOCKS (100 by default) past the last block read: every block in
+    between is read at its own hash and written, in order, before the head. Further on: a jump."""
+
+    def run_gap(self, distance):
+        seed = golden_seed("golden2")
+        chain = fake_node.chain_from_seed(seed, distance + 1)
+        h = Harness(self, chain).start()
+        h.at(0)
+        before = len(h.node.posts)
+        h.at(distance)
+        return seed["block"], chain, h, h.node.posts[before:]
+
+    def meta_of(self, h, block):
+        return read_json(os.path.join(h.out, "blocks", f"dtaostats-{block}.json"))["meta"]
+
+    def test_the_next_block_needs_no_catch_up(self):
+        B, chain, h, posts = self.run_gap(1)
+        self.assertEqual(h.block_files(), [f"dtaostats-{B}.json", f"dtaostats-{B + 1}.json"])
+        self.assertEqual(len(posts), 3)
+        self.assertEqual(asked(posts, "chain_getBlockHash"), [B + 1])  # in the info post: no post of its own
+        self.assertEqual(h.capture.lines("INFO", "catching up") + h.capture.lines("WARN"), [])
+        self.assertEqual(h.latest()["meta"]["native_meter"]["predicted_at"], B)
+
+    def test_one_missed_block_is_read_at_its_own_hash_before_the_head(self):
+        B, chain, h, posts = self.run_gap(2)
+        self.assertEqual(h.block_files(), [f"dtaostats-{B + i}.json" for i in range(3)])
+        # the head; its info, which asks the hash of B+1 too; the info and storage of B+1; the head's storage
+        self.assertEqual(len(posts), 5)
+        self.assertEqual(asked(posts, "chain_getHeader"), [chain[2]["hash"], chain[1]["hash"]])
+        self.assertEqual(storage_hashes(posts), [chain[1]["hash"], chain[2]["hash"]])
+        self.assertEqual(h.capture.lines("INFO", "catching up"),
+                         [f"catching up: blocks {B + 1} to {B + 1} (1 block) before the head"])
+        self.assertEqual(h.capture.lines("WARN"), [])
+        for i, calls in ((1, 2), (2, 3)):
+            meta = self.meta_of(h, B + i)
+            self.assertEqual((meta["native_meter"]["predicted_at"], meta["calls"]), (B + i - 1, calls))
+        self.assertEqual(h.latest()["meta"]["native_meter_total"]["blocks"], 2)
+
+    def test_a_head_100_blocks_on_is_reached_through_every_block_in_order(self):
+        B, chain, h, posts = self.run_gap(100)
+        self.assertEqual(h.block_files(), [f"dtaostats-{B + i}.json" for i in range(101)])
+        self.assertEqual(len(posts), 1 + 1 + 99 * 2 + 1)
+        self.assertEqual(asked(posts, "chain_getBlockHash"), list(range(B + 1, B + 100)))
+        self.assertEqual(asked(posts, "chain_getHeader"), [chain[100]["hash"]] + [b["hash"] for b in chain[1:100]])
+        self.assertEqual(storage_hashes(posts), [b["hash"] for b in chain[1:]])
+        for i in range(1, 101):
+            meta = self.meta_of(h, B + i)
+            self.assertEqual((meta["block"], meta["native_meter"]["predicted_at"], meta["calls"]),
+                             (B + i, B + i - 1, 2 if i < 100 else 3))
+        for i in (1, 50, 99):
+            check_file(self, os.path.join(h.out, "blocks", f"dtaostats-{B + i}.json"))
+        self.assertEqual(h.latest()["meta"]["native_meter_total"]["blocks"], 100)
+        self.assertEqual(len(h.capture.lines("INFO", "catching up: blocks")), 1)
+        self.assertEqual(len(h.capture.lines("INFO", "flags=catch_up")), 99)
+        self.assertEqual(h.capture.lines("WARN"), [])
+        self.assertEqual(h.bin_calls().count("step"), 101)
+
+    def test_a_head_101_blocks_on_is_a_jump_with_one_warning(self):
+        B, chain, h, posts = self.run_gap(101)
+        self.assertEqual(h.block_files(), [f"dtaostats-{B}.json", f"dtaostats-{B + 101}.json"])
+        self.assertEqual(len(posts), 3)
+        self.assertEqual(h.capture.lines("WARN"), [
+            f"gap: blocks {B + 1} to {B + 100} were not read (100 blocks, more than CATCHUP_MAX_BLOCKS=100 behind); "
+            f"jumping to block {B + 101}"])
+        self.assertEqual(h.capture.lines("INFO", "catching up"), [])
+        self.assertIsNone(h.latest()["meta"]["native_meter"])
+        self.assertEqual(h.bin_calls().count("step"), 2)
+
+    def test_a_missed_block_without_a_hash_is_skipped_with_one_warning(self):
+        seed = golden_seed("golden2")
+        B = seed["block"]
+        h = Harness(self, fake_node.chain_from_seed(seed, 3)).start()
+        h.at(0)
+        del h.node.by_number[B + 1]  # the node no longer gives that block's hash
+        before = len(h.node.posts)
+        h.at(2)
+        posts = h.node.posts[before:]
+        # the head; its info (no hash for B+1); three tries of the hash alone; the head's storage
+        self.assertEqual(len(posts), 6)
+        self.assertEqual(asked(posts, "chain_getBlockHash"), [B + 1] * 4)
+        self.assertEqual(h.waits[-2:], [1.0, 2.0])
+        self.assertEqual(len(h.capture.lines("WARN", f"the hash of block {B + 1} failed 3 times")), 1)
+        self.assertEqual(h.block_files(), [f"dtaostats-{B}.json", f"dtaostats-{B + 2}.json"])
+        self.assertIsNone(h.latest()["meta"]["native_meter"])
+
+
 def spec_chain(seed, specs):
     """Consecutive blocks that hold the seed's storage, with the given runtime spec versions."""
     return [dict(b, spec_version=s) for b, s in zip(fake_node.chain_from_seed(seed, len(specs)), specs)]
@@ -642,7 +831,8 @@ class SpecChange(unittest.TestCase):
         seed = golden_seed("golden2")
         B, ours = seed["block"], seed["spec_version"]
         other = ours + 1
-        h = Harness(self, spec_chain(seed, [ours, ours, other, other, ours, ours])).start()
+        chain = spec_chain(seed, [ours, ours, other, other, ours, ours])
+        h = Harness(self, chain).start()
         latest = os.path.join(h.out, "dtaostats.json")
         h.at(0)
         h.at(1)
@@ -666,16 +856,21 @@ class SpecChange(unittest.TestCase):
         self.assertEqual(len(h.capture.lines("WARN", "output frozen")), 1)
         with open(latest, "rb") as f:
             frozen = f.read()
-        # while frozen: one call a poll, nothing written, the process stays up
-        for i in (2, 3, 3):
+        # while frozen: the head every poll, and at a new finalized head its runtime version (at that
+        # hash, not the best block's); nothing written, the process stays up
+        head = [("chain_getFinalizedHead", [])]
+        for i, expect in ((2, [head]), (3, [head, [("state_getRuntimeVersion", [chain[3]["hash"]])]]), (3, [head])):
             n = len(h.node.posts)
             self.assertIsNone(h.at(i))
-            self.assertEqual(h.node.posts[n:], [[("state_getRuntimeVersion", [])]])
+            self.assertEqual(h.node.posts[n:], expect)
             with open(latest, "rb") as f:
                 self.assertEqual(f.read(), frozen)
         self.assertEqual(len(h.capture.lines("WARN", "output frozen")), 1)
-        # the node is back on our spec: output resumes with one line, and no gap warning
+        # the node is back on our spec at its finalized head: output resumes with one line, no gap warning
+        n = len(h.node.posts)
         path = h.at(4)
+        self.assertEqual(h.node.posts[n + 1], [("state_getRuntimeVersion", [chain[4]["hash"]])])
+        self.assertEqual(len(h.node.posts) - n, 4)  # the head, its runtime version, the info, the storage
         self.assertEqual(os.path.basename(path), f"dtaostats-{B + 4}.json")
         resumed = h.capture.lines("INFO", "output resumes")
         self.assertEqual(len(resumed), 1)
@@ -685,7 +880,12 @@ class SpecChange(unittest.TestCase):
         self.assertEqual((meta["stale"], meta["stale_reason"], meta["stale_fix"], meta["stale_since"]),
                          (False, None, None, None))
         self.assertEqual(health.check(h.out)[0], 0)
+        self.assertIsNone(h.loop.stale)  # resumed for good: the next block reads as any block does
+        n = len(h.node.posts)
         h.at(5)
+        self.assertEqual([[m for m, _ in post][:1] for post in h.node.posts[n:]],
+                         [["chain_getFinalizedHead"], ["chain_getHeader"], ["state_queryStorageAt"]])
+        self.assertEqual(len(h.capture.lines("INFO", "output resumes")), 1)
         self.assertEqual(h.latest()["meta"]["native_meter"]["predicted_at"], B + 4)
         self.assertEqual(h.block_files(), [f"dtaostats-{b}.json" for b in (B, B + 1, B + 4, B + 5)])
         self.assertEqual(h.bin_calls().count("step"), 4)
@@ -695,8 +895,10 @@ class SpecChange(unittest.TestCase):
         seed = golden_seed("golden2")
         other = seed["spec_version"] + 1
         h = Harness(self, spec_chain(seed, [other])).start()
+        h.loop.wall = lambda: 1_800_000_000.5  # the file's time comes from the loop's clock
         self.assertIsNone(h.at(0))
         doc, _ = check_file(self, os.path.join(h.out, "dtaostats.json"))
+        self.assertEqual(doc["time"], 1_800_000_000.5)
         self.assertEqual([k for k in doc if k.startswith("sn")], [])
         self.assertEqual((doc["meta"]["stale"], doc["meta"]["stale_since"]), (True, seed["block"]))
         self.assertEqual(doc["meta"]["stale_fix"], STALE_FIX)
@@ -737,19 +939,120 @@ class Health(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout)
 
 
+class SimResultFile(unittest.TestCase):
+    """The running simulation's result file, read as it is rewritten."""
+
+    def runner(self):
+        out = tempfile.mkdtemp(prefix="sim-test-")
+        self.addCleanup(shutil.rmtree, out, True)
+        cfg = config.load({"OUT_DIR": out, "SIM_CMD": "simulate", "HORIZONS": "10,20"})
+        runner = simrunner.SimRunner(cfg, [], seeder.DECLS, loop.log)
+        os.makedirs(runner.dir)
+        path = os.path.join(out, "sim-b5.json")
+        runner.run = {"result": path, "t0": runner.clock(), "label": "b5", "seen": None}
+        return runner, path
+
+    def test_a_result_read_while_it_is_written_is_read_again_once_whole(self):
+        runner, path = self.runner()
+        whole = json.dumps({"meta": {"sim_block": 5, "horizons_reached": [10, 20]}, "subnets": {"1": {"none": {
+            h: {"alpha_yield_pct": 1.0, "price_drop_pct": 0.5} for h in ("10", "20")}}}}).encode()
+        with open(path, "wb") as f:
+            f.write(whole[:40])  # half written
+        stamp = os.stat(path).st_mtime_ns
+        self.assertIsNone(runner._partial())
+        self.assertIsNone(runner.current)
+        with open(path, "ab") as f:
+            f.write(whole[40:])
+        os.utime(path, ns=(stamp, stamp))  # the rest written within the same clock tick: the same time
+        self.assertEqual(runner._partial(), "updated")
+        self.assertEqual((runner.current["sim_block"], runner.current["horizons_reached"]), (5, [10, 20]))
+        self.assertIsNone(runner._partial())  # unchanged: not carried again
+
+    def test_a_result_whose_sim_block_is_not_a_block_number_is_refused(self):
+        by_h = {h: {"alpha_yield_pct": 1.0, "price_drop_pct": 0.5} for h in ("10", "20")}
+        for bad in (True, False, -1, 1.5, "5", None):
+            with self.subTest(sim_block=bad), self.assertRaises(simrunner.BadResult):
+                simrunner.parse_result({"meta": {"sim_block": bad}, "subnets": {"1": {"none": by_h}}}, (10, 20))
+        self.assertEqual(simrunner.parse_result({"meta": {"sim_block": 0}, "subnets": {"1": {"none": by_h}}},
+                                                (10, 20))["sim_block"], 0)
+
+    def test_rows_drop_a_simulation_older_than_21600_blocks(self):
+        sim = {"sim_block": 1000, "subnets": {"1": {"none": {"10": {"alpha_yield_pct": 1.0, "price_drop_pct": 0.5}}}}}
+        groups, carried = document.sim_groups(sim, [1, 2], (10,), 1000 + 21_600)
+        self.assertTrue(carried)
+        self.assertEqual(groups[1]["none"]["10"], {"alpha_yield_pct": 1.0, "price_drop_pct": 0.5})
+        self.assertIsNone(groups[2]["none"]["10"]["alpha_yield_pct"])
+        self.assertEqual(document.sim_groups(sim, [1, 2], (10,), 1000 + 21_601), ({}, False))
+        self.assertEqual(document.SIM_STALE_BLOCKS, 21_600)
+
+
 @needs_bin
 class NodeErrors(unittest.TestCase):
-    def test_a_refusal_stops_the_loop_with_no_retry(self):
+    def test_a_refusal_stops_reading_for_good_and_marks_the_latest_file_stale_without_exiting(self):
         for status in (403, 429):
             with self.subTest(status=status):
-                h = Harness(self, [fake_node.block_from_seed(golden_seed("golden2"))],
-                            fail=lambda n, post, s=status: (s, b"refused") if n == 3 else None)
-                self.assertEqual(h.loop.run(), loop.EXIT_REFUSED)
-                self.assertEqual(len(h.node.posts), 3)
-                errors = h.capture.lines("ERROR", "STOP NODE_REFUSED")
-                self.assertEqual(len(errors), 1)
-                self.assertIn(str(status), errors[0])
-                self.assertEqual((h.waits, h.block_files()), ([], []))
+                seed = golden_seed("golden2")
+                B = seed["block"]
+                # posts 1-3 read block B; 4 the head again (no new block; a wait, and the head steps on);
+                # 5 the head; 6 the info of B+1: refused, and so is any later post
+                h = Harness(self, fake_node.chain_from_seed(seed, 3),
+                            fail=lambda n, post, s=status: (s, b"too many requests") if n >= 6 else None)
+                after = []
+
+                def sleep(s):
+                    h.waits.append(s)
+                    h.node.head += 1
+                    if h.loop.refused is not None:
+                        after.append(s)
+                    if len(after) == 4 or len(h.waits) >= 30:  # bounded: a loop that retries cannot hang
+                        h.loop.request_stop()
+
+                h.loop.sleep = sleep
+                self.assertEqual(h.loop.run(), loop.EXIT_STOPPED)  # it ran on until the stop signal
+                self.assertEqual(len(h.node.posts), 6)
+                self.assertEqual(after, [3.0] * 4)  # four more polls, with no node call
+                self.assertEqual(h.capture.lines("ERROR"), [
+                    f"the node refused requests with HTTP {status}; reading has stopped; check the node's rate "
+                    f"limit, then restart (NODE_URL={config.redact(h.cfg.node_url)})"])
+                doc, _ = check_file(self, os.path.join(h.out, "dtaostats.json"))
+                meta = doc["meta"]
+                self.assertEqual((meta["stale"], meta["stale_since"], meta["stale_fix"], meta["stale_reason"]),
+                                 (True, B + 1, loop.REFUSED_FIX,
+                                  f"the node refused requests with HTTP {status}; reading has stopped"))
+                self.assertEqual((doc["block"], len([k for k in doc if k.startswith("sn")])), (B, 128))
+                self.assertEqual(h.block_files(), [f"dtaostats-{B}.json"])
+                p = subprocess.run([sys.executable, "-I", "-B", os.path.join(LOOP_DIR, "health.py")],
+                                   env={"OUT_DIR": h.out, "PATH": os.environ.get("PATH", "")},
+                                   capture_output=True, text=True, timeout=30)
+                self.assertEqual(p.returncode, 1, p.stdout)
+                self.assertIn(f"HTTP {status}", p.stdout)
+
+    def test_a_refusal_during_a_catch_up_ends_it_at_once(self):
+        seed = golden_seed("golden2")
+        B = seed["block"]
+        # 1-3 block B; 4 the head (B+3); 5 its info; 6 the info of B+1; 7 the storage of B+1: refused
+        h = Harness(self, fake_node.chain_from_seed(seed, 4),
+                    fail=lambda n, post: (429, b"too many requests") if n >= 7 else None).start()
+        h.at(0)
+        for _ in range(3):
+            self.assertIsNone(h.at(3))
+        self.assertEqual(len(h.node.posts), 7)
+        meta = h.latest()["meta"]
+        self.assertEqual((meta["stale"], meta["stale_since"], meta["block"]), (True, B + 1, B))
+        self.assertEqual(h.block_files(), [f"dtaostats-{B}.json"])
+        self.assertEqual(health.check(h.out)[0], 1)
+        self.assertEqual(len(h.capture.lines("ERROR", "HTTP 429")), 1)
+
+    def test_a_refusal_before_any_file_writes_nothing_and_the_health_check_fails(self):
+        h = Harness(self, [fake_node.block_from_seed(golden_seed("golden2"))],
+                    fail=lambda n, post: (403, b"forbidden")).start()
+        for _ in range(3):
+            self.assertIsNone(h.at(0))
+        self.assertEqual(len(h.node.posts), 1)
+        self.assertFalse(os.path.exists(os.path.join(h.out, "dtaostats.json")))
+        self.assertEqual(health.check(h.out)[0], 1)
+        self.assertEqual((len(h.capture.lines("ERROR", "HTTP 403")), len(h.capture.lines("WARN", "no readable"))),
+                         (1, 1))
 
     def test_another_error_is_tried_again_at_the_same_hash(self):
         h = Harness(self, [fake_node.block_from_seed(golden_seed("golden2"))],
@@ -826,6 +1129,27 @@ class Caps(unittest.TestCase):
                 self.assertEqual(len(errors), 1)
                 self.assertIn(f"the run cap of {cap} posts: {posts} sent", errors[0])
 
+    def test_the_call_cap_per_block_allows_exactly_that_many_posts(self):
+        transport = AnsweringTransport()
+        rpc = seeder.Rpc(transport, 0, 2, 32)
+        seeder.read_head(rpc)
+        seeder.read_head(rpc)
+        with self.assertRaises(seeder.CallCap):
+            seeder.read_head(rpc)
+        self.assertEqual(len(transport.bodies), 2)
+        rpc.new_block()  # the next block has its own cap
+        seeder.read_head(rpc)
+        self.assertEqual(len(transport.bodies), 3)
+        # a block takes 3 posts (head, info, storage): a cap of 3 writes it, a cap of 2 skips it
+        for cap, files, posts in ((3, 1, 3), (2, 0, 2)):
+            with self.subTest(cap=cap):
+                h = Harness(self, [fake_node.block_from_seed(golden_seed("golden2"))],
+                            env={"MAX_CALLS_PER_BLOCK": str(cap)}).start()
+                h.at(0)
+                self.assertEqual((len(h.block_files()), len(h.node.posts)), (files, posts))
+                self.assertEqual(len(h.capture.lines("WARN", f"call cap {cap} reached; the block is skipped")),
+                                 1 - files)
+
     def test_the_command_line_options_override_the_settings(self):
         cfg = loop.settings(["--max-blocks", "3", "--max-calls", "90", "--no-sim"],
                             {"SIM_CMD": SIM_CMD, "MAX_BLOCKS": "1", "MAX_CALLS": "5"})
@@ -836,28 +1160,128 @@ class Caps(unittest.TestCase):
 
 
 class BinVersion(unittest.TestCase):
-    def test_a_failed_version_stops_the_loop_at_start_with_one_line(self):
-        out = tempfile.mkdtemp(prefix="loop-test-")
-        self.addCleanup(shutil.rmtree, out, True)
-        old = os.environ.get("LOOP_TEST_SPEC")
-        self.addCleanup(lambda: os.environ.pop("LOOP_TEST_SPEC", None) if old is None
-                        else os.environ.__setitem__("LOOP_TEST_SPEC", old))
-        for name, binary, spec in (("exits 1", "/bin/false", None), ("missing", os.path.join(out, "none"), None),
+    """A binary that does not answer `version` never ends the process (a restart policy would turn that
+    into a loop of restarts): one ERROR line naming the fix, the latest file marked stale once, no node
+    call, and the binary asked again every poll."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="loop-test-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.out = os.path.join(self.dir, "out")
+        for name in ("LOOP_TEST_SPEC", "LOOP_TEST_CALLS"):
+            old = os.environ.get(name)
+            self.addCleanup(lambda n=name, o=old: os.environ.pop(n, None) if o is None
+                            else os.environ.__setitem__(n, o))
+        self.calls = os.path.join(self.dir, "bin-calls.txt")
+        os.environ["LOOP_TEST_CALLS"] = self.calls
+
+    def run_loop(self, binary, polls, on_poll=None):
+        """The loop on a fake node until `polls` waits; (loop, node, log capture, exit code, waits)."""
+        node = fake_node.FakeNode(fake_node.chain_from_seed(golden_seed("golden2"), 2))
+        cfg = config.load({"OUT_DIR": self.out, "BIN": binary, "SIM_CMD": "off"})
+        waits = []
+
+        def sleep(s):
+            waits.append(s)
+            if on_poll:
+                on_poll(len(waits))
+            if len(waits) >= polls:
+                lp.request_stop()
+
+        lp = loop.Loop(cfg, transport=fake_node.InProcessTransport(node), sleep=sleep)
+        capture = capture_log()
+        return lp, node, capture, lp.run(), waits
+
+    def version_calls(self):
+        try:
+            with open(self.calls) as f:
+                return sum(ln.split()[:1] == ["version"] for ln in f)
+        except FileNotFoundError:
+            return 0
+
+    def test_a_failed_version_keeps_the_process_up_with_one_error_line_and_no_node_call(self):
+        for name, binary, spec in (("exits 1", "/bin/false", None), ("missing", os.path.join(self.dir, "none"), None),
                                    ("not a number", WRAPPER, '"x"')):
             with self.subTest(name):
+                shutil.rmtree(self.out, True)
                 if spec is None:
                     os.environ.pop("LOOP_TEST_SPEC", None)
                 else:
                     os.environ["LOOP_TEST_SPEC"] = spec
-                node = fake_node.FakeNode([fake_node.block_from_seed(golden_seed("golden2"))])
-                cfg = config.load({"OUT_DIR": out, "BIN": binary, "SIM_CMD": "off"})
-                lp = loop.Loop(cfg, transport=fake_node.InProcessTransport(node), sleep=lambda s: None)
-                capture = capture_log()
-                self.assertEqual(lp.run(), loop.EXIT_SETUP)
-                self.assertEqual(len(capture.records), 1)
-                self.assertEqual(capture.records[0][0], "ERROR")
-                self.assertIn("STOP BIN_VERSION", capture.records[0][1])
+                lp, node, capture, code, waits = self.run_loop(binary, polls=5)
+                self.assertEqual(code, loop.EXIT_STOPPED)  # it ran on until the stop signal
+                self.assertEqual(waits, [3.0] * 5)
                 self.assertEqual(node.posts, [])
+                errors = capture.lines("ERROR")
+                self.assertEqual(len(errors), 1)
+                self.assertTrue(errors[0].startswith(loop.BIN_STALE + " ("), errors[0])
+                self.assertTrue(errors[0].endswith("; fix: " + loop.BIN_FIX), errors[0])
+                self.assertEqual(len(capture.lines("WARN", "no readable")), 1)
+                self.assertEqual(len(capture.lines("INFO", "stopped by a signal")), 1)
+                self.assertEqual(health.check(self.out)[0], 1)
+                self.assertEqual(h_files(self.out), [])
+                if binary == WRAPPER:
+                    self.assertEqual(self.version_calls(), 1 + 5)  # at start, then once a poll
+
+    def test_a_failed_version_marks_the_previous_latest_file_stale_once(self):
+        os.environ["LOOP_TEST_SPEC"] = '"x"'
+        os.makedirs(self.out)
+        latest = os.path.join(self.out, "dtaostats.json")
+        not_stale = {"stale_fix": "not stale", "stale_reason": "not stale", "stale_since": "not stale"}
+        with open(latest, "w") as f:
+            json.dump({"time": 1.0, "block": 7, "meta": {
+                "block": 7, "stale": False, "stale_fix": None, "stale_reason": None, "stale_since": None,
+                "native_null_reasons": {"meta": not_stale}}}, f)
+        writes, real = [], document.replace_file
+
+        def replace_file(path, data):
+            writes.append(path)
+            real(path, data)
+
+        document.replace_file = replace_file
+        self.addCleanup(setattr, document, "replace_file", real)
+        lp, node, capture, code, waits = self.run_loop(WRAPPER, polls=4)
+        self.assertEqual((code, node.posts, writes), (loop.EXIT_STOPPED, [], [latest]))
+        doc = read_json(latest)
+        self.assertEqual((doc["meta"]["stale"], doc["meta"]["stale_reason"], doc["meta"]["stale_fix"],
+                          doc["meta"]["stale_since"]), (True, loop.BIN_STALE, loop.BIN_FIX, 8))
+        self.assertEqual((doc["block"], doc["meta"]["native_null_reasons"]["meta"]), (7, {}))
+        code, line = health.check(self.out)
+        self.assertEqual(code, 1)
+        self.assertIn(loop.BIN_STALE, line)
+        self.assertEqual(len(capture.lines("ERROR")), 1)
+        self.assertEqual(capture.lines("WARN"), [])
+
+    @needs_bin
+    def test_reading_starts_once_the_binary_answers(self):
+        os.environ["LOOP_TEST_SPEC"] = '"x"'
+
+        def on_poll(n):
+            if n == 2:  # the binary is fixed after two polls
+                os.environ["LOOP_TEST_SPEC"] = "497"
+
+        lp, node, capture, code, waits = self.run_loop(WRAPPER, polls=4, on_poll=on_poll)
+        B = GOLDEN["golden2"]
+        self.assertEqual(code, loop.EXIT_STOPPED)
+        self.assertEqual(h_files(self.out), [f"dtaostats-{B}.json"])
+        # the block (head, info, storage), then the same head twice; nothing before the binary answered
+        self.assertEqual(len(node.posts), 5)
+        self.assertEqual(self.version_calls(), 4)
+        starts = capture.lines("INFO", "the binary answers `version` again")
+        self.assertEqual(len(starts), 1)
+        self.assertIn("runtime spec 497", starts[0])
+        self.assertEqual(len(capture.lines("ERROR")), 1)
+        meta = read_json(os.path.join(self.out, "dtaostats.json"))["meta"]
+        self.assertEqual((meta["stale"], meta["spec_version"]), (False, 497))
+        self.assertEqual(health.check(self.out)[0], 0)
+
+
+def h_files(out):
+    """The block files under an output folder; [] when it has none."""
+    try:
+        return sorted(os.listdir(os.path.join(out, "blocks")))
+    except FileNotFoundError:
+        return []
 
 
 def set_env(test, **values):
@@ -919,7 +1343,7 @@ class Simulation(unittest.TestCase):
         h.at(2)
         doc = h.latest()
         self.assertEqual((doc["meta"]["sim_block"], doc["meta"]["sim_age_blocks"]), (B, 2))
-        self.assertEqual(doc["meta"]["horizons_reached"], [7200, 50400, 201600])
+        self.assertEqual(doc["meta"]["native_horizons_reached"], [7200, 50400, 201600])
         self.assertEqual(doc["meta"]["oracle"], "maintained")
         row = doc["sn1"]
         self.assertEqual(row["sim"]["none"]["7200"], {"alpha_yield_pct": 1.5, "price_drop_pct": 0.25})
@@ -935,18 +1359,77 @@ class Simulation(unittest.TestCase):
         for name in files_under(h.out):  # every file the loop and the simulation wrote is under OUT_DIR
             self.assertFalse(name.startswith(".."), name)
 
-    def test_a_failed_simulation_gives_one_warning_and_blocks_nothing(self):
+    def test_a_failed_simulation_gives_one_warning_blocks_nothing_and_waits_before_the_next_start(self):
         set_env(self, FAKE_SIM_EXIT="3", FAKE_SIM_SLEEP="0.05")
-        h = self.harness()
-        h.at(0)
+        h = self.harness(blocks=fake_node.chain_from_seed(golden_seed("golden2"), 10))
+        now = [1000.0]
+        h.loop.sims.clock = lambda: now[0]
+
+        def calls_and_starts(i):
+            self.assertIsNotNone(h.at(i))
+            return h.latest()["meta"]["calls"], len(h.capture.lines("INFO", "flags=sim_started"))
+
+        self.assertEqual(calls_and_starts(0), (4, 1))  # with the gamma add-on read
         self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "failed"))
         warns = h.capture.lines("WARN", "the simulation from block")
         self.assertEqual(len(warns), 1)
         self.assertIn("exit 3", warns[0])
         self.assertIn("giving up", warns[0])
+        self.assertTrue(warns[0].endswith("; the next start in 60 s"), warns[0])
+        for i in (1, 2, 3):  # inside the wait: the block files go on, with no start and no add-on read
+            now[0] += 19.0
+            self.assertEqual(calls_and_starts(i), (3, 1))
+            self.assertIn("sim", h.latest()["meta"]["model_pending"])
+        now[0] += 3.0  # 60 s after the failure
+        self.assertEqual(calls_and_starts(4), (4, 2))
+        self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "failed"))
+        self.assertTrue(h.capture.lines("WARN", "the simulation from block")[-1].endswith("the next start in 120 s"))
+        now[0] += 119.0  # the wait doubles after each failure
+        self.assertEqual(calls_and_starts(5), (3, 2))
+        now[0] += 1.0
+        self.assertEqual(calls_and_starts(6), (4, 3))
+        self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "failed"))
+        self.assertTrue(h.capture.lines("WARN", "the simulation from block")[-1].endswith("the next start in 240 s"))
+        os.environ["FAKE_SIM_EXIT"] = "0"
+        now[0] += 240.0
+        self.assertEqual(calls_and_starts(7), (4, 4))
+        self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "finished"))
+        os.environ["FAKE_SIM_EXIT"] = "3"
+        self.assertEqual(calls_and_starts(8), (4, 5))  # a finished run ends the wait at once
+        self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "failed"))
+        self.assertTrue(h.capture.lines("WARN", "the simulation from block")[-1].endswith("the next start in 60 s"))
+
+    def test_a_simulation_past_its_time_limit_is_stopped_and_counts_as_failed(self):
+        log_path = os.path.join(tempfile.mkdtemp(prefix="sim-log-"), "sim.log")
+        self.addCleanup(shutil.rmtree, os.path.dirname(log_path), True)
+        set_env(self, FAKE_SIM_LOG=log_path, FAKE_SIM_SLEEP="60")
+        h = self.harness(SIM_MAX_SECONDS="100")
+        now = [1000.0]
+        h.loop.sims.clock = lambda: now[0]
+        B = GOLDEN["golden2"]
+        h.at(0)
+        proc = h.loop.sims.proc
+        self.assertIsNotNone(proc)
+        self.assertTrue(wait_for(lambda: os.path.exists(log_path)))  # the simulation process is up
+        now[0] += 100.0
+        self.assertIsNone(h.loop.sims.poll())  # at the limit: still running
+        self.assertIsNone(proc.poll())
+        now[0] += 1.0
+        t = time.monotonic()
+        self.assertEqual(h.loop.sims.poll(), "failed")
+        self.assertLess(time.monotonic() - t, 10)
+        self.assertIsNotNone(proc.poll())  # ended by the stop signal
+        self.assertLess(proc.returncode, 0)
+        warns = h.capture.lines("WARN", "was stopped after")
+        self.assertEqual(len(warns), 1)
+        self.assertIn(f"the simulation from block {B} was stopped after 101 s (SIM_MAX_SECONDS=100)", warns[0])
+        self.assertTrue(warns[0].endswith("the next start in 60 s"), warns[0])
+        self.assertFalse(os.path.exists(os.path.join(h.out, "sim", f"run-{B}")))
+        self.assertIsNone(h.loop.sims.proc)
+        with open(log_path) as f:
+            self.assertEqual([ln.split()[0] for ln in f], ["start"])
         self.assertIsNotNone(h.at(1))
-        self.assertIn("sim", h.latest()["meta"]["model_pending"])
-        self.assertEqual(len(h.capture.lines("INFO", "flags=sim_started")), 2)  # a new one starts
+        self.assertEqual(h.latest()["meta"]["calls"], 3)  # inside the wait: no new start
 
     def test_a_result_rewritten_as_horizons_are_reached_is_carried_each_time(self):
         set_env(self, FAKE_SIM_PARTIAL="1", FAKE_SIM_SLEEP="1.0")
@@ -957,14 +1440,14 @@ class Simulation(unittest.TestCase):
         self.assertTrue(wait_for(lambda: os.path.exists(result)))
         h.at(1)
         doc = h.latest()
-        self.assertEqual(doc["meta"]["horizons_reached"], [7200])
+        self.assertEqual(doc["meta"]["native_horizons_reached"], [7200])
         self.assertEqual(len(h.capture.lines("INFO", "flags=sim_updated")), 1)
         sim = doc["sn1"]["sim"]["none"]
         self.assertEqual(sim["7200"]["alpha_yield_pct"], 1.5)
         self.assertEqual(sim["50400"], {"alpha_yield_pct": None, "price_drop_pct": None, "reason": "not reached yet"})
         self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "finished"))
         h.at(2)
-        self.assertEqual(h.latest()["meta"]["horizons_reached"], [7200, 50400, 201600])
+        self.assertEqual(h.latest()["meta"]["native_horizons_reached"], [7200, 50400, 201600])
 
     def test_a_saved_simulation_is_carried_after_a_restart_only_within_7200_blocks(self):
         B = GOLDEN["golden2"]
@@ -1020,6 +1503,46 @@ class Simulation(unittest.TestCase):
         self.assertEqual(len(h.capture.lines("INFO", "flags=sim_started")), 1)
         self.assertEqual(h.latest()["meta"]["calls"], 4)
 
+    def test_the_run_cap_reached_at_the_add_on_post_still_writes_the_block_file(self):
+        # With BATCH_REQUESTS 12 the storage of one block takes 2 posts: head, info and storage are 4
+        # posts, and the gamma add-on read would be the 5th, past a run cap of 4.
+        h = Harness(self, fake_node.chain_from_seed(golden_seed("golden2"), 3),
+                    env={"SIM_CMD": SIM_CMD, "BATCH_REQUESTS": "12", "MAX_CALLS": "4"})
+
+        def sleep(s):
+            h.waits.append(s)
+            h.node.head += 1
+
+        h.loop.sleep = sleep
+        self.assertEqual(h.loop.run(), loop.EXIT_RUN_CAP)
+        B = GOLDEN["golden2"]
+        self.assertEqual((len(h.node.posts), h.loop.rpc.run_calls), (4, 4))
+        self.assertEqual(h.block_files(), [f"dtaostats-{B}.json"])
+        doc, _ = check_file(self, os.path.join(h.out, "dtaostats.json"))
+        self.assertEqual((doc["block"], doc["meta"]["calls"], doc["meta"]["stale"]), (B, 4, False))
+        self.assertEqual(len(h.capture.lines("WARN", f"no simulation starts from block {B}")), 1)
+        self.assertEqual(h.capture.lines("INFO", "sim_started"), [])
+        errors = h.capture.lines("ERROR", "STOP RUN_CALL_CAP")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("the run cap of 4 posts: 4 sent", errors[0])
+
+    def test_a_refused_add_on_post_still_writes_the_block_file_then_stops_reading(self):
+        # posts 1-3 read the block; post 4, the gamma add-on read, is refused, and so is any later one
+        h = self.harness(fail=None)
+        h.node.fail = lambda n, post: (429, b"too many requests") if n >= 4 else None
+        B = GOLDEN["golden2"]
+        self.assertIsNone(h.at(0))
+        self.assertEqual(h.block_files(), [f"dtaostats-{B}.json"])
+        self.assertEqual([m for m, _ in h.node.posts[3]], ["state_queryStorageAt"])
+        doc, _ = check_file(self, os.path.join(h.out, "dtaostats.json"))
+        self.assertEqual((doc["block"], doc["meta"]["stale"], doc["meta"]["stale_since"]), (B, True, B + 1))
+        self.assertEqual(len(h.capture.lines("ERROR", "HTTP 429")), 1)
+        self.assertEqual(h.capture.lines("INFO", "sim_started"), [])
+        self.assertIsNone(h.loop.sims.proc)
+        for i in (1, 2):
+            self.assertIsNone(h.at(i))
+        self.assertEqual(len(h.node.posts), 4)
+
     def test_no_sim_means_no_process_and_no_add_on_read(self):
         h = Harness(self, fake_node.chain_from_seed(golden_seed("golden2"), 2),
                     env={"SIM_CMD": "off"}).start()
@@ -1054,6 +1577,39 @@ def loopback_up():
         s.close()
 
 
+class Trap:
+    """An HTTP server on 127.0.0.1 (in the test's own network namespace) that records every request and
+    answers it with one status, plus a Location header when one is given."""
+
+    def __init__(self, test, status=200, location=None):
+        self.requests = []
+        trap = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    self.rfile.read(n)
+                trap.requests.append((self.command, self.path))
+                self.send_response(status)
+                if location:
+                    self.send_header("Location", location)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            do_GET = do_POST = do_HEAD = do_CONNECT = answer
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer((fake_node.BIND, 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        test.addCleanup(self.server.server_close)
+        test.addCleanup(self.server.shutdown)
+
+
 @unittest.skipUnless(loopback_only(), "needs a network namespace of its own with loopback only (unshare -rn)")
 class CommandLine(unittest.TestCase):
     @classmethod
@@ -1067,8 +1623,8 @@ class CommandLine(unittest.TestCase):
         self.dir = tempfile.mkdtemp(prefix="loop-cli-")
         self.addCleanup(shutil.rmtree, self.dir, True)
 
-    def start_node(self, *seeds, block_seconds="12"):
-        argv = [sys.executable, "-I", "-B", FAKE_NODE, "--port", "0", "--block-seconds", block_seconds]
+    def start_node(self, *seeds, block_seconds="12", extra=()):
+        argv = [sys.executable, "-I", "-B", FAKE_NODE, "--port", "0", "--block-seconds", block_seconds, *extra]
         for s in seeds:
             argv += ["--seed", s]
         p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1093,6 +1649,47 @@ class CommandLine(unittest.TestCase):
         rpc = seeder.Rpc(seeder.HttpTransport(local_url(port)), 0, 10, 32)
         self.assertEqual(seeder.read_head(rpc), golden_seed("golden2")["hash"])
         self.assertEqual(rpc.counters.calls, 1)
+
+    def test_posts_ignore_the_proxy_variables(self):
+        port = self.start_node(GOLDEN2_SEED)
+        proxy = Trap(self)
+        names = ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy",
+                 "NO_PROXY")
+        for name in names:
+            old = os.environ.pop(name, None)
+            self.addCleanup(lambda n=name, o=old: os.environ.pop(n, None) if o is None else os.environ.__setitem__(n, o))
+        for name in names[:6]:
+            os.environ[name] = local_url(proxy.port)
+        rpc = seeder.Rpc(seeder.HttpTransport(local_url(port)), 0, 10, 32)
+        self.assertEqual(seeder.read_head(rpc), golden_seed("golden2")["hash"])
+        self.assertEqual(proxy.requests, [])
+        # the control: a default urllib opener, made now, sends the same post to the proxy
+        try:
+            urllib.request.build_opener().open(urllib.request.Request(local_url(port), data=b"{}", method="POST"),
+                                               timeout=10).read()
+        except urllib.error.HTTPError:
+            pass
+        self.assertEqual(len(proxy.requests), 1)
+
+    def test_a_redirect_is_an_error_and_is_not_followed(self):
+        target = Trap(self)
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status=status):
+                node = Trap(self, status=status, location=local_url(target.port))
+                rpc = seeder.Rpc(seeder.HttpTransport(local_url(node.port)), 0, 10, 32)
+                with self.assertRaises(seeder.NodeError) as caught:
+                    seeder.read_head(rpc)
+                self.assertNotIsInstance(caught.exception, seeder.NodeUnreachable)
+                self.assertIn(f"HTTP {status} on chain_getFinalizedHead", str(caught.exception))
+                self.assertEqual((len(node.requests), target.requests), (1, []))
+        # the control: a default urllib opener follows a 302 to the target
+        node = Trap(self, status=302, location=local_url(target.port))
+        try:
+            urllib.request.build_opener().open(urllib.request.Request(local_url(node.port), data=b"{}", method="POST"),
+                                               timeout=10).read()
+        except urllib.error.HTTPError:
+            pass
+        self.assertEqual(len(target.requests), 1)
 
     def test_the_fake_node_refuses_any_other_address(self):
         for bind in ("0.0.0.0", "::", "10.0.0.2", "localhost"):
@@ -1120,6 +1717,44 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(os.listdir(os.path.join(self.dir, "out", "blocks")), [f"dtaostats-{GOLDEN['golden2']}.json"])
         check_file(self, os.path.join(self.dir, "out", "dtaostats.json"))
         self.assertFalse(os.path.exists(sim_log))
+
+    @needs_bin
+    def test_a_refusing_node_leaves_the_process_up_with_no_further_post(self):
+        posts_log = os.path.join(self.dir, "posts.txt")
+        # posts 1-3 read and write the first block; post 4, the next head read, is refused (HTTP 429)
+        port = self.start_node(GOLDEN2_SEED, extra=("--refuse-from", "4", "--posts-log", posts_log))
+        out_dir = os.path.join(self.dir, "out")
+        latest = os.path.join(out_dir, "dtaostats.json")
+
+        def stale():
+            try:
+                return read_json(latest)["meta"]["stale"] is True
+            except (OSError, ValueError, KeyError, TypeError):
+                return False
+
+        p = subprocess.Popen([sys.executable, "-I", "-B", LOOP_PY, "--no-sim"], env=self.env(port),
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            self.assertTrue(wait_for(stale, 60))
+            time.sleep(1.5)  # several polls at POLL_SECONDS=0.2
+            self.assertIsNone(p.poll(), "the process exited on a refusal")
+            health_run = subprocess.run([sys.executable, "-I", "-B", os.path.join(LOOP_DIR, "health.py")],
+                                        env={"OUT_DIR": out_dir, "PATH": os.environ.get("PATH", "")},
+                                        capture_output=True, text=True, timeout=30)
+            p.send_signal(15)
+            out, _ = p.communicate(timeout=30)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+        self.assertEqual(health_run.returncode, 1, health_run.stdout)
+        self.assertIn("HTTP 429", health_run.stdout)
+        with open(posts_log) as f:
+            self.assertEqual([ln.split()[0] for ln in f], ["1", "2", "3", "4"])
+        self.assertEqual(p.returncode, 0, out)
+        errors = [ln for ln in out.splitlines() if " ERROR " in ln]
+        self.assertEqual(len(errors), 1, out)
+        self.assertIn("the node refused requests with HTTP 429; reading has stopped", errors[0])
 
     @needs_bin
     def test_a_stop_signal_ends_the_loop_cleanly(self):

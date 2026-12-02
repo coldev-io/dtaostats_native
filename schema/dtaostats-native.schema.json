@@ -31,29 +31,19 @@
       "description": "SubtensorModule.EmissionBarRank at H."
     },
     "block_emission": {
-      "type": [
-        "number",
-        "null"
-      ],
-      "description": "The block emission at H, in TAO. Null here, with its reason in meta.native_null_reasons.top."
+      "type": "number",
+      "description": "The block emission at H, in TAO: block_emission_rao / 10^9."
     },
     "block_emission_rao": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/rao"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "The block emission at H, in rao. Null here, with its reason in meta.native_null_reasons.top."
+      "$ref": "#/$defs/rao",
+      "description": "The block emission at H, in rao: the runtime API SubnetInfoRuntimeApi_get_block_emission at the hash of H (read in the info post)."
     },
     "dereg_next": {
       "type": [
         "integer",
         "null"
       ],
-      "description": "The subnet the chain would deregister next. Null here, with its reason in meta.native_null_reasons.top."
+      "description": "The subnet the chain would deregister next: the runtime API SubnetInfoRuntimeApi_get_subnet_to_prune at the hash of H (read in the info post). Null when it names none, with that reason in meta.native_null_reasons.top."
     },
     "totals": {
       "$ref": "#/$defs/totals"
@@ -100,11 +90,8 @@
           "description": "TAO per alpha: tao_in / alpha_in; 0.0 when alpha_in is 0."
         },
         "trading_price": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "description": "TAO per alpha: the swap pool spot price. Null here, with its reason in meta.native_null_reasons.rows."
+          "type": "number",
+          "description": "TAO per alpha: the swap pool's spot price at H as the chain computes it (trading_price_bits / 2^64): 1.0 on a subnet whose mechanism is not 1, 0.0 for an empty pool."
         },
         "low_price": {
           "type": "number",
@@ -143,11 +130,8 @@
           "description": "TAO: tao_in x (alpha_in - alpha_held)^2 / (alpha_in + alpha_held)^2 when alpha_in > alpha_held, else the integer 0."
         },
         "liq_price": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "description": "TAO per alpha: the liquidation price. Null here, with its reason in meta.native_null_reasons.rows."
+          "type": "number",
+          "description": "TAO per alpha: the liquidation price. tao_in / alpha_held for a subnet registered at or before SubtensorModule.TaoInRefundDeploymentBlock (0 when absent), tao_in / (alpha_in + alpha_held) for one registered after it; 0.0 where undefined."
         },
         "root_prop": {
           "type": "number",
@@ -161,11 +145,8 @@
           "description": "Percent: the 4-week yield with root and miner selling. Always null here: meta.model_pending lists it."
         },
         "burnpct": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "description": "Share: the miner burn share. Null here, with its reason in meta.native_null_reasons.rows."
+          "type": "number",
+          "description": "Share: the subnet's miner slot of SubtensorModule.SubnetEmissionWeights (the fifth weight / (2^64 - 1), as the U96F32 fraction the chain applies; the chain's default weights when the item is absent) times MinerBurned."
         },
         "observed": {
           "$ref": "#/$defs/observed"
@@ -308,7 +289,7 @@
             "number",
             "null"
           ],
-          "description": "100 liq_price / price. Null here, with its reason in meta.native_null_reasons.observed."
+          "description": "100 liq_price / price. Null on a row where it is undefined (a zero denominator, alpha_held < 0, or a ratio of an undefined value), with the rows named in meta.native_null_reasons.observed."
         },
         "alpha_burned_pct": {
           "type": [
@@ -380,15 +361,8 @@
           "description": "Swap.BalancerAlphaReservoir at H."
         },
         "trading_price_bits": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/bits"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The pool spot price, U64F64 bits. Null here, with its reason in meta.native_null_reasons.observed."
+          "$ref": "#/$defs/bits",
+          "description": "The pool spot price at H, U64F64 bits: the quote and pool quotients of the chain's swap code, each saturating as there."
         },
         "root_prop_bits": {
           "$ref": "#/$defs/bits",
@@ -582,9 +556,9 @@
         "horizons",
         "sim_block",
         "sim_age_blocks",
-        "horizons_reached",
         "native_binary_sha12",
         "native_drained",
+        "native_horizons_reached",
         "native_meter",
         "native_meter_total",
         "native_null_reasons",
@@ -746,7 +720,7 @@
           ],
           "description": "block - sim_block."
         },
-        "horizons_reached": {
+        "native_horizons_reached": {
           "type": [
             "array",
             "null"

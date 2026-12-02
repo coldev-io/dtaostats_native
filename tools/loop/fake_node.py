@@ -1,8 +1,9 @@
 """A fake node for tests and local smoke runs: JSON-RPC answers from seed files, no chain behind it.
 
-It serves the reads the loop makes: chain_getFinalizedHead, chain_getHeader,
-state_getRuntimeVersion, state_getKeysPaged, state_queryStorageAt, state_getStorage, and batches of
-them. A block's storage is the kv of a seed file; a key whose value is null there is absent.
+It serves the reads the loop makes: chain_getFinalizedHead, chain_getHeader, chain_getBlockHash,
+state_getRuntimeVersion, state_getKeysPaged, state_queryStorageAt, state_getStorage, state_call (the
+two runtime API answers of each block) and batches of them. A block's storage is the kv of a seed
+file; a key whose value is null there is absent.
 
 In tests the node is used in-process (InProcessTransport). From the command line it listens on
 127.0.0.1 only and its finalized head steps through the given seeds in order, one every
@@ -11,6 +12,9 @@ In tests the node is used in-process (InProcessTransport). From the command line
   python3 tools/loop/fake_node.py --seed <seed.json> [--seed <seed2.json> ...] --port N
 
 --port 0 picks a free port; the first output line is "LISTEN 127.0.0.1:<port> ...".
+--refuse-from N answers post N and every later post with HTTP --refuse-status (429 by default), as
+a node over its rate limit does. --posts-log FILE appends one line per post received: its number and
+methods.
 """
 import argparse
 import hashlib
@@ -30,8 +34,19 @@ BIND = "127.0.0.1"  # the only address the command line listens on
 TIMESTAMP_BASE_MS = 1_796_183_253_104  # Timestamp.Now given to a fixture block that lacks it
 
 
-def block_from_seed(seed, spec_version=None, timestamp_ms=None):
-    """One served block from a seed: its header fields and its present keys."""
+# The two runtime API answers a served block gives unless told otherwise: a block emission of
+# FAKE_BLOCK_EMISSION rao (SCALE u64) and no subnet to prune (SCALE Option::None).
+FAKE_BLOCK_EMISSION = 1_000_000_000
+
+
+def api_answers(block_emission=FAKE_BLOCK_EMISSION, subnet_to_prune=None):
+    prune = "0x00" if subnet_to_prune is None else "0x01" + subnet_to_prune.to_bytes(2, "little").hex()
+    return {seeder.BLOCK_EMISSION_API: "0x" + block_emission.to_bytes(8, "little").hex(),
+            seeder.SUBNET_TO_PRUNE_API: prune}
+
+
+def block_from_seed(seed, spec_version=None, timestamp_ms=None, api=None):
+    """One served block from a seed: its header fields, its present keys and its API answers."""
     store = {k: v for k, v in seed["kv"].items() if v is not None}
     if seeder.TIMESTAMP_NOW not in store:
         ms = TIMESTAMP_BASE_MS if timestamp_ms is None else timestamp_ms
@@ -39,7 +54,7 @@ def block_from_seed(seed, spec_version=None, timestamp_ms=None):
     return {"number": seed["block"], "hash": seed["hash"], "parent": seed["parent"],
             "state_root": seed.get("state_root") or "0x" + "00" * 32,
             "spec_version": seed["spec_version"] if spec_version is None else spec_version,
-            "store": store, "keys": sorted(store)}
+            "store": store, "keys": sorted(store), "api": api or api_answers()}
 
 
 def chain_from_seed(seed, count):
@@ -68,13 +83,15 @@ class FakeNode:
     `fail(post_number, requests)` may return (status, body bytes) to answer a post with instead.
     Every post is recorded in `posts` as its list of (method, params)."""
 
-    def __init__(self, blocks, head=0, fail=None, head_index=None):
+    def __init__(self, blocks, head=0, fail=None, head_index=None, posts_log=None):
         self.blocks = list(blocks)
+        self.posts_log = posts_log
         self.head = head
         self.fail = fail
         self.head_index = head_index  # a callable that gives the head index (the command line timer)
         self.posts = []
         self.by_hash = {b["hash"]: b for b in self.blocks}
+        self.by_number = {b["number"]: b for b in self.blocks}
         self.lock = threading.Lock()
 
     def head_block(self):
@@ -91,6 +108,9 @@ class FakeNode:
                                         "error": {"code": -32700, "message": "Parse error"}}).encode()
             reqs = msg if isinstance(msg, list) else [msg]
             self.posts.append([(r.get("method"), r.get("params")) for r in reqs if isinstance(r, dict)])
+            if self.posts_log:
+                with open(self.posts_log, "a") as f:
+                    f.write(f"{len(self.posts)} {','.join(sorted({str(m) for m, _ in self.posts[-1]}))}\n")
             if self.fail:
                 override = self.fail(len(self.posts), self.posts[-1])
                 if override is not None:
@@ -136,6 +156,14 @@ class FakeNode:
             b = self.block_at(params, 3)
             keys = [k for k in b["keys"] if k.startswith(pfx) and (start is None or k > start.lower())]
             return keys[:count]
+        if method == "chain_getBlockHash":
+            b = self.by_number.get(int(params[0]))
+            return None if b is None else b["hash"]
+        if method == "state_call":
+            b = self.block_at(params, 2)
+            if params[0] not in b["api"]:
+                raise _RpcError(-32000, "the runtime has no such API")
+            return b["api"][params[0]]
         if method == "state_queryStorageAt":
             b = self.block_at(params, 1)
             return [{"block": b["hash"], "changes": [[k, b["store"].get(k.lower())] for k in params[0]]}]
@@ -182,6 +210,9 @@ def main(argv=None):
     ap.add_argument("--bind", default=BIND, help=f"the address to listen on: {BIND} is the only one allowed")
     ap.add_argument("--block-seconds", type=float, default=12.0,
                     help="seconds before the head steps to the next seed (default 12)")
+    ap.add_argument("--refuse-from", type=int, default=0, help="answer this post and all later ones with a refusal")
+    ap.add_argument("--refuse-status", type=int, default=429, choices=(403, 429), help="the refusal's HTTP status")
+    ap.add_argument("--posts-log", help="a file to append one line per post to")
     args = ap.parse_args(argv)
     if args.bind != BIND:
         print(f"REFUSED: the fake node listens on {BIND} only, not {args.bind!r}", file=sys.stderr)
@@ -195,7 +226,12 @@ def main(argv=None):
             seed = json.load(f)
         blocks.append(block_from_seed(seed, timestamp_ms=TIMESTAMP_BASE_MS + 12_000 * i))
     t0 = time.monotonic()
-    node = FakeNode(blocks, head_index=lambda: int((time.monotonic() - t0) / args.block_seconds))
+    refuse = None
+    if args.refuse_from > 0:
+        body = json.dumps({"error": "too many requests"}).encode()
+        refuse = lambda n, post: (args.refuse_status, body) if n >= args.refuse_from else None  # noqa: E731
+    node = FakeNode(blocks, head_index=lambda: int((time.monotonic() - t0) / args.block_seconds), fail=refuse,
+                    posts_log=args.posts_log)
     server = serve(node, args.port)
     print(f"LISTEN {BIND}:{server.server_address[1]} blocks={len(blocks)} first={blocks[0]['number']} "
           f"last={blocks[-1]['number']} block_seconds={args.block_seconds:g}", flush=True)

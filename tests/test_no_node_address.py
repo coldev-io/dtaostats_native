@@ -16,11 +16,17 @@ Exceptions, each with its reason, and nothing broader:
   - LOOPBACK_DEFAULT: tools/loop/config.py holds the block loop's default node URL, the local node
     on loopback. That exact URL, once, in that one file, is the only node address allowed. A second
     copy, another port, host or scheme, or the same URL in any other file is a finding.
+  - PUBLIC_HOSTS_LINE: tools/loop/config.py names the main network's two public node hosts in one
+    constant, written out in one line, so that the loop can slow its requests when pointed at one
+    (they are never a default). That one exact line, once, in that one file, is left out of the name
+    check; it is pinned here by its sha256, so this file does not name the hosts. URLs are still
+    checked on it. A second copy, any change to the line, or the line in any other file is a finding.
 The self-tests build a temp git repo with planted addresses and show that the check fails on
 each one, and that the exceptions reach no further than stated.
 
 Run: python3 -I -B tests/test_no_node_address.py (tests/run.sh runs it under unshare -rn).
 """
+import hashlib
 import json
 import os
 import re
@@ -44,6 +50,12 @@ SUBMIT_WORK = "submit_work.py"
 SUBMIT_WORK_LINE = '    parser.add_argument("--network", default="' + NAMES[1] + '", help="Subtensor network")'
 LOOPBACK_DEFAULT_FILE = "tools/loop/config.py"
 LOOPBACK_DEFAULT = "http" + SEP + "127.0.0.1:9944"
+PUBLIC_HOSTS_FILE = "tools/loop/config.py"
+PUBLIC_HOSTS_LINE_SHA256 = "5d2f525f7f531635a969e406b64dc5832e63a36ae255ae17a8d14f91779c5041"
+
+
+def line_sha256(line):
+    return hashlib.sha256(line.rstrip("\r").encode("utf-8", "surrogateescape")).hexdigest()
 
 
 def url_host(authority):
@@ -90,6 +102,9 @@ def findings_in(path, data):
     name_lines = list(enumerate(lines, 1))
     if path == SUBMIT_WORK:
         exempt = next((i for i, ln in name_lines if ln.rstrip("\r") == SUBMIT_WORK_LINE), None)
+        name_lines = [(i, ln) for i, ln in name_lines if i != exempt]
+    if path == PUBLIC_HOSTS_FILE:
+        exempt = next((i for i, ln in name_lines if line_sha256(ln) == PUBLIC_HOSTS_LINE_SHA256), None)
         name_lines = [(i, ln) for i, ln in name_lines if i != exempt]
     out = []
     loopback_left = 1 if path == LOOPBACK_DEFAULT_FILE else 0
@@ -235,6 +250,32 @@ class SelfTest(unittest.TestCase):
         self.put(LOOPBACK_DEFAULT_FILE, line)
         self.put("tools/loop/loop.py", line)
         self.assert_check_fails("tools/loop/loop.py:1: http(s) URL to host '127.0.0.1'")
+
+    def public_hosts_line(self):
+        """The pinned line, read from this repo's own config.py (this file does not hold it)."""
+        with open(os.path.join(REPO, PUBLIC_HOSTS_FILE)) as f:
+            hits = [ln for ln in f.read().split("\n") if line_sha256(ln) == PUBLIC_HOSTS_LINE_SHA256]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(len(NAME_RE.findall(hits[0])), 3)  # the network name once, the domain twice
+        return hits[0] + "\n"
+
+    def test_the_public_hosts_line_is_allowed_once_in_its_one_file(self):
+        line = self.public_hosts_line()
+        self.put(PUBLIC_HOSTS_FILE, "# settings\n" + line)
+        check_repo(self, self.root)
+        self.put(PUBLIC_HOSTS_FILE, line + line)
+        found = self.found()
+        self.assertEqual(sorted({f.split(": the string")[0] for f in found}), [PUBLIC_HOSTS_FILE + ":2"])
+        self.assertEqual(len(found), 3)
+        for changed in (line.replace(" = ", "  = "), line.replace("})", ', "node.example"})'), "# " + line):
+            with self.subTest(changed=line_sha256(changed)[:12]):
+                self.put(PUBLIC_HOSTS_FILE, changed)
+                self.assert_check_fails(PUBLIC_HOSTS_FILE + ":1: the string")
+        self.put(PUBLIC_HOSTS_FILE, line + "# also " + NAMES[1] + "\n")
+        self.assertEqual(self.found(), [PUBLIC_HOSTS_FILE + ":2: the string " + repr(NAMES[1])])
+        self.put(PUBLIC_HOSTS_FILE, line)
+        self.put("tools/loop/loop.py", line)
+        self.assert_check_fails("tools/loop/loop.py:1: the string")
 
 
 if __name__ == "__main__":
