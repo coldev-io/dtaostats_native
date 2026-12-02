@@ -1,5 +1,5 @@
-//! Native replay of subtensor's runtime, parameterized: one binary, five modes: step, dump,
-//! roundtrip, run and rawkeys.
+//! Native replay of subtensor's runtime, parameterized: one binary, seven modes: step, dump,
+//! roundtrip, run, rawkeys, simulate and version.
 //!
 //! Every output file is write-once (create-new; nothing is ever truncated). Before any seeding or
 //! stepping, each mode refuses to start (exit 2, naming the file) if one of its outputs exists.
@@ -36,16 +36,26 @@
 //! storage (key -> value, via next_key) goes to s4-state-<label>.txt, with its sha12 and the
 //! golden-13 sha12. `--drain-log <file>` (write-once) turns on the drain observer (drain.rs): one
 //! CSV row per drain of PendingValidatorEmission (block, netuid, drained_rao), checked per block;
-//! a failed check exits 3 after the outputs are written. Without it, the step is not wrapped.
+//! a failed check exits 3 after the outputs are written. Over the run, the drains seen per netuid
+//! must equal the epochs that ran per netuid (counted without the observer). Without
+//! --drain-log, the step is not wrapped.
 //!
 //! `rawkeys <seed.json> <keys.txt> <outdir> <label>`: the step mode's seed and B+1 step (no
 //! on_idle), then the raw value of each key in keys.txt, frozen as <outdir>/rawkeys-<label>.json.
+//!
+//! `simulate <seed.json> <decls.txt> <out_dir> --label L --blocks N ...`: a multi-block forecast
+//! with no trades, on the per-block path of `run`'s default store, with the epoch corrections,
+//! the TAO/USD oracle setting and the horizon read-out (sim.rs has the details).
+//!
+//! `version`: one JSON line with the compiled runtime's spec_name, spec_version, impl_version
+//! and transaction_version.
 //!
 //! The decls files are read from the seed's directory (decls-counters.txt, decls.txt); step's
 //! optional fourth argument names the counter decls instead.
 
 mod drain;
 mod items;
+mod sim;
 // The alpha_yield_pct read-out: its functions are used by its tests and by the forecast.
 #[allow(dead_code)]
 mod simyield;
@@ -168,6 +178,39 @@ fn log_marker(text: &str) {
     }
 }
 
+/// When set (the simulate mode), the seed-loading lines go to the run's log file at DEBUG
+/// instead of stdout.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+fn say(line: String) {
+    if QUIET.load(Ordering::Relaxed) {
+        if let Ok(mut g) = LOGGER.file.lock() {
+            if let Some(f) = g.as_mut() {
+                let _ = writeln!(f, "DEBUG harness {line}");
+            }
+        }
+    } else {
+        println!("{line}");
+    }
+}
+
+/// The spec version the upgrade-marker check (System.LastRuntimeUpgrade at B) requires: the
+/// compiled runtime's own, so a runtime bump needs no edit here.
+fn upgrade_marker_spec() -> u32 {
+    node_subtensor_runtime::VERSION.spec_version
+}
+
+/// The `version` line: the compiled runtime's version, one JSON object.
+fn version_line() -> String {
+    let v = &node_subtensor_runtime::VERSION;
+    let mut m = Map::new();
+    m.insert("spec_name".into(), json!(v.spec_name.to_string()));
+    m.insert("spec_version".into(), json!(v.spec_version));
+    m.insert("impl_version".into(), json!(v.impl_version));
+    m.insert("transaction_version".into(), json!(v.transaction_version));
+    serde_json::to_string(&Value::Object(m)).expect("version json")
+}
+
 fn log_counts() -> (u64, u64) {
     (LOGGER.warns.load(Ordering::Relaxed), LOGGER.errors.load(Ordering::Relaxed))
 }
@@ -260,7 +303,7 @@ struct Seed {
 fn load_seed(path: &str) -> Seed {
     let bytes = fs::read(path).expect("seed file");
     let sha = sha12(&bytes);
-    println!("SEED file={path} bytes={} sha12={sha}", bytes.len());
+    say(format!("SEED file={path} bytes={} sha12={sha}", bytes.len()));
     let seed: Value = serde_json::from_slice(&bytes).expect("seed json");
     assert_eq!(seed["status"].as_str(), Some("OK"), "seed status");
     let netuids = seed["netuids"]
@@ -321,14 +364,14 @@ fn seed_storage(seed: &Seed) -> (Storage, SeedStats) {
             other => panic!("kv value not hex or null: {other}"),
         }
     }
-    println!(
+    say(format!(
         "SEED block={} hash={} spec_version={} netuids={} kv_keys={} loaded={present} null_skipped={absent}",
         seed.block,
         seed.hash,
         seed.spec,
         seed.netuids.len(),
         seed.kv.len()
-    );
+    ));
 
     // SA09: the seed's System.LastRuntimeUpgrade, decoded from the raw bytes.
     let lru_raw = storage.top.get(&prefix("System", "LastRuntimeUpgrade")).expect("System.LastRuntimeUpgrade in seed").clone();
@@ -336,13 +379,14 @@ fn seed_storage(seed: &Seed) -> (Storage, SeedStats) {
     let lru_spec = Compact::<u32>::decode(&mut r).expect("spec_version compact").0;
     let lru_name = String::decode(&mut r).expect("spec_name");
     let runtime_spec = node_subtensor_runtime::VERSION.spec_version;
-    let sa09 = lru_spec == 497 && seed.spec == 497 && r.is_empty();
-    println!(
+    let want = upgrade_marker_spec();
+    let sa09 = u64::from(lru_spec) == u64::from(want) && seed.spec == u64::from(want) && r.is_empty();
+    say(format!(
         "SA09 LastRuntimeUpgrade spec_version={lru_spec} spec_name={lru_name} raw={} seed.spec_version={} compiled_runtime_spec={runtime_spec} -> {}",
         tohex(&lru_raw),
         seed.spec,
         if sa09 { "OK" } else { "FAIL" }
-    );
+    ));
     assert!(sa09, "SA09 check failed");
 
     // Harness write (a): Aura Authorities = [stand-in key], so BlockAuthorFromAura resolves.
@@ -350,16 +394,16 @@ fn seed_storage(seed: &Seed) -> (Storage, SeedStats) {
     assert_eq!(aura_key, pallet_aura::Authorities::<Runtime>::hashed_key().to_vec(), "Aura key layout");
     assert!(!storage.top.contains_key(&aura_key), "Aura Authorities unexpectedly in the seed");
     let aura_val = vec![AuraId::from(sr25519::Public::from_raw(AURA_KEY))].encode();
-    println!(
+    say(format!(
         "HARNESS_WRITE a Aura.Authorities key={} value_len={} value=compact(1)++[7;32] reason=BlockAuthorFromAura needs an authority to name the author",
         tohex(&aura_key),
         aura_val.len()
-    );
+    ));
     storage.top.insert(aura_key, aura_val);
     let code_in_seed = storage.top.contains_key(sp_core::storage::well_known_keys::CODE);
-    println!(
+    say(format!(
         "CONSTRUCTOR_SIDE_EFFECT :code = 0 bytes (sp-state-machine testing.rs:97 TestExternalities::new); in_seed={code_in_seed}; not read by the step"
-    );
+    ));
     (storage, SeedStats { present, absent, lru_spec, lru_name, runtime_spec })
 }
 
@@ -1249,6 +1293,7 @@ fn step_one(
     trace: Option<&RefCell<drain::Trace>>,
     dtot: &mut drain::RunTotals,
     first: bool,
+    epochs: &mut BTreeMap<u16, u64>,
 ) -> ([u64; 4], Weight, Obs) {
     let digest = Digest { logs: vec![DigestItem::PreRuntime(AURA_ENGINE_ID, Slot::from(u64::from(t)).encode())] };
     let limits = BlockWeights::get();
@@ -1275,6 +1320,9 @@ fn step_one(
         .map(|n| u16::from(*n))
         .collect();
     o.epochs_run = stepped.len() as u32;
+    for n in &stepped {
+        *epochs.entry(*n).or_default() += 1;
+    }
     if let Some(tr) = trace {
         let (evs, open) = tr.borrow_mut().take();
         let mut res = drain::analyze_block(t, &evs, &stepped);
@@ -1401,6 +1449,7 @@ fn cmd_run(args: &[String]) {
     .unwrap();
 
     let mut kinds: BTreeMap<(u8, u8), (String, u64)> = BTreeMap::new();
+    let mut epochs: BTreeMap<u16, u64> = BTreeMap::new();
     let mut tot = [0u64; 5];
     let mut tobs = Obs::default();
     let (mut done, mut projected, mut stopped) = (0u32, false, false);
@@ -1412,13 +1461,13 @@ fn cmd_run(args: &[String]) {
         let chunk = || {
             for i in 0..n {
                 let t = b0 + done + i + 1;
-                let (us, init, o) = step_one(t, &mut parent, &netuids, &mut kinds, r.root, tr, &mut dtot, t == b0 + 1);
+                let (us, init, o) = step_one(t, &mut parent, &netuids, &mut kinds, r.root, tr, &mut dtot, t == b0 + 1, &mut epochs);
                 rows.push((t, us, init, o, t_loop.elapsed().as_micros() as u64));
             }
         };
         if tr.is_some() {
             let mut e = ext.ext();
-            let mut de = drain::DrainExt { inner: &mut e, tr: &trace };
+            let mut de = drain::DrainExt { inner: &mut e, tr: &trace, rl: None };
             sp_externalities::set_and_run_with_externalities(&mut de, chunk);
         } else {
             ext.execute_with(chunk);
@@ -1517,6 +1566,12 @@ fn cmd_run(args: &[String]) {
     if stopped {
         println!("RESULT STOP");
     }
+    if r.drain_log.is_some() {
+        // The run-level check: drains seen per netuid == epochs that ran per netuid.
+        for e in drain::drains_vs_epochs(&dtot.per_netuid, &epochs) {
+            dtot.error(format!("run: {e}"));
+        }
+    }
     let drain_ok = dtot.n_errors == 0;
     if let (Some(f), Some(p)) = (dlog.as_mut(), r.drain_log.as_ref()) {
         f.flush().expect("drain log flush");
@@ -1538,7 +1593,7 @@ fn cmd_run(args: &[String]) {
             println!("DRAIN_ERROR {l}");
         }
         println!(
-            "DRAIN_CHECK {} errors={} (per block: accrual phase new >= old; drain phase = zero writes; trail [x -> x+acc] then [x+acc -> 0], drained = the accrual's new value; drains == LastMechansimStepBlock == t, one to one)",
+            "DRAIN_CHECK {} errors={} (per block: accrual phase new >= old; drain phase = zero writes; trail [x -> x+acc] then [x+acc -> 0], drained = the accrual's new value; drains == LastMechansimStepBlock == t, one to one; over the run, drains per netuid == epochs per netuid)",
             if drain_ok { "PASS" } else { "FAIL" },
             dtot.n_errors
         );
@@ -1617,9 +1672,11 @@ fn main() {
         Some("roundtrip") if a.len() == 5 => cmd_roundtrip(&a[2], &a[3], &a[4]),
         Some("run") => cmd_run(&a[2..]),
         Some("rawkeys") if a.len() == 6 => cmd_rawkeys(&a[2], &a[3], &a[4], &a[5]),
+        Some("simulate") => sim::cmd_simulate(&a[2..]),
+        Some("version") if a.len() == 2 => println!("{}", version_line()),
         _ => {
             eprintln!(
-                "usage: step <seed.json> <label> <outdir> | dump <seed.json> <label> <outdir> <candidate.json> | roundtrip <seed.json> <p3.json> <outdir> | run --seed <seed.json> --blocks K --commit-every N [--out <dir>] [--label <x>] [--store trie|flat] [--root on|off] [--drain-log <file>] | rawkeys <seed.json> <keys.txt> <outdir> <label>"
+                "usage: step <seed.json> <label> <outdir> | dump <seed.json> <label> <outdir> <candidate.json> | roundtrip <seed.json> <p3.json> <outdir> | run --seed <seed.json> --blocks K --commit-every N [--out <dir>] [--label <x>] [--store trie|flat] [--root on|off] [--drain-log <file>] | rawkeys <seed.json> <keys.txt> <outdir> <label> | simulate <seed.json> <decls.txt> <out_dir> --label L --blocks N [--horizons h1,h2,...] [--scenario none] [--oracle maintained|frozen] [--corrections on|off] [--state-dump <file>] [--unseeded-log <file>] | version"
             );
             std::process::exit(2);
         }
