@@ -92,17 +92,20 @@ async fn spec_version_at(client: &WsClient, hash: H256) -> Result<u64, String> {
     Ok(v["specVersion"].as_u64().unwrap_or_default())
 }
 
-/// Why following failed: the node did not answer (retry), or the state or runtime no
-/// longer matches the chain (stop).
+/// Why following stopped: the node did not answer (retry), a block did not reproduce
+/// (stop), or the chain moved to a runtime this build does not embed (freeze the output
+/// until the tool is rebuilt).
 enum Failure {
     Rpc(String),
     Fatal(String),
+    Upgrade(u64),
 }
 
 impl From<Failure> for String {
     fn from(f: Failure) -> String {
         match f {
             Failure::Rpc(e) | Failure::Fatal(e) => e,
+            Failure::Upgrade(spec) => chain::spec_mismatch(spec),
         }
     }
 }
@@ -292,24 +295,86 @@ async fn connect(rpc: &str) -> WsClient {
     }
 }
 
+/// What `start` found: a state to follow, or a chain whose runtime this build does not
+/// embed (then no state is loaded at all).
+enum Started {
+    Ready(WsClient, Box<Ext>),
+    Upgrade(u64),
+}
+
 /// Wait for a synced node and load the state to follow from.
-async fn start(state: &StateArgs) -> Result<(WsClient, Ext), String> {
+async fn start(state: &StateArgs) -> Result<Started, String> {
     let client = connect(&state.rpc).await;
     wait_synced(&client).await?;
-    let (_, head) = chain::resolve_block(&client, None).await?;
+    let (hash, head) = chain::resolve_block(&client, None).await?;
+    let spec = spec_version_at(&client, hash).await?;
+    if spec != chain::native_spec() {
+        return Ok(Started::Upgrade(spec));
+    }
     let ext = initial_state(state, head).await?;
-    Ok((client, ext))
+    Ok(Started::Ready(client, Box::new(ext)))
 }
 
 /// Import what was finalized since the last round. `None`: nothing new.
+///
+/// If the head runs another runtime, the blocks up to the last one whose resulting
+/// state still runs the embedded runtime are imported (the block that sets the new
+/// code is not: executing `set_code` needs the wasm executor). With nothing left to
+/// import, `Failure::Upgrade`.
 async fn follow_round(client: &WsClient, ext: &mut Ext) -> Result<Option<H256>, Failure> {
     let (hash, head) = chain::resolve_block(client, None).await.map_err(Failure::Rpc)?;
     if head <= ext.header.number {
         return Ok(None);
     }
     let spec = spec_version_at(client, hash).await.map_err(Failure::Rpc)?;
-    chain::check_spec_version(spec).map_err(Failure::Fatal)?;
-    import_range(client, ext, head).await.map(Some)
+    if spec == chain::native_spec() {
+        return import_range(client, ext, head).await.map(Some);
+    }
+    let mut last = None;
+    for number in ext.header.number + 1..=head {
+        let hash = block_hash(client, number).await.map_err(Failure::Rpc)?;
+        if spec_version_at(client, hash).await.map_err(Failure::Rpc)? != chain::native_spec() {
+            break;
+        }
+        last = Some(import_range(client, ext, number).await?);
+    }
+    last.map(Some).ok_or(Failure::Upgrade(spec))
+}
+
+/// The chain runs a runtime this build does not embed: keep the last output, marked
+/// stale, and wait. Nothing is reloaded or rewritten (a restart would only republish
+/// old numbers), the health check fails, and a reminder with the command to run is
+/// logged every 10 minutes. Returns if the node reports the embedded runtime again
+/// (for example after `DTAOSTATS_RPC` was pointed at another chain).
+async fn stay_stale(rpc: &str, out: &std::path::Path, mut spec: u64) {
+    let reason = chain::spec_mismatch(spec);
+    let command = chain::bump_command(spec);
+    match report::mark_stale(out, &reason, &command) {
+        Ok(Some(block)) => log::error!("{reason}: output frozen at #{block} and marked stale; run {command}"),
+        Ok(None) => log::error!("{reason}: no output yet; run {command}"),
+        Err(e) => log::error!("{reason}: cannot mark the output stale ({e}); run {command}"),
+    }
+    let mut last_log = Instant::now();
+    let mut client = connect(rpc).await;
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        if !client.is_connected() {
+            client = connect(rpc).await;
+        }
+        if let Ok((hash, _)) = chain::resolve_block(&client, None).await {
+            if let Ok(now) = spec_version_at(&client, hash).await {
+                spec = now;
+            }
+        }
+        if spec == chain::native_spec() {
+            log::info!("the node runs spec_version {spec} again: resuming");
+            return;
+        }
+        if last_log.elapsed() >= Duration::from_secs(600) {
+            log::error!("{}: output stays frozen; run {}", chain::spec_mismatch(spec), chain::bump_command(spec));
+            last_log = Instant::now();
+        }
+    }
 }
 
 /// Compute the metrics on the current state and write the output files.
@@ -341,8 +406,9 @@ pub struct Schedule {
 
 /// `serve`: follow the finalized chain and rewrite the output after every block.
 ///
-/// Node errors are retried with backoff; the state and a running forecast are kept.
-/// Only a block that does not reproduce or a runtime upgrade stops the process.
+/// Node errors are retried with backoff; the state and a running forecast are kept. A
+/// runtime upgrade freezes the output (marked stale) until the tool is rebuilt. Only a
+/// block that does not reproduce stops the process.
 pub async fn serve(
     state: StateArgs,
     out: PathBuf,
@@ -350,25 +416,54 @@ pub async fn serve(
     schedule: Schedule,
     json_extras: bool,
 ) -> Result<(), String> {
-    let mut wait = Duration::from_secs(2);
-    let (mut client, mut ext) = loop {
-        match start(&state).await {
-            Ok(started) => break started,
-            Err(e) => {
-                log::warn!("startup failed ({e}), retrying in {wait:?}");
-                tokio::time::sleep(wait).await;
-                wait = (wait * 2).min(Duration::from_secs(60));
+    loop {
+        let mut wait = Duration::from_secs(2);
+        let started = loop {
+            match start(&state).await {
+                Ok(started) => break started,
+                Err(e) => {
+                    log::warn!("startup failed ({e}), retrying in {wait:?}");
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(Duration::from_secs(60));
+                }
             }
-        }
-    };
+        };
+        let spec = match started {
+            Started::Upgrade(spec) => spec,
+            Started::Ready(client, ext) => {
+                follow(&state, client, *ext, &out, days, &schedule, json_extras).await?
+            }
+        };
+        stay_stale(&state.rpc, &out, spec).await;
+    }
+}
+
+/// Follow from a loaded state until the chain changes its runtime (returns its spec).
+async fn follow(
+    state: &StateArgs,
+    mut client: WsClient,
+    mut ext: Ext,
+    out: &std::path::Path,
+    days: u32,
+    schedule: &Schedule,
+    json_extras: bool,
+) -> Result<u64, String> {
     let saved = state.cache_dir.join("forecast.json");
     let slot: Arc<Mutex<ForecastSlot>> = Default::default();
     if days > 0 {
         slot.lock().expect("not poisoned").forecast = load_forecast(&saved, ext.header.number);
     }
-    // Publish the loaded state at once; catching up follows.
-    let loaded_hash = sp_runtime::traits::Header::hash(&ext.header);
-    publish(&mut ext, loaded_hash, &slot, &out, json_extras);
+    // Publish the loaded state at once, unless the output already shows a newer block
+    // (a cached state is older than the head): then catching up publishes.
+    match report::published_block(out) {
+        Some(b) if b > ext.header.number => {
+            log::info!("output already at #{b}: next written once caught up past it")
+        }
+        _ => {
+            let loaded_hash = sp_runtime::traits::Header::hash(&ext.header);
+            publish(&mut ext, loaded_hash, &slot, out, json_extras);
+        }
+    }
 
     let mut jobs: Vec<(Instant, JoinHandle<()>)> = vec![];
     let mut wait = Duration::from_secs(2);
@@ -383,8 +478,9 @@ pub async fn serve(
                     let job = start_forecast(&mut ext, days, slot.clone(), saved.clone())?;
                     jobs.push((Instant::now(), job));
                 }
-                publish(&mut ext, hash, &slot, &out, json_extras);
+                publish(&mut ext, hash, &slot, out, json_extras);
             }
+            Err(Failure::Upgrade(spec)) => return Ok(spec),
             Err(Failure::Fatal(e)) => return Err(e),
             Err(Failure::Rpc(e)) => {
                 log::warn!("node: {e}; retrying in {wait:?}");

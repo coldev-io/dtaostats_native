@@ -52,8 +52,9 @@ services:
       - ${DTAOSTATS_OUT_DIR:-./out}:/out
       - cache:/cache
     healthcheck:
-      # healthy while dtaostats.json is younger than 2 minutes
-      test: ["CMD-SHELL", "test -n \"$$(find /out/dtaostats.json -mmin -2)\""]
+      # unhealthy when the output's block is > 50 blocks (10 min) old, or when the output
+      # is marked stale (the chain runs a runtime this build does not embed)
+      test: ["CMD", "dtaostats-native", "health", "--max-behind", "50"]
       interval: 60s
       timeout: 5s
       start_period: 15m

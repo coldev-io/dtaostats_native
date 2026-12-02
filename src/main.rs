@@ -101,6 +101,14 @@ enum Cmd {
     },
     /// Print the runtime's metadata hash (for `RUNTIME_METADATA_HASH`).
     MetadataHash,
+    /// Exit 0 while the output is recent and not marked stale (container health check).
+    Health {
+        #[arg(long, env = "DTAOSTATS_OUT", default_value = "out")]
+        out: PathBuf,
+        /// Unhealthy once the output's block is older than this many blocks (12 s each).
+        #[arg(long, default_value_t = 50)]
+        max_behind: u64,
+    },
     /// Load the full state at a block and re-execute the next blocks, checking that every
     /// storage root matches the chain.
     Verify {
@@ -204,6 +212,13 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             print!("{}", sim::trace_root_dividends(flat, &header, netuid.map(Into::into), blocks));
         }
         Cmd::MetadataHash => println!("{}", metadata_hash::compute()?),
+        Cmd::Health { out, max_behind } => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_secs();
+            println!("{}", report::health(&out, max_behind, now)?);
+        }
     }
     Ok(())
 }

@@ -267,6 +267,45 @@ fn json_has_the_python_backend_layout() {
 }
 
 #[test]
+fn stale_output_fails_the_health_check() {
+    let (mut ext, header, _) = small_chain();
+    let snap = ext.execute_with(metrics::collect);
+    let meta = report::Meta {
+        block_hash: format!("{:?}", header.hash()),
+        spec_version: 1,
+        forecast_running_from: vec![],
+        json_extras: false,
+    };
+    let dir = std::env::temp_dir().join(format!("dtaostats-health-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(report::health(&dir, 50, 0).is_err(), "no output yet");
+    assert_eq!(report::mark_stale(&dir, "r", "c"), Ok(None), "nothing to mark");
+
+    report::write(&dir, &report::dtaostats_json(&snap, None, &meta)).unwrap();
+    let time = snap.time as u64;
+    assert!(report::health(&dir, 50, time + 49 * 12).is_ok());
+    assert!(report::health(&dir, 50, time + 51 * 12).is_err(), "too old");
+    assert_eq!(report::published_block(&dir), Some(snap.block as u32));
+
+    let csv = std::fs::read_to_string(dir.join("dtaostats.csv")).unwrap();
+    let block = report::mark_stale(&dir, "chain runs spec_version 498", "bump").unwrap();
+    assert_eq!(block, Some(snap.block as u32));
+    let err = report::health(&dir, 50, time).unwrap_err();
+    assert!(err.contains("spec_version 498"), "{err}");
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("dtaostats.json")).unwrap()).unwrap();
+    assert_eq!(doc["meta"]["stale"], true);
+    assert_eq!(doc["meta"]["stale_command"], "bump");
+    assert_eq!(doc["block"], snap.block, "numbers kept");
+    assert_eq!(std::fs::read_to_string(dir.join("dtaostats.csv")).unwrap(), csv, "CSV untouched");
+
+    // A fresh output clears the mark.
+    report::write(&dir, &report::dtaostats_json(&snap, None, &meta)).unwrap();
+    assert!(report::health(&dir, 50, time).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn scrape_plan_covers_storage_values() {
     let (prefixes, keys) = crate::chain::scrape_plan();
     let infos = AllPalletsWithSystem::storage_info();

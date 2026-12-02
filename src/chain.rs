@@ -178,13 +178,22 @@ fn prune_cache(dir: &Path, keep: &Path, kind: &str) {
 /// The native runtime must be the one deployed on chain, otherwise "exact chain logic"
 /// is not what we run.
 pub fn check_spec_version(on_chain: u64) -> Result<(), String> {
-    let native = VERSION.spec_version as u64;
-    if on_chain == native {
+    if on_chain == native_spec() {
         Ok(())
     } else {
-        Err(format!(
-            "chain runs spec_version {on_chain}, this build embeds {native}: \
-             run `python3 scripts/bump_subtensor.py v{on_chain}` and rebuild"
-        ))
+        Err(format!("{}: run {}", spec_mismatch(on_chain), bump_command(on_chain)))
     }
+}
+
+pub fn native_spec() -> u64 {
+    VERSION.spec_version as u64
+}
+
+pub fn spec_mismatch(on_chain: u64) -> String {
+    format!("chain runs spec_version {on_chain}, this build embeds {}", native_spec())
+}
+
+/// What an operator runs to follow a new runtime.
+pub fn bump_command(on_chain: u64) -> String {
+    format!("`python3 scripts/bump_subtensor.py v{on_chain}`, then rebuild (`docker compose up -d --build`)")
 }

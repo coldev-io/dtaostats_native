@@ -287,6 +287,8 @@ pub fn dtaostats_json(s: &Snapshot, forecast: Option<&Forecast>, meta: &Meta) ->
                 "28d": forecast.and_then(|f| f.from_block[2]),
             },
             "forecast_running_from_blocks": meta.forecast_running_from,
+            // true once the chain runs a runtime this build does not embed (see mark_stale)
+            "stale": false,
             "choices": choices(),
             "json_extras": meta.json_extras,
             "subnets": s.subnets.len(),
@@ -454,6 +456,64 @@ pub fn write(dir: &Path, doc: &Value) -> Result<(), String> {
     log::info!("wrote {}/dtaostats.{{json,csv}} (block #{})", dir.display(), doc["block"]);
     Ok(())
 }
+
+/// The block of the output in `dir`, if there is one.
+pub fn published_block(dir: &Path) -> Option<u32> {
+    let doc = read_json(dir).ok()?;
+    doc["block"].as_u64().map(|b| b as u32)
+}
+
+fn read_json(dir: &Path) -> Result<Value, String> {
+    let path = dir.join("dtaostats.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))
+}
+
+/// Keep the last output but mark it stale (`meta.stale`, `stale_reason`,
+/// `stale_command`, `stale_since`): the chain moved to a runtime this build cannot
+/// execute, so no newer numbers will come until the tool is rebuilt. Only the JSON is
+/// touched. Returns the block of the frozen output.
+pub fn mark_stale(dir: &Path, reason: &str, command: &str) -> Result<Option<u32>, String> {
+    let mut doc = match read_json(dir) {
+        Ok(doc) => doc,
+        Err(_) if !dir.join("dtaostats.json").exists() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let block = doc["block"].as_u64().map(|b| b as u32);
+    let meta = doc["meta"].as_object_mut().ok_or("output has no meta object")?;
+    if meta.get("stale") != Some(&Value::Bool(true)) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        meta.insert("stale_since".into(), json!(now.as_secs()));
+    }
+    meta.insert("stale".into(), json!(true));
+    meta.insert("stale_reason".into(), json!(reason));
+    meta.insert("stale_command".into(), json!(command));
+    let json = serde_json::to_string(&doc).map_err(|e| e.to_string())?;
+    write_text(&dir.join("dtaostats.json"), &json)?;
+    Ok(block)
+}
+
+/// `health`: Ok while the output exists, is not marked stale and its block is at most
+/// `max_behind` blocks (12 s each) old by wall clock.
+pub fn health(dir: &Path, max_behind: u64, now: u64) -> Result<String, String> {
+    let doc = read_json(dir)?;
+    let block = doc["block"].as_u64().unwrap_or_default();
+    if doc["meta"]["stale"] == Value::Bool(true) {
+        return Err(format!(
+            "output frozen at #{block}: {}",
+            doc["meta"]["stale_reason"].as_str().unwrap_or("stale")
+        ));
+    }
+    let time = doc["time"].as_f64().ok_or("output has no block time")? as u64;
+    let behind = now.saturating_sub(time) / BLOCK_SECONDS;
+    if behind > max_behind {
+        return Err(format!("output at #{block} is ~{behind} blocks old (limit {max_behind})"));
+    }
+    Ok(format!("output at #{block}, ~{behind} blocks old"))
+}
+
+/// Target block time of the chain.
+const BLOCK_SECONDS: u64 = 12;
 
 /// Keys and bytes per storage item of the loaded state (run inside externalities).
 pub fn print_storage_stats() {
