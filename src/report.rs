@@ -80,7 +80,8 @@ fn subnet_json(n: &Subnet, f: Option<&crate::sim::SubnetForecast>, block: u64) -
     put("owner_share", num(owner));
     put("validator_share", num(validator));
     put("miner_share", num(miner));
-    put("gamma_share", num(n.gamma.iter().map(|(_, g)| g).sum()));
+    // (+ 0.0: an empty f64 sum is -0.0)
+    put("gamma_share", num(n.gamma.iter().map(|(_, g)| g).sum::<f64>() + 0.0));
     put(
         "gamma_targets",
         json!(n.gamma.iter().map(|(t, g)| format!("{t}:{g:.4}")).collect::<Vec<_>>().join(" ")),

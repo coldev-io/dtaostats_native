@@ -197,9 +197,24 @@ async fn initial_state(state: &StateArgs, head: u32) -> Result<Ext, String> {
     Ok(chain::load(&full).await?.0)
 }
 
+/// Connect to the node, retrying while it starts up.
+async fn connect(rpc: &str) -> Result<WsClient, String> {
+    let started = Instant::now();
+    loop {
+        match ws_client(rpc).await {
+            Ok(client) => return Ok(client),
+            Err(e) if started.elapsed() < Duration::from_secs(600) => {
+                log::info!("node at {rpc} not reachable yet ({e}), retrying");
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            Err(e) => return Err(format!("node at {rpc}: {e}")),
+        }
+    }
+}
+
 /// `serve`: follow the finalized chain and rewrite the output after every block.
 pub async fn serve(state: StateArgs, out: PathBuf, days: u32) -> Result<(), String> {
-    let client = ws_client(&state.rpc).await?;
+    let client = connect(&state.rpc).await?;
     wait_synced(&client).await?;
     let (_, head) = chain::resolve_block(&client, None).await?;
     let mut ext = initial_state(&state, head).await?;
