@@ -1,0 +1,33 @@
+# Built as one extra member of the subtensor workspace at a release tag (see Dockerfile and
+# scripts/build.sh), so every runtime crate comes from that tag's own Cargo.lock and patches.
+# It cannot be built on its own.
+[package]
+name = "dtaostats-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+# The runtime and its pallets, run natively.
+node-subtensor-runtime = { workspace = true, features = ["std"] }
+pallet-subtensor = { workspace = true, features = ["std"] }
+pallet-subtensor-swap = { workspace = true, features = ["std"] }
+pallet-alpha-assets = { workspace = true, features = ["std"] }
+pallet-timestamp = { workspace = true, features = ["std"] }
+subtensor-runtime-common = { workspace = true, features = ["std"] }
+subtensor-swap-interface = { workspace = true, features = ["std"] }
+frame-support = { workspace = true, features = ["std"] }
+frame-system = { workspace = true, features = ["std"] }
+sp-io = { workspace = true, features = ["std"] }
+sp-core = { workspace = true, features = ["std"] }
+sp-runtime = { workspace = true, features = ["std"] }
+sp-externalities = { workspace = true, features = ["std"] }
+codec = { workspace = true, features = ["std"] }
+substrate-fixed = { workspace = true, features = ["std"] }
+hex = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+log = { workspace = true, features = ["std"] }
+# Ours: the WebSocket client (TLS only for wss:// public endpoints).
+tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
