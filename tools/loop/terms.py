@@ -1,23 +1,40 @@
 """The emission terms of H+1 that the step writes beside its candidate (s3-terms-<label>.json), as
-three keys of each row's observed group, in the Python program's form:
+keys of each row's observed group, in the Python program's form:
   tao_emission      the subnet's TAO emission of H+1, in TAO (tao_emission_rao / 10^9);
   tao_emission_rao  the same in rao, a decimal string;
   etao              the split of the subnet's alpha_out of H+1: burn, recycle, owner, validator
                     (the whole slot, before root's part), miner and gamma, in alpha, then the
-                    same six in rao as decimal strings (<part>_rao).
-The step computes them with the runtime's own functions on the state at H and checks them against
-the hook it replays; a value it could not check is null in the file with its reason. Here a key
-that stays null on a row (no file, a bad file, or the file's own null) gets that reason in
-meta.native_null_reasons.observed.
+                    same six in rao as decimal strings (<part>_rao);
+  yield_per_day     percent: 100 x 7200 x a / S0, where a is the validator alpha that the block-start
+                    hook of H+1 adds to PendingValidatorEmission (after root's part) and S0 the
+                    staked alpha base at H (the step's validator_pending_rao and stake_base_rao);
+  yield_per_week    100 x 7200 x a x 7 / S0 (7 days);
+  yield_per_4week   100 x 7200 x a x 28 / S0 (28 days);
+  yield_per_year    100 x 7200 x a x 365.25 / S0 (365.25 days).
+Each is computed from a and S0 on its own, in that order (see yields): those float steps give the
+Python program's numbers on all 128 rows of the golden-2 block, and 7 x the day's float does not.
+The four yields go after alpha_burned_pct, the Python program's place for them. They are null on a
+row whose S0 is 0 or below.
+The step computes the values with the runtime's own functions on the state at H and checks them
+against the hook it replays; a value it could not check is null in the file with its reason. Here a
+key that stays null on a row (no file, a bad file, the file's own null, or S0 not above 0) gets that
+reason in meta.native_null_reasons.observed.
 """
 import json
 import re
 
 RAO = 10**9
 U64_MAX = (1 << 64) - 1
-KEYS = ("tao_emission", "tao_emission_rao", "etao")
 ETAO_PARTS = ("burn", "recycle", "owner", "validator", "miner", "gamma")
+YIELD_DAYS = {"yield_per_day": 1, "yield_per_week": 7, "yield_per_4week": 28, "yield_per_year": 365.25}
+YIELDS = tuple(YIELD_DAYS)
+KEYS = ("tao_emission", "tao_emission_rao", "etao") + YIELDS
+YIELDS_AFTER = "alpha_burned_pct"
+# the file's key each output key comes from (its reason, when the file nulls it)
+_SOURCE = {"tao_emission": "tao_emission_rao", "tao_emission_rao": "tao_emission_rao", "etao": "etao_rao"}
 _DIGITS = re.compile(r"(0|[1-9][0-9]{0,19})")
+_SIGNED = re.compile(r"(0|-?[1-9][0-9]{0,39})")
+_FILE_KEYS = ("tao_emission_rao", "etao_rao", "validator_pending_rao", "stake_base_rao")
 
 
 def _rao(value):
@@ -27,26 +44,37 @@ def _rao(value):
     return None
 
 
+def _signed(value):
+    """A signed rao count: a decimal string, '-' allowed. None for anything else."""
+    if isinstance(value, str) and _SIGNED.fullmatch(value):
+        return int(value)
+    return None
+
+
+def observed_order(keys):
+    """The observed group's keys with the four yields after alpha_burned_pct (or at the end)."""
+    keys = [k for k in keys if k not in YIELDS]
+    at = keys.index(YIELDS_AFTER) + 1 if YIELDS_AFTER in keys else len(keys)
+    return tuple(keys[:at]) + YIELDS + tuple(keys[at:])
+
+
 def load(path):
-    """({netuid: {"tao_emission_rao": int or None, "etao_rao": {part: int} or None}},
-    {file key: reason}) from the step's terms file. A missing or malformed file gives ({}, reason
-    for every key)."""
+    """({netuid: {file key: int, {part: int} or None}}, {file key: reason}) from the step's terms
+    file. A missing or malformed file gives ({}, reason for every file key)."""
     try:
         with open(path) as f:
             doc = json.load(f)
     except OSError as e:
         why = f"the step wrote no emission-terms file ({type(e).__name__})"
-        return {}, {"tao_emission_rao": why, "etao_rao": why}
+        return {}, dict.fromkeys(_FILE_KEYS, why)
     except ValueError:
         why = "the step's emission-terms file is not JSON"
-        return {}, {"tao_emission_rao": why, "etao_rao": why}
+        return {}, dict.fromkeys(_FILE_KEYS, why)
     try:
         reasons = {k: str(v) for k, v in doc["null_reasons"].items()}
         rows = {}
         for n, row in doc["per_netuid"].items():
-            tao = row["tao_emission_rao"]
             etao = row["etao_rao"]
-            tao_v = None if tao is None else _rao(tao)
             etao_v = None
             if etao is not None:
                 if sorted(etao) != sorted(ETAO_PARTS):
@@ -54,18 +82,30 @@ def load(path):
                 etao_v = {p: _rao(etao[p]) for p in ETAO_PARTS}
                 if None in etao_v.values():
                     raise ValueError(f"sn{n} etao is not rao")
-            if tao is not None and tao_v is None:
-                raise ValueError(f"sn{n} tao_emission_rao is not rao")
-            rows[int(n)] = {"tao_emission_rao": tao_v, "etao_rao": etao_v}
+            got = {"etao_rao": etao_v}
+            for key, parse in (("tao_emission_rao", _rao), ("validator_pending_rao", _rao), ("stake_base_rao", _signed)):
+                raw = row[key]
+                got[key] = None if raw is None else parse(raw)
+                if raw is not None and got[key] is None:
+                    raise ValueError(f"sn{n} {key} is not a rao count")
+            rows[int(n)] = got
     except (KeyError, TypeError, AttributeError, ValueError) as e:
         why = f"the step's emission-terms file is malformed ({e})"
-        return {}, {"tao_emission_rao": why, "etao_rao": why}
+        return {}, dict.fromkeys(_FILE_KEYS, why)
     return rows, reasons
 
 
+def yields(a, s0):
+    """The four observed yields, in percent, from a and S0 in rao (S0 above 0): each one is
+    100 x 7200 x a x days / S0 on its own, in that order (Python integers, so the day, week and
+    4-week values are the exact quotient rounded once; the year's 365.25 makes it a float before
+    the division). Taking the week as 7 x the day's float instead differs in the last bit on some rows."""
+    return {key: 100 * 7200 * a * days / s0 for key, days in YIELD_DAYS.items()}
+
+
 def observed(row):
-    """{tao_emission, tao_emission_rao, etao} of one row of the file, as the Python program writes
-    them; a key the file does not give is None."""
+    """The KEYS of one row of the file, as the Python program writes them; a key the file does not
+    give (or a yield on a row whose S0 is not above 0) is None."""
     tao, etao = row.get("tao_emission_rao"), row.get("etao_rao")
     out = {"tao_emission": None if tao is None else tao / RAO,
            "tao_emission_rao": None if tao is None else str(tao),
@@ -73,22 +113,41 @@ def observed(row):
     if etao is not None:
         out["etao"] = {p: etao[p] / RAO for p in ETAO_PARTS}
         out["etao"].update((f"{p}_rao", str(etao[p])) for p in ETAO_PARTS)
+    a, s0 = row.get("validator_pending_rao"), row.get("stake_base_rao")
+    out.update(yields(a, s0) if a is not None and s0 is not None and s0 > 0 else dict.fromkeys(YIELDS))
     return out
 
 
 def fill(parts, path):
     """Put the terms file's values into each row's observed group (parts[n]["observed"], the row
-    parts of document.rows_at_h) and return {key: reason} for each of KEYS left null on some row."""
+    parts of document.rows_at_h), the yields after alpha_burned_pct, and return {key: reason} for
+    each of KEYS left null on some row."""
     rows, reasons = load(path)
     missing = "the step's emission-terms file has no row for this subnet"
-    out = {}
+    out, not_above_0 = {}, {}
     for n in sorted(parts):
-        values = observed(rows.get(n, {}))
+        row = rows.get(n, {})
+        values = observed(row)
+        group = parts[n]["observed"]
+        group.update(values)
+        ordered = {k: group[k] for k in observed_order(group)}
+        group.clear()  # the same dict, in the new order
+        group.update(ordered)
         for key, value in values.items():
-            parts[n]["observed"][key] = value
-            if value is None:
-                # no rows at all: the file is missing or bad, and its reason covers every row
-                file_reason = reasons.get("etao_rao" if key == "etao" else "tao_emission_rao")
-                why = file_reason if n in rows or not rows else missing
-                out.setdefault(key, why or "the step's emission-terms file gives no value and no reason")
+            if value is not None:
+                continue
+            if rows and n not in rows:
+                why = missing
+            elif key not in YIELDS:
+                why = reasons.get(_SOURCE[key])
+            elif row.get("validator_pending_rao") is None:
+                why = reasons.get("validator_pending_rao")
+            elif row.get("stake_base_rao") is None:
+                why = reasons.get("stake_base_rao")
+            else:
+                not_above_0.setdefault(key, []).append(f"sn{n} S0 {row['stake_base_rao']}")
+                continue
+            out.setdefault(key, why or "the step's emission-terms file gives no value and no reason")
+    for key, where in not_above_0.items():
+        out.setdefault(key, "the staked alpha base S0 is not above 0 on these rows: " + "; ".join(where))
     return out

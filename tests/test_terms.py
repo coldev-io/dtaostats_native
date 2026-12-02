@@ -1,4 +1,5 @@
-"""Tests of the emission terms (the step's s3-terms-<label>.json and tools/loop/terms.py), offline.
+"""Tests of the emission terms and the observed yields (the step's s3-terms-<label>.json and
+tools/loop/terms.py), offline.
 
 The reader's own tests need nothing. The tests marked needs_bin run the replay binary that
 LOOP_TEST_REAL_BIN names (tests/run.sh passes it) on the golden fixtures. The comparison with the
@@ -29,8 +30,10 @@ needs_p2 = unittest.skipUnless(P2_FILE and os.path.isfile(P2_FILE), "P2_GOLDEN2_
 GOOD = {"null_reasons": {}, "per_netuid": {
     "1": {"in_emit_set": True, "tao_emission_rao": "464349",
           "etao_rao": {"burn": "0", "recycle": "0", "owner": "179995422", "validator": "410002288",
-                       "miner": "410002288", "gamma": "0"}},
-    "2": {"in_emit_set": False, "tao_emission_rao": "0", "etao_rao": dict.fromkeys(terms.ETAO_PARTS, "0")}}}
+                       "miner": "410002288", "gamma": "0"},
+          "validator_pending_rao": "1000", "stake_base_rao": "7200000"},
+    "2": {"in_emit_set": False, "tao_emission_rao": "0", "etao_rao": dict.fromkeys(terms.ETAO_PARTS, "0"),
+          "validator_pending_rao": "0", "stake_base_rao": "5"}}}
 
 
 def write(d, doc):
@@ -57,11 +60,52 @@ class Reader(unittest.TestCase):
         self.assertEqual(list(o["etao"]), [*terms.ETAO_PARTS, *(f"{p}_rao" for p in terms.ETAO_PARTS)])
         self.assertEqual(o["etao"]["owner"], 0.179995422)
         self.assertEqual(o["etao"]["validator_rao"], "410002288")
-        self.assertEqual(tuple(o), legacy.OBSERVED_KEYS)  # the order of the group is kept
+        # 100 x 7200 x 1000 / 7,200,000 = 100 percent a day; 7, 28 and 365.25 days
+        self.assertEqual([o[k] for k in terms.YIELDS], [100.0, 700.0, 2800.0, 36525.0])
+        # the group keeps its order, with the four yields after alpha_burned_pct (the Python program's place)
+        self.assertEqual(tuple(o), terms.observed_order(legacy.OBSERVED_KEYS))
+        at = list(o).index("alpha_burned_pct")
+        self.assertEqual(list(o)[at + 1:at + 5], list(terms.YIELDS))
+        self.assertEqual([k for k in o if k not in terms.YIELDS], list(legacy.OBSERVED_KEYS))
         o2 = parts[2]["observed"]
         self.assertEqual((o2["tao_emission"], o2["etao"]["miner"], o2["etao"]["miner_rao"]), (0.0, 0.0, "0"))
+        self.assertEqual([o2[k] for k in terms.YIELDS], [0.0] * 4)
         # the keys this build does not give stay as they were
         self.assertIsNone(o["emission_share"])
+
+    def test_each_yield_is_its_own_quotient_of_a_and_the_base(self):
+        # a and S0 of three golden-2 rows (our step's values), where other float steps give another last
+        # bit: a / S0 x 720000 on the first day, 7 x the day's float on the second week and 4-week, and
+        # 365.25 x the day's float on the third year
+        want = {(127823451, 180001972278590): (0.5112882017623686, 3.57901741233658, 14.31606964934632, 186.74801569370513),
+                (12254396, 206381622706411): (0.04275169951808853, 0.29926189662661973, 1.197047586506479, 15.615058248981835),
+                (84174550, 144870585401398): (0.4183435569896935, 2.9284048989278544, 11.713619595711418, 152.79998419048553)}
+        for (a, s0), values in want.items():
+            self.assertEqual(tuple(terms.yields(a, s0).values()), values, (a, s0))
+        self.assertNotEqual(0.29926189662661973, terms.yields(12254396, 206381622706411)["yield_per_day"] * 7)
+
+    def test_a_row_whose_base_is_not_above_0_has_null_yields_named_by_row(self):
+        doc = json.loads(json.dumps(GOOD))
+        doc["per_netuid"]["1"]["stake_base_rao"] = "-12"
+        doc["per_netuid"]["2"]["stake_base_rao"] = "0"
+        parts = rows(1, 2)
+        why = terms.fill(parts, write(self.dir, doc))
+        self.assertTrue(all(parts[n]["observed"][k] is None for n in (1, 2) for k in terms.YIELDS))
+        self.assertEqual(parts[1]["observed"]["tao_emission_rao"], "464349")  # the other keys stay
+        self.assertEqual(sorted(why), sorted(terms.YIELDS))
+        self.assertEqual(why["yield_per_day"], "the staked alpha base S0 is not above 0 on these rows: sn1 S0 -12; sn2 S0 0")
+
+    def test_the_files_null_a_or_base_gives_null_yields_with_the_files_reason(self):
+        for key in ("validator_pending_rao", "stake_base_rao"):
+            with self.subTest(key=key):
+                doc = json.loads(json.dumps(GOOD))
+                doc["per_netuid"]["1"][key] = None
+                doc["null_reasons"] = {key: f"guard: {key} failed"}
+                parts = rows(1, 2)
+                why = terms.fill(parts, write(self.dir, doc))
+                self.assertEqual(why, dict.fromkeys(terms.YIELDS, f"guard: {key} failed"))
+                self.assertTrue(all(parts[1]["observed"][k] is None for k in terms.YIELDS))
+                self.assertEqual(parts[2]["observed"]["yield_per_day"], 0.0)
 
     def test_no_file_leaves_the_keys_null_with_a_reason(self):
         parts = rows(1)
@@ -77,7 +121,13 @@ class Reader(unittest.TestCase):
         del bad_parts["per_netuid"]["1"]["etao_rao"]["gamma"]
         too_big = json.loads(json.dumps(GOOD))
         too_big["per_netuid"]["1"]["etao_rao"]["burn"] = str(1 << 64)
-        for doc in ("{not json", {"per_netuid": {}}, bad_rao, bad_parts, too_big):
+        bad_base = json.loads(json.dumps(GOOD))
+        bad_base["per_netuid"]["1"]["stake_base_rao"] = "7.5"
+        bad_a = json.loads(json.dumps(GOOD))
+        bad_a["per_netuid"]["2"]["validator_pending_rao"] = "-1"
+        no_a = json.loads(json.dumps(GOOD))
+        del no_a["per_netuid"]["2"]["validator_pending_rao"]
+        for doc in ("{not json", {"per_netuid": {}}, bad_rao, bad_parts, too_big, bad_base, bad_a, no_a):
             with self.subTest(doc=str(doc)[:40]):
                 parts = rows(1, 2)
                 why = terms.fill(parts, write(self.dir, doc))
@@ -132,7 +182,14 @@ class Step(unittest.TestCase):
                                                                "Subnet emissions": "equal"})
                 aoe = doc["guards"]["alpha_out_emission"]
                 self.assertEqual((aoe["checked"], aoe["equal"], aoe["differ"]), (128, 128, []))
+                pva = doc["guards"]["pending_validator_alpha"]
+                self.assertEqual((pva["checked"], pva["equal"], pva["differ"]), (128, 128, []))
                 self.assertEqual(doc["null_reasons"], {})
+                # a is at most the whole validator slot, and above 0 on some row; S0 is on every row
+                for n, r in doc["per_netuid"].items():
+                    self.assertLessEqual(int(r["validator_pending_rao"]), int(r["etao_rao"]["validator"]), n)
+                    self.assertIsInstance(int(r["stake_base_rao"]), int)
+                self.assertTrue(any(int(r["validator_pending_rao"]) > 0 for r in doc["per_netuid"].values()))
                 # a row for every subnet of the seed but root; the 128 of the emit set are the ones
                 # the hook pays, every other row is 0
                 seed = golden_seed(name)
@@ -141,8 +198,8 @@ class Step(unittest.TestCase):
                 outside = {n: r for n, r in doc["per_netuid"].items() if int(n) not in doc["emit_set"]}
                 self.assertEqual(len(outside), len(doc["per_netuid"]) - 128)
                 for n, r in outside.items():
-                    self.assertEqual((r["in_emit_set"], r["tao_emission_rao"], set(r["etao_rao"].values())),
-                                     (False, "0", {"0"}), n)
+                    self.assertEqual((r["in_emit_set"], r["tao_emission_rao"], set(r["etao_rao"].values()),
+                                      r["validator_pending_rao"]), (False, "0", {"0"}, "0"), n)
                 total = sum(int(r["tao_emission_rao"]) for r in doc["per_netuid"].values())
                 self.assertTrue(0 < total <= int(doc["block_emission_rao"]), total)
 
@@ -150,7 +207,7 @@ class Step(unittest.TestCase):
 @needs_bin
 @needs_p2
 class PythonProgram(unittest.TestCase):
-    def test_the_loop_gives_the_python_programs_three_keys_on_the_golden2_block(self):
+    def test_the_loop_gives_the_python_programs_terms_and_yields_on_the_golden2_block(self):
         with open(P2_FILE, "rb") as f:
             data = f.read()
         self.assertEqual(hashlib.sha256(data).hexdigest()[:12], P2_SHA12)
@@ -168,6 +225,9 @@ class PythonProgram(unittest.TestCase):
         self.assertEqual(differ, {})
         nonzero = [name for name, row in theirs.items() if row["observed"]["tao_emission_rao"] != "0"]
         self.assertEqual((len(theirs), len(nonzero)), (128, 102))
+        # the four yields: a number on all 128 rows (equal above), in the Python program's order
+        self.assertEqual(sum(all(isinstance(row["observed"][k], float) for k in terms.YIELDS) for row in ours.values()), 128)
+        self.assertEqual(list(ours["sn1"]["observed"]), [k for k in theirs["sn1"]["observed"] if k in ours["sn1"]["observed"]])
         self.assertTrue(all(k not in doc["meta"]["native_null_reasons"]["observed"] for k in terms.KEYS))
 
 

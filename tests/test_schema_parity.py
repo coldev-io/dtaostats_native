@@ -106,7 +106,7 @@ class Parity(unittest.TestCase):
         doc = output(self)
         for name, row in rows_of(doc).items():
             self.assertEqual([k for k in PY["row_keys"] if k not in row], [], name)
-            self.assertEqual(list(row["observed"]), PY["observed_keys"], name)
+            self.assertEqual(list(row["observed"]), list(terms.observed_order(PY["observed_keys"])), name)
         meta = list(doc["meta"])
         self.assertEqual(meta[:len(PY["meta_keys"])], PY["meta_keys"])
 

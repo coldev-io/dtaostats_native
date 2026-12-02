@@ -43,6 +43,7 @@ import loop  # noqa: E402
 import schema_check  # noqa: E402
 import seeder  # noqa: E402
 import simrunner  # noqa: E402
+import terms  # noqa: E402
 import verify  # noqa: E402
 
 FIX = os.path.join(TESTS, "fixtures")
@@ -103,7 +104,7 @@ def check_file(test, path):
         for k, v in row.items():
             if v is None:
                 test.assertTrue(k in reasons["rows"] or k in meta["model_pending"], f"{k} is null without a reason")
-        test.assertEqual(tuple(row["observed"]), legacy.OBSERVED_KEYS)
+        test.assertEqual(tuple(row["observed"]), terms.observed_order(legacy.OBSERVED_KEYS))
         for k, v in row["observed"].items():
             if v is None:
                 test.assertIn(k, reasons["observed"], f"observed.{k} is null without a reason")
@@ -471,7 +472,7 @@ class LegacyKeys(unittest.TestCase):
     def test_the_observed_keys_follow_the_schema(self):
         with open(SCHEMA_PATH) as f:
             props = json.load(f)["$defs"]["observed"]["properties"]
-        self.assertEqual(tuple(props), legacy.OBSERVED_KEYS)
+        self.assertEqual(tuple(props), terms.observed_order(legacy.OBSERVED_KEYS))
 
 
 class InfoValues(unittest.TestCase):

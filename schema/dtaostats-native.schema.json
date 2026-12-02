@@ -186,6 +186,10 @@
         "low_ratio_pct",
         "liq_ratio_pct",
         "alpha_burned_pct",
+        "yield_per_day",
+        "yield_per_week",
+        "yield_per_4week",
+        "yield_per_year",
         "tao_in_rao",
         "alpha_in_rao",
         "alpha_out_rao",
@@ -297,6 +301,34 @@
             "null"
           ],
           "description": "100 alpha_burned / alpha_out. Null on a row where it is undefined (a zero denominator, alpha_held < 0, or a ratio of an undefined value), with the rows named in meta.native_null_reasons.observed."
+        },
+        "yield_per_day": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Percent: 100 x 7200 x a / S0, the per-block validator alpha yield scaled to one day, from the step's emission terms. a: the validator alpha that the block-start hook of H+1 adds to PendingValidatorEmission (the validator slot less root's part). S0: the staked alpha base at H, SubnetAlphaOut less SubnetProtocolAlpha, AlphaAssets.AlphaBurned, the five pending amounts (owner cut, server, gamma, validator, root alpha) and the gamma allotted to other subnets and not yet converted. Null when the step could not give a or S0, or on a row whose S0 is not above 0, with its reason in meta.native_null_reasons.observed."
+        },
+        "yield_per_week": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Percent: 100 x 7200 x a x 7 / S0, seven days of yield_per_day, computed from a and S0 like it (not 7 x its float). Null when the step could not give a or S0, or on a row whose S0 is not above 0, with its reason in meta.native_null_reasons.observed."
+        },
+        "yield_per_4week": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Percent: 100 x 7200 x a x 28 / S0, 28 days of yield_per_day, computed from a and S0 like it. Null when the step could not give a or S0, or on a row whose S0 is not above 0, with its reason in meta.native_null_reasons.observed."
+        },
+        "yield_per_year": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Percent: 100 x 7200 x a x 365.25 / S0, 365.25 days of yield_per_day, computed from a and S0 like it. Null when the step could not give a or S0, or on a row whose S0 is not above 0, with its reason in meta.native_null_reasons.observed."
         },
         "tao_in_rao": {
           "$ref": "#/$defs/rao",
