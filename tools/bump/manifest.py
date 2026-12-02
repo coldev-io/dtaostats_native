@@ -27,10 +27,12 @@ Subcommands (Python standard library only, no network):
                                          package counts: kept, added, removed
 U is subtensor's root Cargo.toml at the new revision, S that revision (40 hex), and V a
 directory holding <path>/Cargo.toml for each path entry (see vendor-paths).
-Exit 0 on success, 1 when the manifest cannot be regenerated safely (one line says why).
+Exit 0 on success, 1 when the manifest cannot be regenerated safely, 2 when an input cannot be
+read (a missing file, a file that is not TOML); in both cases one line "MANIFEST STOP ..." says why.
 """
 import argparse
 import os
+import posixpath
 import re
 import sys
 import textwrap
@@ -225,13 +227,33 @@ def is_path_sentence(lines):
     return text.startswith("subtensor patches ") and " path crate" in text
 
 
+def vendor_paths(up):
+    """The directories of subtensor's path patch entries, each a plain relative path inside its repo."""
+    out = []
+    for table, entries in up.get("patch", {}).items():
+        if not isinstance(entries, dict):
+            raise Refuse(f"[patch.{table}] is not a table")
+        for key, spec in entries.items():
+            if not (isinstance(spec, dict) and "path" in spec):
+                continue
+            p = spec["path"]
+            n = posixpath.normpath(p) if isinstance(p, str) else ""
+            if (not n or n == "." or n.startswith("/") or n == ".." or n.startswith("../")
+                    or "\\" in n or "\n" in n):
+                raise Refuse(f"patch entry {table}.{key} has the path {p!r}, which is not a directory "
+                             "inside subtensor's repo; edit it by hand")
+            out.append(n)
+    return out
+
+
 def upstream_patches(up, st_url, sha, vendor):
     """[(table, [(key, spec, source base, pinned version or None, converted)])] in subtensor's order."""
     out = []
+    vendor_paths(up)
     for table, entries in up.get("patch", {}).items():
         rows, pkgs = [], {}
         for key, spec in entries.items():
-            if "path" in spec:
+            if isinstance(spec, dict) and "path" in spec:
                 pkgs.setdefault(spec.get("package", key), []).append(key)
         for key, spec in entries.items():
             if not isinstance(spec, dict):
@@ -353,10 +375,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         if a.cmd == "vendor-paths":
-            for entries in load_toml(a.upstream).get("patch", {}).values():
-                for spec in entries.values():
-                    if isinstance(spec, dict) and "path" in spec:
-                        print(spec["path"])
+            for p in vendor_paths(load_toml(a.upstream)):
+                print(p)
             return 0
         if a.cmd in ("trial", "final"):
             return build(a, a.cmd)
@@ -370,6 +390,12 @@ def main(argv=None):
     except Refuse as e:
         print(f"MANIFEST STOP {e}")
         return 1
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        print(f"MANIFEST STOP cannot read an input: {type(e).__name__}: {e}")
+        return 2
+    except Exception as e:  # an input of an unexpected shape: stop with one line, never a traceback
+        print(f"MANIFEST STOP an input has a shape this script does not handle: {type(e).__name__}: {e}")
+        return 2
 
 
 if __name__ == "__main__":

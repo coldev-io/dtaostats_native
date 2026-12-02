@@ -1,12 +1,19 @@
 """Offline tests of the subtensor bump tools (tools/bump.sh and tools/bump/).
 
   - manifest.py rewrites a synthetic Cargo.toml against a synthetic subtensor Cargo.toml with other
-    revisions and other [patch] tables, and gives the expected file byte for byte;
-  - decls.py re-derives the storage decls from a synthetic source tree and names an item whose
-    hasher changed; tools/bump.sh stops at that step and names it too (its container steps run a
-    stand-in for docker, so no image, cargo or network is used);
-  - record-golden.sh has no default node, its --plan reaches no node, and with a stand-in
-    recorder, binary and checker it records, seals, replays, checks and pins in that order.
+    revisions and other [patch] tables, and gives the expected file byte for byte; a bad input
+    stops it with one line;
+  - decls.py re-derives the storage decls from a synthetic source tree, names an item whose
+    hasher changed, lists the items it cannot re-derive as UNCHECKED, and tells an input error
+    (exit 2) from a changed item (exit 1);
+  - tools/bump.sh on a synthetic subtensor commit (its container steps run a stand-in for docker,
+    so no image, cargo or network is used): a changed declaration stops it before any file of
+    ours changes; a full bump runs steps a to h with every cargo run under the lock; a failure
+    after Cargo.toml and Cargo.lock changed puts both back byte for byte, and a later run never
+    overwrites the copies kept from before;
+  - record-golden.sh has no default node and no default decls, its --plan reaches no node, and
+    with a stand-in recorder, binary and checker it records, seals, replays, checks and pins in
+    that order.
 Nothing here opens a socket. tests/run.sh runs this file under unshare -rn (a new network
 namespace with no route), so a mistake could not reach a node either.
 
@@ -222,6 +229,31 @@ class ManifestRewrite(unittest.TestCase):
         r = self.manifest("lockdiff", os.path.join(self.tmp, "a.lock"), os.path.join(self.tmp, "b.lock"))
         self.assertIn("LOCKDIFF old=1 new=2 kept=1 added=1 removed=0", r.stdout)
 
+    def test_vendor_paths_stay_inside_subtensor_repo(self):
+        r = self.manifest("vendor-paths", "--upstream", os.path.join(self.tmp, "up.toml"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.split(), ["vendor/evm-gasometer", "vendor/w3f-bls", "vendor/dup/one",
+                                            "vendor/dup/two", "vendor/sc-informant"])
+        for bad in ("../outside", "/abs/path", "vendor/../../x", "."):
+            with self.subTest(path=bad):
+                write(os.path.join(self.tmp, "up.toml"), UPSTREAM.replace('"vendor/w3f-bls"', f'"{bad}"'))
+                for args in (["vendor-paths", "--upstream", os.path.join(self.tmp, "up.toml")],
+                             ["trial", *self.common("trial.toml")]):
+                    r = self.manifest(*args)
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertIn("MANIFEST STOP patch entry crates-io.w3f-bls has the path", r.stdout)
+
+    def test_an_unreadable_input_is_one_line_not_a_traceback(self):
+        write(os.path.join(self.tmp, "up.toml"), "[patch.crates-io\n")
+        for args in (["vendor-paths", "--upstream", os.path.join(self.tmp, "up.toml")],
+                     ["trial", *self.common("trial.toml")],
+                     ["unused", os.path.join(self.tmp, "missing.lock")]):
+            with self.subTest(cmd=args[0]):
+                r = self.manifest(*args)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertTrue(r.stdout.startswith("MANIFEST STOP cannot read an input"), r.stdout)
+                self.assertEqual(r.stderr, "")
+
 
 RUNTIME_RS = textwrap.dedent("""\
     pub const VERSION: RuntimeVersion = RuntimeVersion {
@@ -304,7 +336,25 @@ class DeclsRederive(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("DECLS_FILE items.txt", r.stdout)
         self.assertIn("byte-equal", r.stdout)
-        self.assertIn("DECLS_SUMMARY files=1 unchanged=4 moved=0 kept_outside_subtensor=2 problems=0", r.stdout)
+        self.assertIn("DECLS_SUMMARY files=1 unchanged=4 moved=0 unchecked=2 problems=0", r.stdout)
+        self.assertIn("DECLS UNCHECKED System.Number (items.txt): not re-derived, the source of pallet System "
+                      "is not in subtensor's tree", r.stdout)
+        self.assertIn("DECLS UNCHECKED Balances.TotalIssuance (items.txt): not re-derived, the line is marked "
+                      "SKIP", r.stdout)
+
+    def test_an_input_error_exits_2_not_1(self):
+        make_tree(os.path.join(self.tmp, "tree"), "Identity")
+        write(os.path.join(self.tmp, "tree/runtime/src/lib.rs"), RUNTIME_RS.split("construct_runtime!")[0])
+        r = self.decls()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("DECLS ERROR no construct_runtime!", r.stdout)
+        make_tree(os.path.join(self.tmp, "tree"), "Identity")
+        with open(os.path.join(self.tmp, "items.txt"), "wb") as f:
+            f.write(b"SubtensorModule Foo MAP \xff\xfe NetUid x\n")
+        r = self.decls()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("DECLS ERROR cannot read an input: UnicodeDecodeError", r.stdout)
+        self.assertEqual(r.stderr, "")
 
     def test_a_changed_hasher_is_named_and_fails(self):
         make_tree(os.path.join(self.tmp, "tree"), "Twox64Concat")
@@ -335,18 +385,51 @@ class DeclsRederive(unittest.TestCase):
 
 
 FAKE_DOCKER = """#!/bin/sh
-# Stands in for docker: records its arguments; `cargo fetch` and the rest change nothing.
+# Stands in for docker: records its arguments. The resolve in the repository adds a line to
+# Cargo.lock (as cargo rewrites it); FAKE_FETCH_FAIL or FAKE_BUILD_FAIL make that resolve or the
+# build fail the way cargo does. Nothing else changes.
 echo "$*" >> "$FAKE_DOCKER_LOG"
+root=""; prev=""
+for a in "$@"; do
+  [ "$prev" = "-v" ] && case $a in *:/work) root=${a%:/work} ;; esac
+  prev=$a
+done
+case "$*" in
+  *"-w /work/. "*"cargo fetch")
+    [ -z "${FAKE_FETCH_FAIL:-}" ] || { echo "error: failed to select a version (stand-in)"; exit 101; }
+    echo "# rewritten by the stand-in resolve" >> "$root/Cargo.lock" ;;
+  *"cargo build "*)
+    [ -z "${FAKE_BUILD_FAIL:-}" ] || { echo "error: could not compile (stand-in)"; exit 101; }
+    echo "    Finished release profile [optimized] target(s) in 0.01s (stand-in)" ;;
+  *"cargo test "*) echo "test result: ok. 3 passed; 0 failed (stand-in)" ;;
+esac
 exit 0
 """
 
+FAKE_REPLAY_BIN = """#!/bin/sh
+# Stands in for the built binary: only its `version` subcommand is used by the bump.
+[ "$1" = version ] || exit 2
+echo "{\\"spec_name\\": \\"node-subtensor\\", \\"spec_version\\": ${FAKE_BIN_SPEC:-498}}"
+"""
 
-class BumpStopsOnChangedDecls(unittest.TestCase):
-    """tools/bump.sh on a synthetic subtensor commit whose Foo changed its hasher."""
+STUB_RUN_SH = """#!/bin/sh
+echo "RUN_SUMMARY suites=1 passed=1 failed=0 skipped=0 tests=1 (stub=1) mode: stand-in"
+"""
+
+
+def sha(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+class BumpRun(unittest.TestCase):
+    """tools/bump.sh on a synthetic subtensor commit, with a stand-in for docker."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="test-bump-run.")
         self.addCleanup(shutil.rmtree, self.tmp)
+        self.lock = os.path.join(self.tmp, "heavy.lock")
+        self.docker_log = os.path.join(self.tmp, "docker.log")
 
     def git(self, cwd, *args):
         r = run(["git", "-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "init.defaultBranch=main",
@@ -354,19 +437,22 @@ class BumpStopsOnChangedDecls(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout.strip()
 
-    def test_bump_stops_at_the_decls_step_and_names_the_item(self):
-        st = os.path.join(self.tmp, "subtensor")
-        make_tree(st, "Twox64Concat")
-        write(os.path.join(st, "Cargo.toml"), UPSTREAM)
+    def make(self, hasher="Identity", upstream=UPSTREAM, runtime=None):
+        """The synthetic subtensor commit and our repository; -> the commit id."""
+        st = self.st = os.path.join(self.tmp, "subtensor")
+        make_tree(st, hasher)
+        if runtime is not None:
+            write(os.path.join(st, "runtime/src/lib.rs"), runtime)
+        write(os.path.join(st, "Cargo.toml"), upstream)
         write(os.path.join(st, "Cargo.lock"), unused_lock([]))
         for path, version in VENDOR.items():
             write(os.path.join(st, path, "Cargo.toml"), f'[package]\nname = "x"\nversion = "{version}"\n')
         self.git(st, "init", "-q")
         self.git(st, "add", "-A")
         self.git(st, "commit", "-q", "-m", "synthetic release")
-        sha = self.git(st, "rev-parse", "HEAD")
+        self.sha = self.git(st, "rev-parse", "HEAD")
 
-        repo = os.path.join(self.tmp, "repo")
+        repo = self.repo = os.path.join(self.tmp, "repo")
         write(os.path.join(repo, "Cargo.toml"), OURS)
         write(os.path.join(repo, "Cargo.lock"), unused_lock([]))
         os.makedirs(os.path.join(repo, "tools/bump"))
@@ -378,30 +464,155 @@ class BumpStopsOnChangedDecls(unittest.TestCase):
         write(os.path.join(repo, "tests/fixtures/g1/decls.txt"), ITEMS)
         write(os.path.join(repo, "tests/fixtures/g1/decls-counters.txt"), ITEMS)
         write(os.path.join(repo, "tests/fixtures/g1/seed-1.json"), json.dumps({"spec_version": 497}))
-        docker = os.path.join(self.tmp, "fake-docker")
-        write(docker, FAKE_DOCKER, 0o755)
-        cargo_home = os.path.join(self.tmp, "cargo-home")
-        os.makedirs(cargo_home)
-        env = dict(os.environ, BUMP_DOCKER=docker, BUMP_CARGO_HOME=cargo_home,
-                   FAKE_DOCKER_LOG=os.path.join(self.tmp, "docker.log"))
-        env.pop("BUMP_LOCK", None)
-        r = run(["bash", os.path.join(repo, "tools/bump.sh"), sha, "--src", st, "--offline"], env=env)
-        out = r.stdout + r.stderr
+        write(os.path.join(repo, "tests/run.sh"), STUB_RUN_SH)
+        write(os.path.join(repo, "target/release/demo-replay"), FAKE_REPLAY_BIN, 0o755)
+        self.docker = os.path.join(self.tmp, "fake-docker")
+        write(self.docker, FAKE_DOCKER, 0o755)
+        self.cargo_home = os.path.join(self.tmp, "cargo-home")
+        os.makedirs(self.cargo_home, exist_ok=True)
+        self.before = {f: sha(os.path.join(repo, f)) for f in ("Cargo.toml", "Cargo.lock")}
+        self.wd = os.path.join(repo, "target/bump", self.sha[:12])
+        return self.sha
+
+    def bump(self, prefix=(), lock="set", **extra):
+        env = dict(os.environ, BUMP_DOCKER=self.docker, BUMP_CARGO_HOME=self.cargo_home,
+                   FAKE_DOCKER_LOG=self.docker_log, **extra)
+        for k in ("BUMP_LOCK", "FAKE_FETCH_FAIL", "FAKE_BUILD_FAIL", "FAKE_BIN_SPEC"):
+            if k not in extra:
+                env.pop(k, None)
+        if lock == "set":
+            env["BUMP_LOCK"] = self.lock
+        r = subprocess.run([*prefix, "bash", os.path.join(self.repo, "tools/bump.sh"), self.sha, "--src", self.st,
+                            "--offline"], capture_output=True, text=True, env=env, timeout=120)
+        return r, r.stdout + r.stderr
+
+    def calls(self):
+        if not os.path.exists(self.docker_log):
+            return []
+        with open(self.docker_log) as f:
+            return f.read().splitlines()
+
+    def assert_unchanged(self):
+        for f, h in self.before.items():
+            self.assertEqual(sha(os.path.join(self.repo, f)), h, f)
+            self.assertEqual(sha(os.path.join(self.wd, "before", f)), h, f"before/{f}")
+
+    def test_a_changed_declaration_stops_before_any_file_changes(self):
+        self.make("Twox64Concat")
+        r, out = self.bump()
         self.assertEqual(r.returncode, 1, out)
-        for step in "abc":
-            self.assertIn(f"STEP {step} ok", out)
+        self.assertIn("STEP a ok", out)
         self.assertIn("DECLS CHANGED SubtensorModule.Foo", out)
-        self.assertIn("BUMP STOP at step d: storage declarations changed", out)
-        self.assertNotIn("STEP d ok", out)
-        with open(os.path.join(self.tmp, "docker.log")) as f:
-            calls = f.read().splitlines()
-        self.assertEqual(len(calls), 2, calls)
+        self.assertIn("BUMP STOP at step b: storage declarations changed", out)
+        for step in "bcdefgh":
+            self.assertNotIn(f"STEP {step} ok", out)
+        self.assertEqual(self.calls(), [])
+        self.assertNotIn("restored", out)
+        self.assert_unchanged()
+
+    def test_a_declarations_input_error_is_not_reported_as_a_change(self):
+        self.make(runtime=RUNTIME_RS.split("construct_runtime!")[0])
+        r, out = self.bump()
+        self.assertEqual(r.returncode, 1, out)
+        self.assertIn("BUMP STOP at step b: the declarations check could not run (exit 2, an input error, not a "
+                      "declaration change): DECLS ERROR no construct_runtime!", out)
+        self.assertNotIn("declarations changed", out)
+        self.assert_unchanged()
+
+    def test_a_vendor_path_outside_subtensor_stops_at_step_a(self):
+        self.make(upstream=UPSTREAM.replace('"vendor/w3f-bls"', '"../../outside"'))
+        r, out = self.bump()
+        self.assertEqual(r.returncode, 1, out)
+        self.assertIn("BUMP STOP at step a: cannot list the vendored patch crates of subtensor's Cargo.toml: "
+                      "MANIFEST STOP patch entry crates-io.w3f-bls has the path '../../outside'", out)
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "target", "outside")))
+        self.assertEqual(self.calls(), [])
+        self.assert_unchanged()
+
+    def test_a_full_bump_runs_every_step_with_each_cargo_run_under_the_lock(self):
+        self.make()
+        r, out = self.bump()
+        self.assertEqual(r.returncode, 0, out)
+        steps = [ln.split()[1] for ln in out.splitlines() if ln.startswith("STEP ") and " ok " in ln]
+        self.assertEqual(steps, list("abcdefgh"), out)
+        calls = self.calls()
+        self.assertEqual([c.rsplit(" nice -n 19 ionice -c3 ", 1)[1] for c in calls],
+                         ["cargo fetch", "cargo fetch", "cargo build --release --locked --offline",
+                          "cargo test --release --locked --offline"], calls)
         for c in calls:
             self.assertIn("--network none", c)
             self.assertIn("/cargo:ro", c)
-            self.assertTrue(c.endswith("cargo fetch"), c)
-        with open(os.path.join(repo, "Cargo.toml"), encoding="utf-8") as f:
-            self.assertIn(f'rev = "{sha}"', f.read())
+            self.assertIn("--name coldev-p3-bump-", c)
+        for log in ("trial-fetch.log", "lock-fetch.log", "build.log", "unit.log"):
+            with open(os.path.join(self.wd, log)) as f:
+                self.assertTrue(f.readline().startswith("LOCK_WAIT_S "), log)
+        self.assertIn(f"lock: {self.lock})", out)
+        self.assertIn("VERSION {\"spec_name\": \"node-subtensor\", \"spec_version\": 498}", out)
+        self.assertIn("SPEC_CHANGED spec_version 497 -> 498", out)
+        self.assertIn(f"--decls-from target/bump/{self.sha[:12]}/decls/tests/fixtures/g1\n", out)
+        self.assertIn("  unchecked   8 lines not re-derived (their pallets' source is not in subtensor's tree): "
+                      "Balances.TotalIssuance System.Number", out)
+        self.assertIn("check the 8 UNCHECKED lines by hand", out)
+        with open(os.path.join(self.repo, "Cargo.toml"), encoding="utf-8") as f:
+            self.assertIn(f'rev = "{self.sha}"', f.read())
+        for f, h in self.before.items():
+            self.assertEqual(sha(os.path.join(self.wd, "before", f)), h, f"before/{f}")
+
+    def test_a_failure_after_the_rewrite_restores_both_files(self):
+        self.make()
+        for env, step, why in ((dict(FAKE_FETCH_FAIL="1"), "d", "cargo could not resolve the new manifest"),
+                               (dict(FAKE_BUILD_FAIL="1"), "e", "the build failed"),
+                               (dict(FAKE_BIN_SPEC="497"), "e", "the binary's runtime is spec_version 497, but")):
+            with self.subTest(step=step, why=why):
+                r, out = self.bump(**env)
+                self.assertEqual(r.returncode, 1, out)
+                self.assertIn(f"BUMP STOP at step {step}: {why}", out)
+                self.assertIn("STEP c ok", out)
+                self.assertIn("BUMP NOTE Cargo.toml and Cargo.lock are restored, byte-equal to before the bump", out)
+                self.assert_unchanged()
+
+    def test_a_later_run_never_overwrites_the_copies_from_before(self):
+        self.make()
+        r, out = self.bump(FAKE_BUILD_FAIL="1")
+        self.assertEqual(r.returncode, 1, out)
+        self.assertIn("error: could not compile (stand-in)", out)
+        self.assert_unchanged()
+        with open(os.path.join(self.repo, "Cargo.toml"), "a", encoding="utf-8") as f:
+            f.write("# edited after the failed bump\n")
+        edited = sha(os.path.join(self.repo, "Cargo.toml"))
+        r, out = self.bump()
+        self.assertEqual(r.returncode, 1, out)
+        self.assertIn("BUMP STOP at step a: " + self.wd + "/before/ holds the Cargo.toml and Cargo.lock from an "
+                      "earlier bump to this commit, and ours differ from them; it is never overwritten", out)
+        self.assertEqual(sha(os.path.join(self.repo, "Cargo.toml")), edited)
+        self.assertEqual(sha(os.path.join(self.wd, "before", "Cargo.toml")), self.before["Cargo.toml"])
+        shutil.copy(os.path.join(self.wd, "before", "Cargo.toml"), os.path.join(self.repo, "Cargo.toml"))
+        r, out = self.bump()
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("BUMP NOTE kept " + self.wd + "/before/ from an earlier run", out)
+
+    def test_the_default_lock_and_a_lock_the_caller_holds(self):
+        self.make()
+        home = os.path.join(self.tmp, "home")
+        write(os.path.join(home, "coldev/.heavy.lock"), "")
+        r, out = self.bump(lock="unset", HOME=home)
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn(f"lock: {home}/coldev/.heavy.lock)", out)
+        with open(os.path.join(self.wd, "build.log")) as f:
+            self.assertTrue(f.readline().startswith("LOCK_WAIT_S "))
+        shutil.copy(os.path.join(self.wd, "before", "Cargo.toml"), os.path.join(self.repo, "Cargo.toml"))
+        shutil.copy(os.path.join(self.wd, "before", "Cargo.lock"), os.path.join(self.repo, "Cargo.lock"))
+        r, out = self.bump(lock="unset", HOME=os.path.join(self.tmp, "no-home"))
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("lock: none)", out)
+        shutil.copy(os.path.join(self.wd, "before", "Cargo.toml"), os.path.join(self.repo, "Cargo.toml"))
+        shutil.copy(os.path.join(self.wd, "before", "Cargo.lock"), os.path.join(self.repo, "Cargo.lock"))
+        # Under `flock <lock> tools/bump.sh`, waiting for the same lock again would never end.
+        r, out = self.bump(prefix=("flock", "-w", "10", self.lock))
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn(f"BUMP NOTE this bump runs under {self.lock} already", out)
+        with open(os.path.join(self.wd, "build.log")) as f:
+            self.assertFalse(f.readline().startswith("LOCK_WAIT_S "))
 
 
 FAKE_RECORDER = """#!/usr/bin/env python3
@@ -421,7 +632,9 @@ print(f"FIXTURE OK block={block}")
 """
 
 FAKE_BIN = """#!/bin/sh
-# Stands in for the replay binary: `step <seed> <label> <outdir>`; notes whether the child was sealed.
+# Stands in for the replay binary: `version`, and `step <seed> <label> <outdir>`, which notes
+# whether the child was sealed.
+if [ "$1" = version ]; then echo '{"spec_name": "node-subtensor", "spec_version": 498}'; exit 0; fi
 [ "$1" = step ] || exit 2
 dir=$(dirname "$2")
 state=open
@@ -430,9 +643,15 @@ printf '{"label": "%s", "child_at_step": "%s"}\\n' "$3" "$state" > "$4/candidate
 """
 
 FAKE_VERIFY = """#!/usr/bin/env python3
-# Stands in for tools/verify/verify.py: reads the child (it must be readable now) and passes.
-import json, sys
-seed, cand, child = sys.argv[1:4]
+# Stands in for tools/verify/verify.py: notes its --spec, reads the child (it must be readable
+# now) and passes.
+import json, os, sys
+a = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as f:
+    f.write("verify " + " ".join(a[:2] if a[:1] == ["--spec"] else ["no-spec"]) + "\\n")
+if a[:1] == ["--spec"]:
+    a = a[2:]
+seed, cand, child = a[:3]
 json.load(open(child))
 b = json.load(open(seed))["block"]
 print(f"PAIR B={b} 3 of 3 subnets bit-equal on the 13 counters (emit set 3, drained 0)")
@@ -448,17 +667,39 @@ class RecordGolden(unittest.TestCase):
         shutil.copy(os.path.join(BUMP, "record-golden.sh"), os.path.join(self.root, "tools/bump"))
         shutil.copytree(os.path.join(REPO, "tools/fixture"), os.path.join(self.root, "tools/fixture"),
                         ignore=shutil.ignore_patterns("__pycache__"))
-        os.makedirs(os.path.join(self.root, "tests/fixtures/golden1"))
+        os.makedirs(os.path.join(self.root, "tests/fixtures"))
         shutil.copy(os.path.join(REPO, "tests/golden.sh"), os.path.join(self.root, "tests/golden.sh"))
+        # The decls a bump re-derived: the fixtures' files with other source positions.
+        self.decls = os.path.join(self.tmp, "rederived")
         for f in ("decls.txt", "decls-counters.txt"):
-            shutil.copy(os.path.join(REPO, "tests/fixtures/golden1", f), os.path.join(self.root, "tests/fixtures/golden1"))
+            with open(os.path.join(REPO, "tests/fixtures/golden1", f), encoding="utf-8") as src:
+                write(os.path.join(self.decls, f), src.read() + "# re-derived at the new commit\n")
         self.script = os.path.join(self.root, "tools/bump/record-golden.sh")
+        self.fakes = {}
+        for name, body in (("recorder", FAKE_RECORDER), ("bin", FAKE_BIN), ("verify", FAKE_VERIFY)):
+            self.fakes[name] = os.path.join(self.tmp, f"fake-{name}")
+            write(self.fakes[name], body, 0o755)
+        self.log = os.path.join(self.tmp, "recorder.log")
+        self.env = dict(os.environ, FAKE_LOG=self.log,
+                        RECORD_GOLDEN_RECORDER=f"{sys.executable} -I -B {self.fakes['recorder']}",
+                        RECORD_GOLDEN_VERIFY=f"{sys.executable} -I -B {self.fakes['verify']}")
+
+    def record(self, *args):
+        return run(["bash", self.script, "--url", "http://node.invalid:9944", "--block", "500", "--bin",
+                    self.fakes["bin"], *args], env=self.env)
 
     def test_no_url_is_a_usage_error(self):
-        r = run(["bash", self.script, "--block", "100", "--bin", "/bin/true"])
+        r = run(["bash", self.script, "--block", "100", "--bin", "/bin/true", "--decls-from", self.decls])
         self.assertEqual(r.returncode, 2)
         self.assertIn("--url is required: there is no default node", r.stderr)
-        self.assertEqual(sorted(os.listdir(os.path.join(self.root, "tests/fixtures"))), ["golden1"])
+        self.assertEqual(os.listdir(os.path.join(self.root, "tests/fixtures")), [])
+
+    def test_no_decls_dir_is_a_usage_error(self):
+        r = self.record("--name", "golden3")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("--decls-from is required", r.stderr)
+        self.assertEqual(os.listdir(os.path.join(self.root, "tests/fixtures")), [])
+        self.assertFalse(os.path.exists(self.log))
 
     def test_plan_prints_the_steps_and_reaches_no_node(self):
         r = run(["bash", self.script, "--url", "http://node.invalid:9944", "--block", "100", "--plan"])
@@ -468,26 +709,19 @@ class RecordGolden(unittest.TestCase):
         self.assertEqual(r.stdout.count("PLAN decls="), 2, r.stdout)
         self.assertIn("PLAN no node was reached", r.stdout)
         self.assertNotIn("node.invalid", r.stdout)
-        self.assertEqual(sorted(os.listdir(os.path.join(self.root, "tests/fixtures"))), ["golden1"])
+        self.assertEqual(os.listdir(os.path.join(self.root, "tests/fixtures")), [])
 
     def test_records_seals_replays_checks_and_pins(self):
-        fakes = {}
-        for name, body in (("recorder", FAKE_RECORDER), ("bin", FAKE_BIN), ("verify", FAKE_VERIFY)):
-            fakes[name] = os.path.join(self.tmp, f"fake-{name}")
-            write(fakes[name], body, 0o755)
-        log = os.path.join(self.tmp, "recorder.log")
-        env = dict(os.environ, FAKE_LOG=log, RECORD_GOLDEN_RECORDER=f"{sys.executable} -I -B {fakes['recorder']}",
-                   RECORD_GOLDEN_VERIFY=f"{sys.executable} -I -B {fakes['verify']}")
-        r = run(["bash", self.script, "--url", "http://node.invalid:9944", "--block", "500", "--bin", fakes["bin"],
-                 "--name", "golden3"], env=env)
+        r = self.record("--name", "golden3", "--decls-from", self.decls)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        with open(log) as f:
+        with open(self.log) as f:
             calls = f.read().splitlines()
-        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(len(calls), 3, calls)
         self.assertIn("--url http://node.invalid:9944 --items", calls[0])
         self.assertIn("seed-items.txt --block 500 ", calls[0])
         self.assertIn("counter-items.txt --no-accounts --block 501 ", calls[1])
         self.assertTrue(calls[1].endswith("--seal"))
+        self.assertEqual(calls[2], "verify --spec 498")
         cand = '{"label": "golden3", "child_at_step": "sealed"}\n'
         pin = hashlib.sha256(cand.encode()).hexdigest()[:12]
         line = f"golden3|500|{pin}|PAIR B=500 3 of 3 subnets bit-equal on the 13 counters (emit set 3, drained 0)"
@@ -500,11 +734,24 @@ class RecordGolden(unittest.TestCase):
                                                 f'(emit set 128, drained 0)\n{line}"\n\ntotal=0', 1))
         fx = os.path.join(self.root, "tests/fixtures/golden3")
         self.assertEqual(sorted(os.listdir(fx)), ["child-501.json", "decls-counters.txt", "decls.txt", "seed-500.json"])
+        for f in ("decls.txt", "decls-counters.txt"):
+            self.assertEqual(sha(os.path.join(fx, f)), sha(os.path.join(self.decls, f)), f)
         self.assertTrue(os.stat(os.path.join(fx, "child-501.json")).st_mode & stat.S_IRUSR)
-        r2 = run(["bash", self.script, "--url", "http://node.invalid:9944", "--block", "500", "--bin", fakes["bin"],
-                  "--name", "golden3"], env=env)
+        r2 = self.record("--name", "golden3", "--decls-from", self.decls)
         self.assertEqual(r2.returncode, 1)
         self.assertIn("exists already", r2.stdout)
+
+    def test_a_pinned_name_is_matched_as_text(self):
+        for name in ("golden1", "golden2"):
+            with self.subTest(name=name):
+                r = self.record("--name", name, "--decls-from", self.decls)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f"RECORD_GOLDEN STOP: {name} is pinned in tests/golden.sh already", r.stdout)
+        self.assertFalse(os.path.exists(self.log))
+        # A dot in the name is a dot, not "any character": golden. matches no pinned name.
+        r = self.record("--name", "golden.", "--decls-from", self.decls)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PINNED golden.|500|", r.stdout)
 
 
 if __name__ == "__main__":

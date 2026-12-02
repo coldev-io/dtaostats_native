@@ -11,13 +11,17 @@ This script reads subtensor's source tree at the new revision (a directory, for 
 For every given file it writes the re-derived file under --out-dir (same relative path) and
 prints one line per item that is not unchanged. It runs nothing and needs no network.
 
-Items of a pallet whose source is not in subtensor's tree (System, Balances, Scheduler, ...) and
-lines already marked SKIP are kept as they are; their pallet must still be in the runtime.
+Items of a pallet whose source is not in subtensor's tree (System, Balances, Scheduler: their
+source is in polkadot-sdk) and lines already marked SKIP cannot be re-derived here. They are
+kept as they are, each is printed as a "DECLS UNCHECKED" line and counted as unchecked in the
+summary, and their pallet must still be in the runtime. A person checks them when the
+polkadot-sdk revision moves.
 
 Usage: python3 -I -B decls.py --tree <subtensor source root> --out-dir <dir> <file>...
   (each file's path relative to the current directory is its path under --out-dir)
 Exit 0 when every item is unchanged or only moved within the source, 1 when an item changed,
-is gone or cannot be read (the bump stops), 2 on a usage or input error.
+is gone or cannot be read (the bump stops), 2 on a usage or input error (a missing source
+directory, an items file that cannot be read): one "DECLS ERROR" line says which.
 """
 import argparse
 import hashlib
@@ -234,7 +238,11 @@ def check_file(tree, path, out_path, rt, counts, problems):
             out.append(ln)
             continue
         if pallet not in PALLETS or (len(t) > 2 and t[2] == "SKIP"):
-            counts["kept"] += 1
+            counts["unchecked"] += 1
+            why = ("the line is marked SKIP" if len(t) > 2 and t[2] == "SKIP" else
+                   f"the source of pallet {pallet} is not in subtensor's tree (it is in polkadot-sdk)")
+            print(f"DECLS UNCHECKED {name} ({path}): not re-derived, {why}; kept as it is. Check it "
+                  "by hand when that source moves.")
             out.append(ln)
             continue
         crate = PALLETS[pallet][0]
@@ -287,6 +295,17 @@ def main(argv=None):
     ap.add_argument("--out-dir", required=True, help="where the re-derived files are written")
     ap.add_argument("files", nargs="+")
     a = ap.parse_args(argv)
+    try:
+        return check(a)
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"DECLS ERROR cannot read an input: {type(e).__name__}: {e}")
+        return 2
+    except Exception as e:  # an input of an unexpected shape is an input error, not a changed item
+        print(f"DECLS ERROR the check did not finish: {type(e).__name__}: {e}")
+        return 2
+
+
+def check(a):
     for base in [p[1] for p in PALLETS.values()] + [RUNTIME]:
         if not os.path.exists(os.path.join(a.tree, base)):
             print(f"DECLS ERROR {base} is not in {a.tree}")
@@ -296,7 +315,7 @@ def main(argv=None):
         print(f"DECLS ERROR no construct_runtime! in {RUNTIME}")
         return 2
     tree = Tree(a.tree)
-    counts = {"same": 0, "moved": 0, "kept": 0}
+    counts = {"same": 0, "moved": 0, "unchecked": 0}
     problems = []
     for path in a.files:
         out_path = os.path.join(a.out_dir, os.path.relpath(path))
@@ -307,7 +326,7 @@ def main(argv=None):
     for p in problems:
         print(p)
     print(f"DECLS_SUMMARY files={len(a.files)} unchanged={counts['same']} moved={counts['moved']} "
-          f"kept_outside_subtensor={counts['kept']} problems={len(problems)}")
+          f"unchecked={counts['unchecked']} problems={len(problems)}")
     return 1 if problems else 0
 
 

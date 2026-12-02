@@ -2,21 +2,25 @@
 # Record a new golden pair on your own node and pin it in tests/golden.sh, in one command.
 #
 # Usage: tools/bump/record-golden.sh --url <node-url> --block <B> --bin <replay binary>
-#                                    [--name <fixture name>] [--decls-from <fixture dir>] [--plan]
+#                                    --decls-from <dir> [--name <fixture name>] [--plan]
 #
 # There is no default node: --url is required, also with --plan (which reaches no node). The URL
 # is your own node's HTTP RPC address. B is a block of the runtime the binary was built from.
+# --decls-from is required too: the directory with the decls.txt and decls-counters.txt that
+# tools/bump.sh re-derived from the new sources (it prints this command with that directory,
+# target/bump/<commit>/decls/tests/fixtures/<fixture>); the old fixtures' files would carry the
+# old release's source positions.
 # The steps, in order; the first failure stops with one line and exit 1:
 #   1. read the seed, raw storage at block B, with tools/fixture/record_seed.py and
 #      tools/fixture/seed-items.txt, into tests/fixtures/<name>/seed-<B>.json;
 #   2. read the counters at block B+1 with tools/fixture/counter-items.txt into
 #      child-<B+1>.json, sealed at once (mode 000), so nothing reads it before step 5;
-#   3. copy decls.txt and decls-counters.txt next to them (from --decls-from, by default
-#      tests/fixtures/golden1; tools/bump.sh checked them against the new sources);
+#   3. copy decls.txt and decls-counters.txt next to them, from --decls-from;
 #   4. replay block B+1 from the seed with the binary (its `step` mode, no network) and take the
 #      candidate's sha12 (the first 12 hex of its sha256) as the pin;
-#   5. unseal the child and compare the candidate with it (tools/verify/verify.py, no network);
-#      its last line must be a PAIR line, which it prints only when every value is equal;
+#   5. unseal the child and compare the candidate with it (tools/verify/verify.py, no network,
+#      given the binary's runtime spec when the binary has a `version` subcommand); its last
+#      line must be a PAIR line, which it prints only when every value is equal;
 #   6. add "<name>|<B>|<pin>|<PAIR line>" to the FIXTURES list in tests/golden.sh.
 # Light reads only: the recorder makes one call every 2 s or more, at most --max-calls (60 for
 # the seed, 30 for the counters), and stops at the first refusal; the two reads are about 40
@@ -31,11 +35,11 @@ RECORDER=${RECORD_GOLDEN_RECORDER:-python3 -I -B $ROOT/tools/fixture/record_seed
 VERIFY=${RECORD_GOLDEN_VERIFY:-python3 -I -B $ROOT/tools/verify/verify.py}
 
 usage() {
-  echo "usage: tools/bump/record-golden.sh --url <node-url> --block <B> --bin <replay binary> [--name <fixture name>] [--decls-from <fixture dir>] [--plan]" >&2
+  echo "usage: tools/bump/record-golden.sh --url <node-url> --block <B> --bin <replay binary> --decls-from <dir> [--name <fixture name>] [--plan]" >&2
   echo "$1" >&2
   exit 2
 }
-URL=""; B=""; BIN=""; NAME=""; DECLS_FROM=$ROOT/tests/fixtures/golden1; PLAN=0
+URL=""; B=""; BIN=""; NAME=""; DECLS_FROM=""; PLAN=0
 while [ $# -gt 0 ]; do
   case $1 in
     --url) [ $# -ge 2 ] || usage "--url needs a value"; URL=$2; shift 2 ;;
@@ -62,7 +66,7 @@ ITEMS=$ROOT/tools/fixture
 if [ "$PLAN" = 1 ]; then
   echo "PLAN 1 seed     $RECORDER --url <url> --items $ITEMS/seed-items.txt --block $B --out $SEED --max-calls 60"
   echo "PLAN 2 counters $RECORDER --url <url> --items $ITEMS/counter-items.txt --no-accounts --block $B1 --out $CHILD --max-calls 30 --seal"
-  echo "PLAN 3 decls    copy decls.txt and decls-counters.txt from $DECLS_FROM"
+  echo "PLAN 3 decls    copy decls.txt and decls-counters.txt from ${DECLS_FROM:-<the --decls-from dir that tools/bump.sh printed>}"
   echo "PLAN 4 replay   ${BIN:-<binary>} step $SEED $NAME <temp dir>: pin = sha12 of candidate-$NAME.json"
   echo "PLAN 5 verify   unseal the counters; $VERIFY <seed> <candidate> <counters>: last line PAIR"
   echo "PLAN 6 pin      add $NAME|$B|<pin>|<PAIR line> to FIXTURES in $GOLDEN"
@@ -73,13 +77,20 @@ if [ "$PLAN" = 1 ]; then
 fi
 
 [ -n "$BIN" ] && [ -x "$BIN" ] || usage "--bin must name the replay binary (an executable file)"
+[ -n "$DECLS_FROM" ] || usage "--decls-from is required: the decls directory tools/bump.sh re-derived and printed"
 for f in decls.txt decls-counters.txt; do
   [ -f "$DECLS_FROM/$f" ] || usage "$DECLS_FROM/$f is missing (see --decls-from)"
 done
 [ ! -e "$DIR" ] || { echo "RECORD_GOLDEN STOP: $DIR exists already; pick another --name"; exit 1; }
-grep -q "^$NAME|" "$GOLDEN" && { echo "RECORD_GOLDEN STOP: $NAME is pinned in tests/golden.sh already"; exit 1; }
+# The names already pinned: the first field of each line of the FIXTURES list, compared as text.
+sed -n '/^FIXTURES="/,/"$/p' "$GOLDEN" | sed 's/^FIXTURES="//' | cut -d'|' -f1 | grep -qxF -- "$NAME" \
+  && { echo "RECORD_GOLDEN STOP: $NAME is pinned in tests/golden.sh already"; exit 1; }
 if unshare -rn true 2>/dev/null; then NONET="unshare -rn"; else NONET=""; fi
 sha12() { sha256sum "$1" | cut -c1-12; }
+# The runtime spec the binary was built for, when it has a `version` subcommand; verify.py then
+# requires the seed to be of that spec (without it, verify.py takes the seed's own spec).
+SPEC=$($NONET "$BIN" version 2>/dev/null | sed -n 's/.*"spec_version": *\([0-9][0-9]*\).*/\1/p' | head -n 1)
+SPEC_ARGS=""; [ -z "$SPEC" ] || SPEC_ARGS="--spec $SPEC"
 fail() { echo "RECORD_GOLDEN STOP at step $1: $2 (files kept in $DIR)"; exit 1; }
 
 mkdir -p "$DIR" || exit 1
@@ -100,7 +111,8 @@ PIN=$(sha12 "$CAND")
 echo "RECORD_GOLDEN candidate frozen: pin $PIN"
 
 chmod 644 "$CHILD" || fail 5 "cannot unseal $CHILD"
-$NONET $VERIFY "$SEED" "$CAND" "$CHILD" > "$OUT/verify.log" 2>&1; vrc=$?
+# shellcheck disable=SC2086
+$NONET $VERIFY $SPEC_ARGS "$SEED" "$CAND" "$CHILD" > "$OUT/verify.log" 2>&1; vrc=$?
 LAST=$(tail -n 1 "$OUT/verify.log")
 sed 's/^/  | /' "$OUT/verify.log"
 [ "$vrc" = 0 ] || fail 5 "verify.py exit $vrc: $LAST"
