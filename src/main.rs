@@ -166,10 +166,10 @@ fn write_report(args: &Args, now: &Current, shared: &Shared) -> Result<()> {
     Ok(())
 }
 
-/// Report the current state, start the scenario workers and rewrite the
-/// report whenever a projection lands; with `--loop`, also take a new
-/// snapshot for every new finalized block. Without it, stop once both
-/// scenarios reached four weeks.
+/// Report the current state, start the scenario workers, take a new
+/// snapshot for every new finalized block and rewrite the report whenever
+/// either changes. Without `--loop`, stop once both scenarios reached four
+/// weeks.
 fn run(rpc: &mut Rpc, args: &Args, plan: &mut Plan) -> Result<()> {
     let shared = Arc::new(Shared::new(args.plan.with_file_name("projection-plan.json"))?);
     let once = !args.run_loop;
@@ -205,9 +205,6 @@ fn run(rpc: &mut Rpc, args: &Args, plan: &mut Plan) -> Result<()> {
             }
             Err(RecvTimeoutError::Timeout) => {
                 next = Instant::now() + interval;
-                if once {
-                    continue;
-                }
                 match rpc.finalized_head().and_then(|h| rpc.block_number(&h)) {
                     Ok(head) if head != now.snap.block => match current(rpc, args, plan, Some(head)) {
                         Ok(fresh) => {

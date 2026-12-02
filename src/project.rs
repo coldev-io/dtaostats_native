@@ -25,8 +25,10 @@ use crate::state::{self, Plan, Snapshot};
 pub const HORIZONS: [(&str, u64); 3] =
     [("day", BLOCKS_PER_DAY), ("week", 7 * BLOCKS_PER_DAY), ("four_weeks", 28 * BLOCKS_PER_DAY)];
 
-/// Restarts of day one when it reads state that was not loaded.
-const WARM_UP_RESTARTS: usize = 4;
+/// Rounds of the horizon probe before day one.
+const PROBE_ROUNDS: usize = 6;
+/// Times day one may start over (from a newer block) to learn more state.
+const DAY_ONE_RESTARTS: usize = 4;
 
 /// One subnet's projected change over a horizon.
 #[derive(Clone, Copy, Debug)]
@@ -129,27 +131,32 @@ impl Shared {
     }
 }
 
-/// Load what long runs need on top of the snapshot: the projection plan, then
-/// whatever `sim::horizon_probe` reads (every epoch and the whole basket
-/// queue at once). Then run day one without the node: if it still read
-/// anything that was not loaded, load all of it in one batch (and remember
-/// it) and start over. Then the node is attached for whatever is still
-/// missing, so the run stays exact.
+/// Prepare a run from `latest`: load what long runs need on top of the
+/// snapshot (the projection plan, then whatever `sim::horizon_probe` reads:
+/// every epoch and the whole basket queue at once), then run day one without
+/// the node. If day one still read anything that was not loaded, it is
+/// learned and `None` returned: the caller starts over from a newer snapshot
+/// (public nodes keep a block's state for less than an hour, less than a
+/// simulated day can take). Otherwise the node is attached for anything
+/// still missing and the run continues exactly. `last_try` keeps the run
+/// even with gaps.
 fn start_run(
     scenario: Scenario,
     latest: &Snapshot,
     rpc: &mut Rpc,
     shared: &Shared,
-) -> (Run, BTreeMap<u16, SubnetSample>) {
+    last_try: bool,
+) -> Option<(Run, BTreeMap<u16, SubnetSample>)> {
     let name = scenario.name();
     let mut snap = latest.clone();
     let extra = shared.extra.lock().expect("extra plan lock").clone();
     if !extra.is_empty() {
         if let Err(err) = snap.load(rpc, &extra.keys, &extra.prefixes) {
-            log::warn!("{name}: loading the projection plan failed ({err:#}); the node fills in");
+            log::warn!("{name}: loading the projection plan failed: {err:#}");
+            return None;
         }
     }
-    for round in 1..=WARM_UP_RESTARTS {
+    for round in 1..=PROBE_ROUNDS {
         let gaps = state::probing(|| sim::horizon_probe(&snap));
         if gaps.is_empty() {
             break;
@@ -162,45 +169,41 @@ fn start_run(
         );
         shared.learn(&gaps);
         if let Err(err) = snap.load(rpc, &gaps.missing, &gaps.iterated) {
-            log::warn!("{name}: loading failed ({err:#}); the node fills in");
-            break;
+            log::warn!("{name}: loading failed: {err:#}");
+            return None;
         }
     }
-    for attempt in 0..=WARM_UP_RESTARTS {
-        let mut run = Run::new(&snap, scenario);
-        let day = state::probing(|| run.advance_to(BLOCKS_PER_DAY));
-        if run.gaps().is_empty() || attempt == WARM_UP_RESTARTS {
-            run.fetch_from(snap.source(rpc));
-            return (run, day);
-        }
+    let mut run = Run::new(&snap, scenario);
+    let day = state::probing(|| run.advance_to(BLOCKS_PER_DAY));
+    if !run.gaps().is_empty() && !last_try {
         let gaps = run.take_gaps();
         log::info!(
-            "{name}: day one read {} entries and {} prefixes that were not loaded ({}); loading them and starting over",
+            "{name}: day one read {} entries and {} prefixes that were not loaded ({}); learned, starting over from a newer block",
             gaps.missing.len(),
             gaps.iterated.len(),
             names::summary(&names::tally(gaps.missing.iter().chain(&gaps.iterated)), 4)
         );
         shared.learn(&gaps);
-        if let Err(err) = snap.load(rpc, &gaps.missing, &gaps.iterated) {
-            log::warn!("{name}: loading failed ({err:#}); continuing with the node attached");
-            let mut run = Run::new(&snap, scenario);
-            run.fetch_from(snap.source(rpc));
-            let day = run.advance_to(BLOCKS_PER_DAY);
-            return (run, day);
-        }
+        return None;
     }
-    unreachable!("the last attempt returns")
+    run.fetch_from(snap.source(rpc));
+    Some((run, day))
 }
 
 /// A scenario worker: runs from the newest snapshot through every horizon,
 /// publishing each, and starts again. With `once`, stops after one run.
 pub fn work(scenario: Scenario, mut rpc: Rpc, shared: Arc<Shared>, events: Sender<()>, once: bool) {
     let mut last = 0;
+    let mut restarts = 0;
     loop {
         let snap = shared.snapshot_after(last);
         last = snap.block;
         log::info!("{}: projecting from block {}", scenario.name(), snap.block);
-        let (mut run, day) = start_run(scenario, &snap, &mut rpc, &shared);
+        let Some((mut run, day)) = start_run(scenario, &snap, &mut rpc, &shared, restarts >= DAY_ONE_RESTARTS) else {
+            restarts += 1;
+            continue;
+        };
+        restarts = 0;
         let start = run.start().clone();
         for (name, blocks) in HORIZONS {
             let end = if blocks == BLOCKS_PER_DAY { day.clone() } else { run.advance_to(blocks) };
@@ -220,6 +223,14 @@ pub fn work(scenario: Scenario, mut rpc: Rpc, shared: Arc<Shared>, events: Sende
                 run.seconds(),
                 run.fetches()
             );
+            if run.fetch_failures() > 0 {
+                log::warn!(
+                    "{}: {} reads could not be fetched (the node no longer has block {}); this run may be slightly off",
+                    scenario.name(),
+                    run.fetch_failures(),
+                    snap.block
+                );
+            }
             if events.send(()).is_err() {
                 return;
             }

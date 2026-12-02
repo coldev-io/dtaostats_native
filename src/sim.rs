@@ -260,6 +260,11 @@ impl Run {
         self.ext.fetches
     }
 
+    /// Reads the node could not answer (it no longer has the snapshot's block).
+    pub fn fetch_failures(&self) -> u64 {
+        self.ext.fetch_failures
+    }
+
     pub fn seconds(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
     }

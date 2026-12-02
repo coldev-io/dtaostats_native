@@ -140,8 +140,9 @@ pub struct MemExt {
     /// Gaps are recorded either way; with a source they are also filled in
     /// on the spot, so a run stays exact while the plan is still learning.
     source: Option<Box<dyn Source>>,
-    /// Calls made to `source`.
+    /// Calls made to `source`, and how many failed (logged once).
     pub fetches: u64,
+    pub fetch_failures: u64,
     pub gaps: Gaps,
     extensions: Extensions,
 }
@@ -160,6 +161,7 @@ impl MemExt {
             walks_skipped: 0,
             source: None,
             fetches: 0,
+            fetch_failures: 0,
             gaps: Gaps::default(),
             extensions: Extensions::default(),
         }
@@ -218,6 +220,13 @@ impl MemExt {
         self.absent.contains(key) || self.complete.contains_key_of(key)
     }
 
+    fn fetch_failed(&mut self, err: &anyhow::Error) {
+        if self.fetch_failures == 0 {
+            log::warn!("fetching missing state failed: {err:#}");
+        }
+        self.fetch_failures += 1;
+    }
+
     fn insert_base(&mut self, key: Key, value: Value) {
         self.absent.remove(&key);
         if !self.values.contains_key(&key) {
@@ -241,7 +250,7 @@ impl MemExt {
                 }
             },
             Err(err) => {
-                log::warn!("fetching a missing key failed: {err:#}");
+                self.fetch_failed(&err);
                 None
             }
         }
@@ -252,7 +261,7 @@ impl MemExt {
         let Some(mut source) = self.source.take() else { return };
         match self.load_prefix(source.as_mut(), prefix) {
             Ok(()) => self.complete.insert(prefix.to_vec()),
-            Err(err) => log::warn!("fetching a missing prefix failed: {err:#}"),
+            Err(err) => self.fetch_failed(&err),
         }
         self.source = Some(source);
     }
