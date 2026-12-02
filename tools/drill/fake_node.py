@@ -1,4 +1,5 @@
-"""A fake node for the drills: tools/loop/fake_node.py with three additions, nothing else changed.
+"""A fake node for the drills: tools/loop/fake_node.py with three additions, and without its
+--refuse-from and --posts-log.
 
   --chain N        serve N consecutive blocks built from the one --seed, the head moving one block
                    every --block-seconds (the plain node serves one block per seed file);
@@ -12,9 +13,10 @@ The rest of this text is the plain node's.
 
 A fake node for tests and local smoke runs: JSON-RPC answers from seed files, no chain behind it.
 
-It serves the reads the loop makes: chain_getFinalizedHead, chain_getHeader,
-state_getRuntimeVersion, state_getKeysPaged, state_queryStorageAt, state_getStorage, and batches of
-them. A block's storage is the kv of a seed file; a key whose value is null there is absent.
+It serves the reads the loop makes: chain_getFinalizedHead, chain_getHeader, chain_getBlockHash,
+state_getRuntimeVersion, state_getKeysPaged, state_queryStorageAt, state_getStorage, state_call (the
+two runtime API answers of each block) and batches of them. A block's storage is the kv of a seed
+file; a key whose value is null there is absent.
 
 In tests the node is used in-process (InProcessTransport). From the command line it listens on
 127.0.0.1 only and its finalized head steps through the given seeds in order, one every
@@ -43,8 +45,19 @@ BIND = "127.0.0.1"  # the only address the command line listens on
 TIMESTAMP_BASE_MS = 1_796_183_253_104  # Timestamp.Now given to a fixture block that lacks it
 
 
-def block_from_seed(seed, spec_version=None, timestamp_ms=None):
-    """One served block from a seed: its header fields and its present keys."""
+# The two runtime API answers a served block gives unless told otherwise: a block emission of
+# FAKE_BLOCK_EMISSION rao (SCALE u64) and no subnet to prune (SCALE Option::None).
+FAKE_BLOCK_EMISSION = 1_000_000_000
+
+
+def api_answers(block_emission=FAKE_BLOCK_EMISSION, subnet_to_prune=None):
+    prune = "0x00" if subnet_to_prune is None else "0x01" + subnet_to_prune.to_bytes(2, "little").hex()
+    return {seeder.BLOCK_EMISSION_API: "0x" + block_emission.to_bytes(8, "little").hex(),
+            seeder.SUBNET_TO_PRUNE_API: prune}
+
+
+def block_from_seed(seed, spec_version=None, timestamp_ms=None, api=None):
+    """One served block from a seed: its header fields, its present keys and its API answers."""
     store = {k: v for k, v in seed["kv"].items() if v is not None}
     if seeder.TIMESTAMP_NOW not in store:
         ms = TIMESTAMP_BASE_MS if timestamp_ms is None else timestamp_ms
@@ -52,7 +65,7 @@ def block_from_seed(seed, spec_version=None, timestamp_ms=None):
     return {"number": seed["block"], "hash": seed["hash"], "parent": seed["parent"],
             "state_root": seed.get("state_root") or "0x" + "00" * 32,
             "spec_version": seed["spec_version"] if spec_version is None else spec_version,
-            "store": store, "keys": sorted(store)}
+            "store": store, "keys": sorted(store), "api": api or api_answers()}
 
 
 def chain_from_seed(seed, count):
@@ -89,6 +102,7 @@ class FakeNode:
         self.head_index = head_index  # a callable that gives the head index (the command line timer)
         self.posts = []
         self.by_hash = {b["hash"]: b for b in self.blocks}
+        self.by_number = {b["number"]: b for b in self.blocks}
         self.lock = threading.Lock()
 
     def head_block(self):
@@ -151,6 +165,14 @@ class FakeNode:
             b = self.block_at(params, 3)
             keys = [k for k in b["keys"] if k.startswith(pfx) and (start is None or k > start.lower())]
             return keys[:count]
+        if method == "chain_getBlockHash":
+            b = self.by_number.get(int(params[0]))
+            return None if b is None else b["hash"]
+        if method == "state_call":
+            b = self.block_at(params, 2)
+            if params[0] not in b["api"]:
+                raise _RpcError(-32000, "the runtime has no such API")
+            return b["api"][params[0]]
         if method == "state_queryStorageAt":
             b = self.block_at(params, 1)
             return [{"block": b["hash"], "changes": [[k, b["store"].get(k.lower())] for k in params[0]]}]
