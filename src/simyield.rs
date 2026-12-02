@@ -283,7 +283,7 @@ mod tests {
         //   1340:         300,000,000 -> 1,000,000,000, drain 1,000,000,000       (epoch 2)
         //   1350:         0 -> 888,888,888 (accrued after the last drain, not drained by B+h)
         //   1361 = B+h+1: 888,888,888 -> 999,999,999, drain 999,999,999 (after B+h)
-        let w = |n: u16, old: u64, new: u64| Ev::Write { netuid: n, old, new, removed: false };
+        let w = |n: u16, old: u64, new: u64| Ev::Write { item: crate::drain::VALIDATOR, netuid: n, old, new, removed: false };
         let m = Ev::PhaseMark;
         let blocks: Vec<(u32, Vec<Ev>, Vec<u16>)> = vec![
             (1000, vec![w(N, 0, 7_000), m.clone(), w(N, 7_000, 0)], vec![N]),
@@ -404,5 +404,49 @@ mod tests {
         assert!(v.paged.contains(&item_prefix("SubtensorModule", "UnconvertedGammaEmission")));
         assert_eq!(unconverted_gamma_sum(&v, 1), Ok(0));
         assert!(SeedView::from_seed(&kv, "").unwrap().paged.is_empty());
+    }
+
+    #[test]
+    fn unconverted_gamma_bad_key_is_refused() {
+        // A key under netuid 93 source prefix that is not prefix ++ source ++ target (2 bytes).
+        let mut e = inputs();
+        let bad = [item_prefix("SubtensorModule", "UnconvertedGammaEmission"), N.to_le_bytes().to_vec(), vec![1, 2, 3]].concat();
+        e.push((bad, Some(5)));
+        assert_eq!(s0_at_b(&view(&e, true), N), Err(ReadError::BadKey { item: "UnconvertedGammaEmission", len: 37 }));
+    }
+
+    #[test]
+    #[should_panic(expected = "alpha_yield_pct needs S0 > 0")]
+    fn alpha_yield_pct_refuses_a_zero_base() {
+        let _ = alpha_yield_pct(1, 0);
+    }
+
+    /// The opening pending at B is carried over, not drained at B: the first drain in the horizon
+    /// pays it together with the accruals after B (the trail starts at the seed's 4,000,000,000).
+    #[test]
+    fn opening_pending_carried_over_counts() {
+        let s0 = s0_at_b(&view(&inputs(), true), N).unwrap();
+        assert_eq!(s0, S0::Rao(4_000_000_000_000));
+        let w = |old: u64, new: u64| Ev::Write { item: crate::drain::VALIDATOR, netuid: N, old, new, removed: false };
+        let m = Ev::PhaseMark;
+        // B = 1000. PendingValidatorEmission[93] at B = 4,000,000,000 (the seed value above).
+        //   1001: 4,000,000,000 -> 4,100,000,000
+        //   1002: 4,100,000,000 -> 4,200,000,000, drain 4,200,000,000 (the opening 4e9 + 2e8)
+        //   1003: 0 -> 100,000,000 (not drained by B + h = 1003)
+        let blocks: Vec<(u32, Vec<Ev>, Vec<u16>)> = vec![
+            (1001, vec![w(4_000_000_000, 4_100_000_000), m.clone()], vec![]),
+            (1002, vec![w(4_100_000_000, 4_200_000_000), m.clone(), w(4_200_000_000, 0)], vec![N]),
+            (1003, vec![w(0, 100_000_000), m.clone()], vec![]),
+        ];
+        let mut rows = Vec::new();
+        for (t, evs, stepped) in &blocks {
+            let r = analyze_block(*t, evs, stepped);
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            rows.extend(r.drains);
+        }
+        // A = 4,200,000,000 rao; pct = 100 x 4.2e9 / 4e12 = 0.105.
+        let a = a_over_horizon(&rows, N, 1000, 3);
+        assert_eq!(a, 4_200_000_000);
+        assert!((alpha_yield_pct(a, 4_000_000_000_000) - 0.105).abs() < 1e-15);
     }
 }
