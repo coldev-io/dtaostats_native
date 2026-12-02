@@ -1,133 +1,256 @@
 # dtaostats native backend
 
-The Python loop follows your Bittensor node and writes subnet statistics at each finalized block. A Rust binary runs subtensor's spec 497 runtime to calculate the next block's emissions and forecast subnet yield and pool prices. The JSON uses the same keys as the Python backend, so the same page can read either file.
+dtaostats publishes statistics for every Bittensor subnet. This backend computes them from your own
+subtensor node. A Python loop follows the node's finalized blocks and writes one JSON file per
+block. For each block, a Rust binary that links subtensor's own runtime (spec 497) replays the next
+block, and in the background it forecasts the coming weeks. The file has the same keys as the
+Python program's file, so a page that reads one can read the other.
 
-From this repository on the machine running your subtensor node, run
+## Run it
+
+On the machine that runs your subtensor node, from a checkout of this repository:
 
 ```sh
 docker compose up
 ```
 
-The measured cold build took 12.5 min with the network available. The clean-machine timing for the plain command above is pending (@COLD_BUILD_JUDGE_MIN@ min). After startup, the loop writes the first finalized block it reads. That took 0.31 s on loopback with stand-in binaries. The first-file timing with the real binary is pending (@FIRST_OUTPUT_S@ s).
+The first run builds the image, and the build needs the network: @COLD_BUILD_JUDGE_MIN@ min on a
+clean machine, @DOWNLOAD_MB@ downloaded (the two base images and the locked Rust crates), for an
+image of @IMAGE_SIZE_MB@. After that the loop talks only to your node: by default its RPC port 9944
+on 127.0.0.1 (set `NODE_URL` for another node).
 
-Inside the container, read `/data/dtaostats.json` for the latest block or `/data/blocks/dtaostats-<block>.json` for a particular block. On the Docker host, `docker volume inspect coldev-p3_data` shows the volume's `Mountpoint`. @HOST_PATH_CONFIRMED@ The same files are under that directory as `dtaostats.json` and `blocks/dtaostats-<block>.json`. The loop renames each completed file into place.
+In the first two minutes you see:
 
-`next` comes from running the runtime's own block-start code on the finalized state. Its 13 counters matched the chain exactly on two recorded block pairs. `sim.none` forecasts later blocks without root or miner sales. Block files appear before the forecast finishes. Once a forecast is present, cells remain null until it reaches their horizon. [Design, assumptions and restart behavior](docs/design.md)
-
-## Configuration
-
-The loop reads these environment variables at startup. Compose passes through `NODE_URL`, `REQUEST_SPACING`, `RETENTION_BLOCKS`, `HORIZONS` and `POLL_SECONDS` from the shell. To override another loop setting in the container, add it to the service's `environment` in `docker-compose.yml`.
-
-| Variable | Loop default | Meaning |
-|---|---|---|
-| `NODE_URL` | `http://127.0.0.1:9944` | Node's HTTP or HTTPS RPC address. Compose uses the host network, so loopback reaches the host's node. |
-| `REQUEST_SPACING` | `0` | Minimum seconds between HTTP posts. The listed public Finney entrypoint and archive host have a floor of 2.0 s. |
-| `RETENTION_BLOCKS` | `7200` | Keep this many block-numbered JSON files and remove older ones. |
-| `HORIZONS` | `7200,50400,201600` | Forecast checkpoints in blocks, by default 1 day, 1 week and 4 weeks. Supply positive integers in strictly increasing order. |
-| `OUT_DIR` | `/data` | Directory for output and temporary files. |
-| `BIN` | `/usr/local/bin/dtaostats-native-s3` | Path to the native binary. The image sets it to `/app/bin/dtaostats-native-s3`. |
-| `SIM_CMD` | empty | An empty value runs `<BIN> simulate`. Set `off` to skip forecasts and their node reads, or supply a command prefix. |
-| `SIM_MAX_SECONDS` | `21600` | Wall-clock limit per forecast. A timeout counts as a failed run. |
-| `POLL_SECONDS` | `3` | Seconds between polls of the finalized head. |
-| `MAX_CALLS_PER_BLOCK` | `10` | HTTP post limit for a block. Reaching the limit skips the block. |
-| `CATCHUP_MAX_BLOCKS` | `100` | Read intervening blocks in order if the head is within this distance. Beyond it, warn and jump to the head. Zero always jumps. |
-| `BATCH_REQUESTS` | `32` | Maximum JSON-RPC requests grouped into one HTTP post. |
-| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARN` or `ERROR`. |
-| `MAX_BLOCKS` | `0` | Stop after writing this many blocks. Zero is unlimited. |
-| `MAX_CALLS` | `0` | Total HTTP post budget. Stop before sending a post beyond the budget. Zero is unlimited. |
-
-When invoking the loop directly, `--max-blocks`, `--max-calls` and `--no-sim` take precedence over the environment. `CARGO_JOBS` is a separate Compose build argument that limits parallel compilation.
-
-## Resources and node use
-
-The node measurements used an in-process stand-in serving storage from recorded block pair 2. A post is an HTTP round trip and can carry several JSON-RPC requests. Up and down count bytes sent and received by the loop.
-
-| Operation | Measured use | How measured |
-|---|---|---|
-| Steady block | 3 posts, 34 requests. 895,754 B up and 1,131,265 B down (about 2.03 MB). | One block after the loop had reached the head. |
-| First block or head after a jump | 3 posts, 33 requests | Counted while reading the new head. |
-| Missed block within the catch-up limit | 2 posts, 32–33 requests | Counted for each historical block read at its own hash. |
-| Block that starts a forecast | 4 posts, 34 requests. An extra 4,599 B up and 4,747 B down. | Compared with the steady-block read. |
-| Poll with no new block | 1 post, 70 B up and 102 B down | Polled the same finalized head. |
-| Startup to first file | 0.31 s | Started the loop with stand-in binaries and a loopback node. |
-| Time per block | Median 0.349 s, maximum 0.411 s | Timed the loop following the stand-in. Real-node response latency is excluded. |
-| Block files and retention | 242,804–242,855 B per file. About 1.75 GB for 7,200 files. | Measured JSON sizes, then applied the default retention count. |
-| Loop memory | 35.9 MiB | Measured while following blocks with the forecast off. |
-| Cold build | 752 s, including 8.0 min compiling dependencies. About 0.9 GB downloaded. Runtime image 186 MB. | Timed the first networked build and measured its download and resulting image. |
-| Cached rebuild | 8 s | Rebuilt offline with the dependency layer still cached. |
-| Forecast speed | 720 blocks in 19.2–19.6 s, about 27 ms per block on one core | Timed the native binary on recorded chain state. An earlier 3,600-block run with a frozen price feed had a median of 27.8 ms per block. |
-| Forecast memory | Peak 16.6 MB | Measured over the 720-block run. Full-horizon measurement pending (@RSS_SIM@ MB). |
-| Time to each default horizon | Day @SIM_1D_MIN@ min, week @SIM_1W_MIN@ min, four weeks @SIM_4W_MIN@ min | Elapsed time from one forecast start to each checkpoint. Full-horizon timings are pending. |
-
-Compose limits the service to 4 CPUs and `2g` of memory. The in-memory `/tmp` can use up to `256m` of that limit. The service runs as a non-root user with a read-only root filesystem. The health check has a 10-minute start period and fails if the latest file is missing, older than 300 s or marked stale.
-
-## Why our numbers differ
-
-Each forecast belongs to one subnet row. In the paths below, `<horizon>` is a block count written as a decimal key, such as `7200`.
-
-| Field | How to read the native value |
-|---|---|
-| `next` | The replay reports balances after the next block's start hook, including any epoch payout. A pending balance can shrink even on a block that accrues fresh emissions. |
-| `sim.none.<horizon>.alpha_yield_pct` | Validator alpha drained during the horizon as a percentage of the opening staked alpha base. The site's four-week alpha yield is 28 times its opening day rate. The native four-week yield is a new field that follows the simulated epochs. @YIELD_PROOF@ |
-| `sim.none.<horizon>.price_drop_pct` | Percentage fall in pool spot price. The site's day, week and four-week price drops and its net four-week yield assume all newly credited root alpha sells at each epoch, an upper bound on sales. The native forecast assumes nobody sells, so expect a smaller drop. Protocol buys and gamma conversions can still move prices. @PRICE_PROOF@ |
-| `drain_note` | Identifies null-consensus subnets where, if no UID holds stake, the drain goes to miners. This matters when reading a drained balance as validator yield. |
-
-The 15 original keys come first in each subnet row, in the order of today's file. The native backend takes the same eight settings as the Python backend (`ALPHA_OUT`, `ALPHA_HELD`, `ALPHA_BURNED`, `ROOT_PROP`, `BURN_PCT`, `YIELD_BASE`, `ROOT_SELL` and `MINER_SELL`). Both use the same names and allowed values, default to the site's definitions and record the selected values in `meta.choices`. With those shared defaults, the Python backend's README table “Why our numbers differ” applies to the original keys.
-
-Before the Python backend added these settings, 4,736 values over 128 subnets matched its writer, with 0 differences.
-The comparison against the Python backend's writer at the shared defaults found @PARITY_DEFAULTS@.
-@CHOICES_ON_MAIN@
-
-## Upgrading to a new subtensor release
-
-```sh
-tools/bump.sh <subtensor-commit-sha> [--src <local subtensor clone>] [--offline]
-```
-
-Supply the release commit. With `--src` the script reads that commit from your clone. Without it, it fetches the commit. To run the upgrade script offline, supply both `--src` and `--offline` and have the dependencies cached.
-
-1. The script reads the release sources. Before changing either Cargo file, it checks that each storage item it can derive still exists with the same kind, hasher and key type. It lists declarations outside subtensor's tree as unchecked, including those in System, Balances and Scheduler.
-2. It rewrites `Cargo.toml` to follow subtensor's revisions and patches, resolves `Cargo.lock` from the release lock, builds the binary and compares its reported spec version with the runtime source.
-3. It runs the unit tests and recorded replay tests for the matching spec. If the spec changed, it skips the old pairs and prints the command to record a new pair on your node. The closing summary lists the old and new commits, changes, unchecked declarations and any work left to do.
-
-After the script succeeds, rebuild the image and restart the service with `docker compose up --build` (@REBUILD_CMD_CONFIRMED@). A plain `docker compose up` can reuse the old binary. Rebuilding the image for a new release needs network access even after an `--offline` upgrade. A changed `Cargo.lock` invalidates the cached dependency layer, so Docker reruns `cargo fetch`, the Dockerfile's only download step.
-
-On the first failure the script prints `BUMP STOP at step <x>: <what to check>` and exits with status 1. A failure or interrupt restores both Cargo files byte for byte. A run at the current pin with a warm cache took 64 s and reproduced both Cargo files, the 6 declaration files and the binary byte for byte.
-
-## Logs
-
-`docker compose logs -f native` shows one `INFO` line identifying each written block. When there is a prediction from the preceding block, the line also reports how many subnets matched and the running total. The JSON records the comparison in `meta.native_meter` and the totals since startup in `meta.native_meter_total`.
+- one `start` line with the settings in force and the runtime spec of the binary;
+- `first file written ... s after start (block ...)`. Against a stand-in node the first file was
+  there 1 s after `docker compose up` (image already built); against a live node: @FIRST_OUTPUT_S@ s;
+- then one line per new finalized block, about every 12 s:
 
 ```text
 @LOG_LINES@
 ```
 
-- At startup, a `WARN` reports when the loop raises `REQUEST_SPACING` to the public host's minimum. A catch-up jump produces one `WARN` naming the missed blocks.
-- A runtime version mismatch produces one `ERROR` naming `tools/bump.sh`. If a missing or broken binary `version` response recovers, the loop logs one `INFO` line.
-- On HTTP 403 or 429 the loop logs one `ERROR` and stops sending requests. It stays alive, so Compose's restart policy does not restart it. Restore node access and restart the service manually to resume. Node requests ignore proxy settings and redirects.
-- `DEBUG` adds timings for the storage read, native step, file write and forecast stages.
+- `docker compose ps` shows the service `healthy` (5 s after the start in the stand-in run).
+
+The files are in the Docker volume `coldev-p3_data`, mounted at `/data` in the container.
+`dtaostats.json` is the latest block, and `blocks/dtaostats-<block>.json` keeps the last 7,200
+blocks. Each file is written whole under a temporary name, then renamed into place.
+`docker volume inspect coldev-p3_data` shows the volume's `Mountpoint` on the host.
+@HOST_PATH_CONFIRMED@
+
+## How we know it is exact
+
+- **The next block.** `next` comes from running subtensor's own block-start code on the finalized
+  state. On two recorded block pairs from the main network, the replay reproduced the chain's 13
+  counters (emissions, pending payouts, the emission gate bar, moving price and root proportion)
+  bit for bit, on all 128 subnets that receive emissions. `tests/run.sh <binary>` checks both pairs.
+- **Every live block.** The loop compares what it predicted at block H with what the chain recorded
+  at H+1. The result is in `meta.native_meter`, running totals in `meta.native_meter_total`, and
+  the log line shows `meter=<subnets equal>/<subnets>`. @METER_RESULT@
+- **The original keys.** At the shared default settings, the file was compared with the Python
+  program's file at the same block: @PARITY_DEFAULTS@.
+
+The forecast (`sim`) is a model, not a measurement, and no backtest has checked it yet.
+[docs/design.md](docs/design.md) says what it assumes, what "exact" covers and how restarts work.
+
+## What is in the file
+
+Each subnet is one row, `sn<netuid>`:
+
+- the 15 original keys, first, in the order of today's file;
+- `observed`: the pool and subnet at block H. Raw rao amounts and fixed-point bits are decimal
+  strings;
+- `next`: the counters after the next block's start, including any epoch payout in it;
+- `sim.none.<horizon>`: the forecast at each horizon, a block count written as text (`7200`,
+  `50400` and `201600` by default), with `alpha_yield_pct` and `price_drop_pct`. A cell is null,
+  with a `reason`, until the forecast reaches it;
+- `drain_note`, only on subnets where it applies (see "Why our numbers differ").
+
+`meta` gives the forecast's base block (`sim_block`) and age (`sim_age_blocks`) and the stale fields.
+
+## Settings
+
+The loop reads these environment variables at start. Compose passes each one from the shell, or
+from an `.env` file next to `docker-compose.yml`, when it is set; an unset one takes the default
+below. @EMPTY_VALUES@ A value the loop cannot use stops it at start with one line,
+`ERROR STOP BAD_SETTING: <the setting> ...`, and exit code 2. Compose's restart policy then starts
+it again, waiting up to one minute between tries, so `docker compose ps` shows it restarting and the
+same line repeats until the value is fixed.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NODE_URL` | the node on 127.0.0.1, port 9944 | The node's HTTP or HTTPS RPC address. Compose uses the host network, so 127.0.0.1 is the host's node. |
+| `REQUEST_SPACING` | `0` | Minimum seconds between two HTTP posts. Against the main network's public entrypoint or archive host, a lower value is raised to 2 s, with one `WARN` line. |
+| `RETENTION_BLOCKS` | `7200` | Keep this many block files; older ones are removed. |
+| `HORIZONS` | `7200,50400,201600` | Forecast horizons in blocks (1 day, 1 week, 4 weeks), positive and strictly increasing. |
+| `OUT_DIR` | `/data` | Where every file goes, temporary files included. |
+| `BIN` | `/usr/local/bin/dtaostats-native-s3` | The native binary. The image sets `/app/bin/dtaostats-native-s3`. |
+| `SIM_CMD` | empty | Empty runs `<BIN> simulate`. `off` runs no forecast and no read for it. |
+| `SIM_MAX_SECONDS` | `21600` | A forecast run still going after this many seconds is stopped and counts as failed. |
+| `POLL_SECONDS` | `3` | Seconds between two reads of the finalized head. |
+| `MAX_CALLS_PER_BLOCK` | `10` | HTTP posts allowed for one block; reaching it skips the block. |
+| `CATCHUP_MAX_BLOCKS` | `100` | Missed blocks up to this distance are read in order, each at its own hash; further behind, the loop jumps to the head with one `WARN`. 0 and 1 always jump. |
+| `BATCH_REQUESTS` | `32` | JSON-RPC requests in one HTTP post at most. |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARN` or `ERROR`. |
+| `MAX_BLOCKS` | `0` | Stop after this many block files; 0 = no limit. |
+| `MAX_CALLS` | `0` | A cap on the HTTP posts of the whole run; the loop stops before passing it. 0 = no limit. |
+
+Run by hand (`python3 tools/loop/loop.py`), the options `--max-blocks`, `--max-calls` and `--no-sim`
+win over the environment. `CARGO_JOBS`, set in the shell, limits the parallel compile jobs of the
+build.
+
+@CHOICES_ON_MAIN@
+
+### The eight model settings
+
+They have the same names, allowed values and defaults as in the Python program (the site's meaning,
+except `ALPHA_OUT`, which defaults to the chain's `SubnetAlphaOut`), and the file records the values
+in force in `meta.choices`. Each is an environment variable and a command-line option; the option
+wins.
+
+| Setting | Values (default first) | Meaning |
+|---|---|---|
+| `ALPHA_OUT` | `chain`, `site` | `chain` = the chain's `SubnetAlphaOut`. `site` adds the site's fixed patch by netuid; the chain carries its own correction since runtime 446, so the patch would count it twice. |
+| `ALPHA_HELD` | `site`, `unburned` | `site` = `TotalAlphaStaked` + `SubnetProtocolAlpha`. `unburned` = `SubnetAlphaOut` minus `AlphaBurned`. |
+| `ALPHA_BURNED` | `site`, `counter` | `site` = the site's alpha_out less the site's alpha_held. `counter` = `AlphaBurned`. |
+| `ROOT_PROP` | `site`, `stored` | `site` = R*w / (R*w + alpha_in + alpha_out), with the site's alpha_out. `stored` = `RootProp` / 2^32. |
+| `BURN_PCT` | `site`, `slot` | `site` = 0.41 x `MinerBurned`. `slot` = the subnet's own miner slot of `SubnetEmissionWeights` x `MinerBurned`. |
+| `YIELD_BASE` | `site`, `stake` | The base of the Python program's CSV yield columns. It changes no key of this file. |
+| `ROOT_SELL`, `MINER_SELL` | `all`, `none` | Recorded in `meta.choices` only. This backend forecasts only the case where nobody sells (`sim.none`) and writes no CSV, so these change no value. `ROOT_SELL=none` with `MINER_SELL=all` is refused at start. |
+
+## Resources and node use
+
+Measured with a stand-in node serving recorded main-network storage. A post is one HTTP round trip
+and can carry several JSON-RPC requests.
+
+| What | Measured | How |
+|---|---|---|
+| One block at the head | 3 posts, 34 requests; 895,754 B sent, 1,131,265 B received (about 2.03 MB) | One block after the loop reached the head |
+| First block, or the head after a jump | 3 posts, 33 requests | Reading a new head |
+| A missed block within the catch-up limit | 2 posts, 32-33 requests | Each block read at its own hash |
+| A block that starts a forecast | 4 posts, 34 requests; 4,599 B more sent, 4,747 B more received | Against the steady block |
+| A poll with no new block | 1 post; 70 B sent, 102 B received | The same finalized head polled again |
+| Time per block | median 0.349 s, maximum 0.411 s | The loop following the stand-in; the node's own response time not included |
+| Block files | 242,804-242,855 B each; about 1.75 GB for 7,200 files | File sizes times the default retention |
+| Loop memory | 35.9 MiB | Following blocks with the forecast off |
+| Rebuild with the crates cached | 8 s | Offline, the dependency layer reused |
+| Forecast time to each horizon | 1 day: 3.5 min; 1 week: 31.8 min; 4 weeks: @SIM_4W_MIN@ min | One run from a recorded block, one core of a shared machine (load average about 8-11), an earlier build of the same forecast |
+| Forecast memory | peak @RSS_SIM@ | The same run |
+
+Compose limits the service to 4 CPUs and `2g` of memory; the in-memory `/tmp` can use `256m` of
+it. The container runs as a non-root user, with a read-only root filesystem, no capabilities and
+no new privileges; the loop writes only to `/data`.
+
+## Why our numbers differ
+
+| Key | How to read the native value |
+|---|---|
+| `next` | Balances after the next block's start hook, including any epoch payout. A pending balance can shrink on a block that also accrues new emissions. |
+| `sim.none.<horizon>.alpha_yield_pct` | Validator alpha drained during the horizon, as a percentage of the opening staked alpha base. The site's four-week alpha yield is 28 times its opening day rate; the native four-week value follows the simulated epochs. @YIELD_PROOF@ |
+| `sim.none.<horizon>.price_drop_pct` | The fall of the pool's spot price, in percent. The site's price drops and its net four-week yield assume that all newly credited root alpha is sold at each epoch, an upper bound on sales. The native forecast assumes nobody sells, so expect a smaller drop. Protocol buys and gamma conversions can still move the price. @PRICE_PROOF@ |
+| `drain_note` | Marks the subnets where, under null consensus with no UID holding stake, the drain goes to miners. This matters when a drained balance is read as validator yield. |
+
+For the 15 original keys at the default settings, the Python program's README section "Why our
+numbers differ" applies.
+
+## Moving to a new subtensor release
+
+```sh
+tools/bump.sh <subtensor commit> [--src <local subtensor clone>] [--offline]
+```
+
+It runs cargo in the pinned Rust image, so it needs Docker. With `--src` it reads that commit from
+your clone; without it, it fetches that one commit, which needs the network. `--offline` (with
+`--src`) uses no network at all and needs the crates in your cargo cache.
+
+1. It reads subtensor's manifests and storage declarations at that commit and checks every storage
+   item we read against them (kind, hasher, key type) before changing any file. System, Balances
+   and Scheduler items come from polkadot-sdk and are listed as unchecked.
+2. It rewrites `Cargo.toml` to follow subtensor's pins and patches, rebuilds `Cargo.lock` from
+   subtensor's own lock file, builds the binary, and stops if its runtime spec is not the one in the
+   runtime source.
+3. It runs the unit tests and `tests/run.sh`. When the spec changed, the recorded pairs no longer
+   apply: it skips them and prints the one command that records a new pair on your own node. It
+   ends with a summary of what changed and what is left to do.
+
+Then rebuild and restart the service: `docker compose up --build` (@REBUILD_CMD_CONFIRMED@). A plain
+`docker compose up` keeps the image with the old binary. The rebuild needs the network even after an
+`--offline` bump: a new `Cargo.lock` makes Docker fetch the crates again.
+
+The first problem stops it with one line, `BUMP STOP at step <x>: <what to check>`, and exit code 1.
+Every stop, Ctrl-C and TERM included, first puts `Cargo.toml` and `Cargo.lock` back byte for byte,
+so a failed bump leaves the repository as it was. Run at the current pin, it changed nothing: both
+Cargo files, the 6 declaration files and the binary came out byte-equal (64 s with a warm cache).
+Started in the background with `&` from a script, it ignores Ctrl-C (the shell starts it with SIGINT
+ignored); stop it with TERM or HUP.
+
+## Logs, and when something goes wrong
+
+`docker compose logs -f native` shows the loop's lines. Per block: `block=<H> rows=<subnets>
+calls=<posts> MB=<sent + received> s=<seconds> read_s=... compute_s=... sim_age=<blocks since the
+forecast's base block> meter=<equal>/<subnets> flags=...`. `DEBUG` adds the stage timings.
+
+The latest file is marked stale (`meta.stale`, with `stale_reason`, `stale_since` and `stale_fix`)
+in three cases. The health check then fails, the process stays up, and no new block file is written.
+
+| Cause | What the loop does |
+|---|---|
+| The node refuses with HTTP 403 or 429 | One `ERROR`; it sends no more requests. Fix the node's rate limit, then `docker compose restart native`. |
+| The node runs another runtime spec | One `ERROR` naming `tools/bump.sh`; it checks again at each new finalized head and resumes by itself, with one `INFO` line, once the node runs spec 497 again. |
+| The binary gives no usable `version` answer | One `ERROR`; it asks again at every poll and logs one `INFO` line when the binary answers. |
+
+In a rehearsal on a stand-in node that switched to spec 498 and back, the file was marked stale
+after 11 s and the service turned unhealthy at 84 s; after the switch back, output resumed in 12 s
+and the service was healthy in 30 s, with no restart. Blocks finalized while the file is stale are
+never filled in afterwards.
+
+A node that does not answer gives `WARN` lines and retries, waiting up to 60 s; a block that fails
+3 times is skipped. Requests go straight to `NODE_URL`: no proxy from the environment, no redirect.
+A forecast run that fails logs one `WARN`; the next one waits 60 s, doubling after each further
+failure up to 1 h.
 
 ## Tests
 
 ```sh
-tests/run.sh <path to the binary>
+tests/run.sh [<binary>]
 ```
 
-The main branch has 7 suites with 167 tests, all run with the network cut (`unshare -rn`). The release count is pending (@TEST_COUNTS@). Both recorded parent/child pairs reproduce the chain's 13 counters. The next-block meter passes on the recorded fixtures. Its result on live blocks is pending (@METER_RESULT@).
+It runs every offline suite with the network cut (`unshare -rn`), and with a binary also the two
+recorded pairs: @TEST_COUNTS@. `tools/drill/version-change.sh` rehearses a runtime version change
+end to end with Docker against a stand-in node on 127.0.0.1 (its header says how to build the image
+for it). The stand-in never renews the TAO/USD price feed, so on it a forecast refuses to start
+after about 300 blocks; the drill stays shorter than that.
 
 ## Dependencies
 
-The binary links subtensor (no patches inside it) and the polkadot-sdk fork and revision that subtensor pins, with subtensor's `[patch]` tables. `Cargo.lock` holds 741 packages. The Dockerfile fetches the locked dependencies, builds offline and copies the binary into a Python runtime image. Both base images are pinned by digest. The loop uses the Python standard library. Its final dependency inventory is pending (@LOOP_DEPS@).
+The binary links subtensor (no patches inside it) and the polkadot-sdk fork and revision that
+subtensor pins, with subtensor's `[patch]` tables; `Cargo.lock` holds 741 packages. The Dockerfile
+fetches the locked crates in its only download step, builds offline and copies the binary into a
+Python image. Both base images are pinned by digest. The loop and its health check use only the
+Python standard library; the image adds to the Python base image only a system user, the binary
+and the loop's own files.
 
 ## Known limits
 
-- The loop keeps the last good file and sets `meta.stale` when the node refuses access (HTTP 403 or 429), when the chain's runtime version differs from the binary's, or when the binary's `version` answer is missing or broken. Read `meta.stale_reason` for the cause. The process stays up in all three cases.
-- Only the `none` selling scenario runs. Yield counts aggregate drains. Individual validator payments, activity changes and user trades can make a realized return differ.
-- Root-dividend recycling depends on whether each subnet has an eligible root earner. How the forecast identifies a recycle and how it treats later drains without an earner are assumptions that still need proof. The basket recycle check can reject a correct block when its starting state contains basket entries. No starting state carries basket entries today.
-- An unreached horizon has null cells. A restart can reuse the latest saved forecast. Its base block and age travel with the file.
+- With `network_mode: host` the container shares the host's whole network (that is how it reaches
+  the node on 127.0.0.1). Inside it `unshare -rn` is not permitted, so the native step and the
+  forecast run without a network namespace of their own (the binary has no network code); one
+  `INFO` line at start says so. The test suites run with the network cut on the host.
+- Only the `none` scenario (nobody sells) is forecast. Yields count aggregate drains: individual
+  validator payouts, changes in activity and user trades can make a realized return differ.
+- Root dividends recycle when a subnet has no eligible root earner. How the forecast spots a
+  recycle, and how it treats later drains without an earner, are assumptions still to be proven.
+  The basket recycle check could reject a correct block whose starting state holds basket entries;
+  no starting state holds any today.
+- A horizon not reached yet has null cells. A restart publishes the last complete forecast it saved
+  if it is at most 7,200 blocks old; rows stop showing a forecast more than 21,600 blocks old, even
+  while new runs keep failing.
 
 ## Next steps
 
-- Add `root` and `root_miner` sales, run scenarios in parallel and backtest them over past days.
-- Rehearse moving down one subtensor release. Add prefix reads and a full-state starting point for faster cold starts on local archive nodes.
-- Count actual payouts to recipients and publish CSV. Fill the @NULL_EMISSION_KEYS@ next-block emission-term keys that still read as null.
+- The `root` and `root_miner` selling scenarios, run as three forecast processes in parallel.
+- A backtest: forecasts from past blocks compared with what the chain did next.
+- A rehearsal of moving down one subtensor release.
+- Faster cold starts: prefix reads on the owner's own node, and a seed of the full state.
+- The payee side (who receives each payout) and the forecast CSV.
+- @NULL_EMISSION_KEYS@
