@@ -1,0 +1,84 @@
+# dtaostats computed by the subtensor runtime itself.
+#
+#   docker compose up -d             -> ./out/dtaostats.{json,csv}, rewritten after every finalized block
+#   docker compose --profile web up -d   -> also serve ./out on http://localhost:8081
+#   docker compose run --rm test     -> unit tests
+#
+# Services:
+#   node        subtensor lite node (official image, warp sync: a few minutes)
+#   dtaostats   follows the node: executes every block natively, writes the output
+#   web         optional nginx serving ./out
+#
+# Settings come from the environment or a .env file (see README.md).
+
+services:
+  node:
+    image: ghcr.io/raofoundation/subtensor:${SUBTENSOR_TAG:-v497}
+    restart: unless-stopped
+    command:
+      - --base-path=/data
+      - --chain=./chainspecs/raw_spec_finney.json
+      - --rpc-external
+      - --rpc-port=9944
+      - --rpc-methods=safe
+      - --rpc-max-response-size=4096
+      - --rpc-cors=all
+      - --no-mdns
+      - --sync=warp
+      - --database=paritydb
+      - --state-pruning=2000
+      - --blocks-pruning=2000
+      - --bootnodes=/dns/bootnode.finney.chain.opentensor.ai/tcp/30333/ws/p2p/12D3KooWRwbMb85RWnT8DSXSYMWQtuDwh4LJzndoRrTDotTR5gDC
+    volumes:
+      - node:/data
+
+  dtaostats:
+    build: .
+    image: dtaostats-native
+    restart: unless-stopped
+    depends_on: [node]
+    command: ["serve"]
+    environment:
+      DTAOSTATS_RPC: ${DTAOSTATS_RPC:-ws://node:9944}
+      DTAOSTATS_DAYS: ${DTAOSTATS_DAYS:-28}
+      DTAOSTATS_OUT: /out
+      DTAOSTATS_CACHE: /cache
+      RUST_LOG: ${RUST_LOG:-info,runtime=warn,frame_executive=warn,remote-ext=warn}
+    volumes:
+      - ${DTAOSTATS_OUT_DIR:-./out}:/out
+      - cache:/cache
+    healthcheck:
+      # healthy while dtaostats.json is younger than 2 minutes
+      test: ["CMD-SHELL", "test -n \"$$(find /out/dtaostats.json -mmin -2)\""]
+      interval: 60s
+      timeout: 5s
+      start_period: 15m
+      retries: 3
+
+  web:
+    image: nginx:stable-alpine
+    profiles: ["web"]
+    restart: unless-stopped
+    ports:
+      - "${DTAOSTATS_PORT:-8081}:80"
+    volumes:
+      - ${DTAOSTATS_OUT_DIR:-./out}:/usr/share/nginx/html:ro
+
+  test:
+    image: rust:1.89-bookworm
+    profiles: ["test"]
+    working_dir: /src
+    environment:
+      SKIP_WASM_BUILD: "1"
+      CARGO_TARGET_DIR: /target
+    command: ["sh", "-c", "apt-get update -qq && apt-get install -y -qq clang libclang-dev protobuf-compiler >/dev/null && cargo test --release --locked"]
+    volumes:
+      - .:/src
+      - cargo:/usr/local/cargo/registry
+      - target:/target
+
+volumes:
+  node:
+  cache:
+  cargo:
+  target:

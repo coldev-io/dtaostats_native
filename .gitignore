@@ -1,4 +1,5 @@
-/target
+/target*
 /data
+/out
 *.snap
 __pycache__/
