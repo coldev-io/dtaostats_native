@@ -1,5 +1,5 @@
-//! Output: dtaostats.json / dtaostats.csv (the Python backend's layout: same keys,
-//! order and units) and diagnostics.
+//! Output: dtaostats.json / dtaostats.csv in the shared schema (SCHEMA.md of the Python
+//! backend: same keys, order and units) and diagnostics.
 
 use std::{collections::BTreeMap, io::Write, path::Path};
 
