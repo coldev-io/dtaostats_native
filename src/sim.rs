@@ -44,6 +44,26 @@ fn skipped_walks() -> Vec<SkippedWalk> {
     vec![SkippedWalk { prefix: AlphaV2::<Runtime>::final_prefix().to_vec(), full_key_len: full_key.len() }]
 }
 
+/// For the next block's report only: the walk of the root-dividend basket
+/// queue, which the flush does once per block after coinbase (one queued
+/// hotkey's basket each time, a different one every block).
+fn basket_queue_walk() -> SkippedWalk {
+    let zero = AccountId32::new([0; 32]);
+    let full_key = PendingBasketDeposits::<Runtime>::hashed_key_for(&zero, NetUid::ROOT);
+    SkippedWalk { prefix: PendingBasketDeposits::<Runtime>::final_prefix().to_vec(), full_key_len: full_key.len() }
+}
+
+/// What a next-block run leaves out: the epochs (the runtime's own per-block
+/// epoch cap, set to 0) and the basket flush. Both run after coinbase in
+/// `block_step`, so the reported emissions and chain buys do not depend on
+/// them, while their state (every UID of every subnet, a different basket
+/// every block) would multiply the per-block load. `--verify` and the
+/// projections run them.
+fn next_block_only(ext: &mut MemExt) {
+    ext.execute_with(|| MaxEpochsPerBlock::<Runtime>::put(0));
+    ext.skip_walk(basket_queue_walk());
+}
+
 /// Externalities over a snapshot, as every runtime call here uses them.
 /// Drand pulses newer than the snapshot do not exist yet: commits waiting
 /// for them stay unrevealed, as other pallets' hooks do not run here.
@@ -255,12 +275,10 @@ impl Run {
         Self { ext, progress, start }
     }
 
-    /// Defer every epoch (the runtime's own per-block epoch cap, set to 0).
-    /// For the next block's report: coinbase runs before the epochs in
-    /// `block_step`, so emissions and chain buys do not depend on them, and
-    /// their state (every UID of every subnet) need not be loaded per block.
-    pub fn defer_epochs(&mut self) {
-        self.ext.execute_with(|| MaxEpochsPerBlock::<Runtime>::put(0));
+    /// Leave out what the next block's report does not depend on (see
+    /// `next_block_only`).
+    pub fn next_block_only(&mut self) {
+        next_block_only(&mut self.ext);
     }
 
     /// Read what the loaded state lacks from `source` from now on.
@@ -372,16 +390,16 @@ fn probe_with(ext: &mut MemExt, f: impl FnOnce()) -> Gaps {
 
 /// For discovery of the per-block state: the next block, a block that
 /// updates the emission gate, the sell-pressure swaps and the sampling reads.
-/// Its results are discarded. Without `epochs` the blocks' epochs are
-/// deferred (see `Run::defer_epochs`): what they need is learned for
-/// projections (`horizon_probe`) and for `--verify`.
-pub fn probe(snap: &Snapshot, epochs: bool) -> Gaps {
+/// Its results are discarded. Unless `whole_block`, epochs and the basket
+/// flush are left out (see `next_block_only`); what they need is learned
+/// for projections (`horizon_probe`) and for `--verify`.
+pub fn probe(snap: &Snapshot, whole_block: bool) -> Gaps {
     let mut ext = externalities(snap);
+    if !whole_block {
+        next_block_only(&mut ext);
+    }
     let gate_block = (snap.block / 360 + 1) * 360;
     probe_with(&mut ext, || {
-        if !epochs {
-            MaxEpochsPerBlock::<Runtime>::put(0);
-        }
         let nets = netuids();
         let growth = BTreeMap::new();
         let _ = sample(&growth);

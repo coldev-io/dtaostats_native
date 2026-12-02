@@ -87,10 +87,11 @@ moving prices - is done here by the same Rust code, compiled natively.
 
 3. **Current state, every block.** For each new finalized block the
    snapshot is loaded, the runtime runs one block (the next block's
-   emissions: τ/day, chain buys) with its epochs deferred - coinbase runs
-   before them in `block_step`, so nothing reported depends on them, and
-   their inputs (every UID of every subnet) stay out of the per-block load;
-   `--verify` runs the whole block, epochs included. The report's own reads
+   emissions: τ/day, chain buys) without its epochs and basket flush -
+   coinbase runs before both in `block_step`, so nothing reported depends on
+   them, and their state (every UID of every subnet, a different basket
+   every block) stays out of the per-block load; `--verify` and the
+   projections run the whole block. The report's own reads
    run through the runtime too: prices from the swap pallet, τ locked and the low price by
    executing the sale in a storage transaction that is rolled back, the next
    subnet to prune from `get_network_to_prune`. This takes seconds (most of

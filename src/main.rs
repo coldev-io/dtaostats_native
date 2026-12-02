@@ -130,7 +130,7 @@ fn current(rpc: &mut Rpc, args: &Args, plan: &mut Plan, block: Option<u64>) -> R
     let calls_before = rpc.stats.calls;
     let snap = snapshot(rpc, plan, &args.plan, block)?;
     let mut run = Run::new(&snap, Scenario::NoTrade);
-    run.defer_epochs();
+    run.next_block_only();
     run.fetch_from(snap.source(rpc));
     run.advance_to(1).map_err(|e| anyhow::anyhow!("the runtime failed on block {}: {e}", snap.block + 1))?;
     let (state, reads) = report::read(&snap, Some(snap.source(rpc)));

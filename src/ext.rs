@@ -191,6 +191,10 @@ impl MemExt {
         self
     }
 
+    pub fn skip_walk(&mut self, walk: SkippedWalk) {
+        self.skipped.push(walk);
+    }
+
     pub fn set_unpublished(&mut self, rules: Vec<Unpublished>) {
         self.unpublished = rules;
     }
