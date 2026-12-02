@@ -17,6 +17,7 @@ What it does, all derived from the release's own files so nothing is hand-mainta
      (`dtaostats-native metadata-hash`, as substrate-wasm-builder would) and written to
      .cargo/config.toml as RUNTIME_METADATA_HASH; the second build only recompiles the
      crates that read it. Then cargo test (all of step 4 skipped with --no-build).
+  5. docker-compose.yml: the default node image tag (SUBTENSOR_TAG) is set to the release.
 
 Only the Python standard library is used.
 """
@@ -117,6 +118,10 @@ def main() -> None:
     text = re.sub(r'(subtensor", tag = ")[^"]+"', rf'\g<1>{args.tag}"', text)
     text = re.sub(r'(polkadot-sdk\.git", rev = ")[0-9a-f]+"', rf'\g<1>{rev}"', text)
     cargo_toml.write_text(text)
+
+    # The node image of docker-compose.yml runs the same release.
+    compose = ROOT / "docker-compose.yml"
+    compose.write_text(re.sub(r"(SUBTENSOR_TAG:-)v\d+", rf"\g<1>{args.tag}", compose.read_text()))
 
     (ROOT / ".cargo").mkdir(exist_ok=True)
     (ROOT / ".cargo" / "config.toml").write_text(patch_tables(upstream, args.tag))
