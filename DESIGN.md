@@ -120,12 +120,14 @@ A 28-day run takes hours (Timings), however fast a block gets: it is 201,600 blo
 the chain's own work, one after the other. Two things keep the columns fresh anyway:
 
 * **Each horizon is published when it is ready.** The three scenario threads report
-  every checkpoint (1, 7, 28 days); once all three have passed one, its columns are
-  written. The 1-day columns appear ~8 minutes after a run starts, the 1-week columns
+  every horizon (`--horizons`, default 1, 7, 28 days; any list of blocks, minutes,
+  hours, days or weeks, named as in the Python backend); once all three have passed
+  one, its columns are written. The 1-day columns appear ~8 minutes after a run starts, the 1-week columns
   after ~51 minutes, the 4-week ones after ~3 hours. `meta.forecast_from_block` gives, per horizon, the block it was
   simulated from (`null` while pending).
 * **Runs overlap.** `serve` starts a new run every `DTAOSTATS_FORECAST_EVERY` minutes
-  (60) from the newest imported state, up to `DTAOSTATS_FORECAST_JOBS` (4) at a time. Each
+  (60) from the newest imported state, up to `DTAOSTATS_FORECAST_JOBS` at a time (default: as many as the cores allow,
+  at most 4). Each
   run takes 3 cores. With 3-4 runs in flight every horizon, the 4-week one
   included, is replaced hourly; each value is then at most one run old.
   `meta.forecast_running_from_blocks` lists the runs in flight. A horizon is never
@@ -165,7 +167,7 @@ Measured on a 32 vCPU AMD EPYC (Milan) machine with 125 GB RAM, finney block ~9.
 | step | time |
 | --- | --- |
 | first build, native (cold cargo cache, incl. git checkouts) | 12 min |
-| `docker compose build` from scratch (official rust image) | 3 min 44 s compile, 179 MB image |
+| `docker compose build` from scratch (official rust image) | 3 min 44 s compile, 179 MB image; 6 min 26 s on another box with 12 of its 32 cores busy |
 | rebuild after a change in this crate | 1 min (thin LTO: 3.5 min) |
 | full state fetch from a local lite node (3.56 M keys) | 2 min 20 s - 2 min 39 s |
 | snapshot load (full state) | 7-9 s |
@@ -215,15 +217,53 @@ result.
 So a 28-day run stays a matter of hours, and freshness comes from publishing each
 horizon as soon as it is reached and from overlapping runs (Forecasting, above): with
 the defaults (a run every 60 minutes, at most 4 at a time) every horizon, the 4-week one
-included, is replaced every hour. That needs 12 cores for the forecasts. Memory: `serve`
-measured 2.8 GB resident with two runs in flight; one 28-day `report` peaks at 3.0 GB.
+included, is replaced every hour. That needs 12 cores for the forecasts (Resources,
+below).
 
 Update frequency is therefore: current metrics every block (one block of latency); the
 1-day columns ~8 minutes after a run starts, 1-week after ~51 minutes, 4-week after
 ~3 hours; a new run every hour, so each horizon is at most about an hour older than
 that.
 
-Memory: ~2.5 GB resident for the full state, 3.0 GB peak for a 28-day `report`.
+### Resources
+
+One set of figures, used by README.md and the compose limits. Measured 2026-12-02 on the
+32 vCPU box above, `serve --forecast-every 1 --forecast-jobs 4` against a local lite
+node, so that 4 runs of 28 days started within 5 minutes and ran side by side to the
+end (the worst case: with the default hourly starts the runs are at different stages).
+Resident memory and CPU time sampled every minute (`ps`):
+
+| time (runs started 07:27-07:30) | resident memory | CPU, cores |
+| --- | --- | --- |
+| 07:30, fourth run starting | 5.6 GiB | 10.3 |
+| 07:52 | 5.8 GiB | 12.3 |
+| 08:22 | 6.1 GiB | 12.3 |
+| 09:22 | 6.5 GiB | 12.3 |
+| 10:16, before the miner-sales scenarios finish | 7.0 GiB | 12.3 |
+| 10:22 | 6.7 GiB | 8.3 |
+| 10:42 | **7.5 GiB (peak)** | 8.3 |
+| 10:45-10:50, runs done (11,931-12,035 s each), new runs starting | 6.6-7.0 GiB | 5-10 |
+
+Over the 3 h 18 min from 07:29 to 10:47 the process used 11.7 cores on average, and
+12.3 while all twelve scenario threads ran. It kept importing every block (1045 blocks, no lag warning). The
+runs took 9 % longer than a single run (3 h 03 min) with the four of them, two backtests
+and some builds sharing the machine's memory bandwidth. Following the chain alone
+takes 2.5-3 GiB, so each 28-day run adds about 1.2 GiB by its end (its three scenarios'
+changes to the shared state).
+
+Other points:
+
+* **Full-state fetch.** At start-up, when no cached state is less than 1500 blocks old,
+  the fetch peaks at 5.8 GiB while the fetched pairs become a trie (container memory,
+  `docker stats`). It then drops to about 3 GiB.
+* **One 28-day `report`** peaks at 3.0 GB.
+* **Compose limit.** The default `mem_limit: 10g` covers the 4-run peak (7.5 GiB) and the
+  fetch peak, which never meets runs in flight. State is loaded only when the process
+  starts (or resumes after a runtime upgrade); on RPC errors it reconnects and keeps the
+  state it has. CPU follows
+the runs: each scenario is one thread, so a run uses 3 cores and following the chain
+less than one; `DTAOSTATS_FORECAST_JOBS=0` sizes the runs to the cores the container
+gets (`available_parallelism`, which honours a `cpus` limit).
 
 ## Merging subtensor upgrades
 
@@ -273,7 +313,7 @@ change, the process exited, compose restarted it, it reloaded the cached old sta
 rewrote the JSON with an older block, and the healthcheck stayed green.
 
 Drill (`scripts/upgrade_drill.py`: a proxy in front of the node that reports spec
-version 498 from a given time on), on the bench box against its lite node:
+version 498 from a given time on), on a 32 vCPU box against its lite node, 2026-12-02:
 
 | step | observed |
 | --- | --- |
@@ -361,6 +401,125 @@ Reading it:
 Native output and the Python backend output used for this table are reproducible with
 `dtaostats-native report --snapshot data/finney-9631100-full.snap --days 28
 --json-extras` and `python -m dtaostats --block 9631100 --json-extras`.
+
+### Forecast against the real chain: 6-day backtest from block 9589500
+
+The forecast was run from a past block and compared with what the chain actually did.
+
+* **Start:** finney block 9589500 (2026-11-26 07:27 UTC, 2455 blocks after v497 was
+  enacted at 9587045), fetched from the public archive node with `scripts/fetch_state.py`: 2.82 M
+  keys, 336 MiB, 60 minutes at about one request per second, with HTTP 429 back-offs.
+* **Forecast:** `backtest --pairs finney-9589500.pairs --days 6`, the hold scenario
+  (empty blocks, validators keep their weights) for 43,200 blocks, in 38 minutes. Two
+  runs gave byte-identical outputs.
+* **End:** block 9632700 (2026-12-02 07:27 UTC), read from a lite node.
+* **Daily points:** the Python backend at archive blocks +7200·d. Its current metrics
+  agree with this tool to 1e-6 on every non-forecast key at both 9589500 and 9632700
+  (`scripts/compare.py`).
+* **Excluded:** sn78, sn129 and sn130 were registered or replaced in the window; 125
+  subnets are compared.
+* **Counters:** AlphaAssets::{TotalAlphaIssuance, AlphaRecycled}, written by the
+  backtest next to each output and read over RPC for the daily points.
+
+`scripts/backtest_compare.py START PREDICTED ACTUAL` produced the table below.
+"Weighted" is Σ|predicted − real| / Σ|real| over the subnets, so large subnets count
+by size. Groups:
+
+* **emission:** set by the emission schedule.
+* **split:** the subnets' shares of the block emission. They follow the moving
+  prices through the emission gate.
+* **users:** extrinsics the forecast does not run.
+* **trades:** pool reserves and stakes.
+
+| key (6 days) | compared | group | median error | p90 | within 1 % | within 5 % | weighted | Σ predicted / Σ real |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| alpha minted (TotalAlphaIssuance + AlphaRecycled) | change | emission | 0.04 % | 1.10 % | 110/125 | 119/125 | 1.34 % | 0.9941 |
+| `alpha_emission` | per block at the end | emission | 0 | 0 | 125/125 | 125/125 | 0 | 1.0000 |
+| `root_prop` | end value | emission | 0.55 % | 0.58 % | 122/125 | 125/125 | 0.46 % | 0.9970 |
+| `alpha_in` + `alpha_out` | change | users, trades | 0.37 % | 11.3 % | 90/125 | 107/125 | 3.0 % | 1.0099 |
+| `tao_emission` (`tao_in_emission` + `chain_buy_tao`) | end value | split | 23.9 % | 100 % | 2/104 | 17/104 | 16.4 % | 1.0000 |
+| `tao_in_emission` | end value | split | 18.5 % | 100 % | 5/104 | 25/104 | 26.9 % | 0.9521 |
+| `chain_buy_tao` | end value | split | 13.4 % | > 1000 % | 1/52 | 15/52 | 10.8 % | 1.0254 |
+| `alpha_protocol` (alpha the chain buys bought) | change | split | 3.2 % | 100 % | 16/55 | 30/55 | 5.8 % | 0.9889 |
+| `alpha_burned_counter` | change | users | 100 % | 100 % | 30/108 | 35/108 | 21.9 % | 0.9473 |
+| `miner_burn` | end value | users | 0.41 % | > 1000 % | 32/63 | 36/63 | 29.5 % | 1.1487 |
+| `moving_price` | end value | trades | 6.2 % | 19.0 % | 5/125 | 55/125 | 8.0 % | 1.0521 |
+| `price` | end value | trades | 6.3 % | 21.3 % | 6/125 | 52/125 | 9.3 % | 1.0678 |
+| `tao_in` | end value | trades | 3.1 % | 10.8 % | 20/125 | 87/125 | 2.6 % | 1.0193 |
+
+| totals (6 days) | predicted | real | error |
+| --- | --- | --- | --- |
+| TAO issuance growth | 21,600 τ | 21,486 τ | 0.53 % |
+| emission per block | 0.5 τ | 0.5 τ | 0 |
+| TAO injected / chain buys per block at the end | 0.1648 / 0.3352 τ | 0.1731 / 0.3269 τ | 4.8 % / 2.5 % |
+
+How the errors grow (median over subnets, weighted in brackets; daily points against
+the Python backend at the archive):
+
+| day | alpha minted | `root_prop` | `tao_emission` | `moving_price` | `price` | `tao_in` | TAO issuance growth |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 0.00 % (0.34 %) | 0.02 % (0.02 %) | 2.9 % (4.9 %) | 0.46 % (1.1 %) | 0.90 % (1.8 %) | 0.45 % (0.49 %) | 0.59 % |
+| 2 | 0.00 % (0.48 %) | 0.16 % (0.11 %) | 10.5 % (7.8 %) | 1.6 % (3.0 %) | 2.6 % (5.3 %) | 1.3 % (1.5 %) | 0.58 % |
+| 3 | 0.01 % (0.71 %) | 0.24 % (0.18 %) | 9.5 % (11.1 %) | 2.6 % (5.1 %) | 3.1 % (5.9 %) | 1.6 % (1.7 %) | 0.55 % |
+| 4 | 0.02 % (0.89 %) | 0.29 % (0.24 %) | 11.8 % (11.5 %) | 3.1 % (6.2 %) | 3.6 % (6.9 %) | 1.8 % (1.9 %) | 0.53 % |
+| 5 | 0.03 % (1.11 %) | 0.55 % (0.43 %) | 21.5 % (12.8 %) | 5.1 % (7.2 %) | 6.0 % (8.0 %) | 3.0 % (2.4 %) | 0.53 % |
+| 6 | 0.04 % (1.34 %) | 0.55 % (0.46 %) | 23.9 % (16.4 %) | 6.2 % (8.0 %) | 6.3 % (9.3 %) | 3.1 % (2.6 %) | 0.53 % |
+
+The emission-driven columns stay within a fraction of a percent. The trade-driven ones
+grow roughly in step with the drift of the moving prices, which is what trades cause.
+Reproduce with:
+
+```sh
+python3 scripts/fetch_state.py --block 9589500 --out data/finney-9589500.pairs
+dtaostats-native backtest --pairs data/finney-9589500.pairs --days 6 --out pred
+dtaostats-native backtest --at 9632700 --days 0 --out real   # a node that still has the state
+python3 scripts/backtest_compare.py pred/day0/dtaostats.json pred/day6/dtaostats.json real/day0/dtaostats.json
+```
+
+**Emission-driven quantities follow the chain.**
+
+* **Alpha minted per subnet.** The chain's own counter (issuance plus recycled) shows
+  how much alpha the coinbase created. After one day the median error is 0.001 % and
+  120 of 125 subnets are within 1 %; after six days the median is 0.04 % and 110 are
+  within 1 %. The outliers are subnets whose owner changed the miner burn in the window
+  (sn92: 55 % → 9 %, sn97: 80 % → 25 %). Miner burn scales the subnet's emission share,
+  and with it the alpha injected into the pool.
+* **Alpha emission per block, the 0.5 τ block emission and TAO issuance from emission**
+  are exact.
+* **`root_prop`** is within 0.6 % on every subnet. It moves with the alpha issuance,
+  which the forecast gets right, and with root stake, which trades move a little.
+
+**Where the forecast differs, the chain was moved by things the forecast leaves out by
+design (it simulates the chain with no transactions).**
+
+* **Trades.**
+  * Prices drift: the median subnet is 0.9 % off after a day and 6.3 % after six. With
+    no trades, the simulated pools only take emission, chain buys and the scenario's
+    sales, while the real pools also take every stake and unstake.
+  * Moving prices follow (6.2 %).
+  * Through the emission gate, a steep sigmoid around the gate bar, the moving prices set
+    each subnet's share of the 0.5 τ.
+  * Small subnets near the bar swing between gated and emitting. Hence per-subnet
+    `tao_emission` errors of 24 % median, while the total is exact (Σ ratio 1.0000) and
+    the weighted error is 16 %.
+  * `alpha_in` + `alpha_out` departs from the counter-based figure (median 0.37 %, but
+    weighted 3.0 %) because alpha also leaves `alpha_out` in ways that are neither
+    swaps nor recycling: stake taken out through the staking interface of other pallets
+    (`decrease_stake` in `lib.rs`) and collateral burns (`subnets/collateral.rs`), up
+    to 4,200 α in one day on sn31. The mint counter does not move with these.
+* **User extrinsics.**
+  * The real TAO issuance grew 114 τ less than emitted: registrations and other burns
+    recycle TAO.
+  * `alpha_burned_counter` moves with `burn_alpha` calls (the forecast only has the
+    coinbase's own burns: within 1 % on the 30 subnets without user burns).
+  * `miner_burn` changes when owners set new weights (3 subnets above); the forecast
+    keeps the weights of the start.
+* **Through the split.** `alpha_protocol` grows by what the chain buys purchase, so it
+  inherits the errors of the split and of the prices (weighted 5.8 % after six days).
+
+A forecast can only be compared with the real chain on these quantities. The yield and
+price-drop columns are, by construction, the outcome of a world without trades.
+Validating them against the chain would mean predicting the trades.
 
 ### Against the chain
 
