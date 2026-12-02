@@ -371,6 +371,19 @@ fn queue_status(kv: &Map<String, Value>, key: &[u8], count: impl Fn(&[u8]) -> Op
     }
 }
 
+/// The queued-work flag from the queues at B: true when a queue read from the seed holds work;
+/// false only when every queue was read and none holds any; otherwise "unknown" (a queue the
+/// seed did not read, or could not decode, may hold work).
+fn queued_work(queues: &[&Value]) -> Value {
+    if queues.iter().any(|q| q.as_u64().is_some_and(|c| c > 0)) {
+        json!(true)
+    } else if queues.iter().all(|q| q.as_u64().is_some()) {
+        json!(false)
+    } else {
+        json!("unknown")
+    }
+}
+
 /// Item names for 32-byte storage prefixes, from the runtime's own storage info.
 fn item_names() -> BTreeMap<Vec<u8>, String> {
     use frame_support::traits::StorageInfoTrait;
@@ -605,7 +618,7 @@ struct Plan {
     disposal: BTreeMap<u16, Disposal>,
     s0: BTreeMap<u16, S0>,
     queues: Value,
-    queue_flag: bool,
+    queue_flag: Value,
     paged_notes: Vec<String>,
 }
 
@@ -684,7 +697,7 @@ fn plan(a: &SimArgs, seed: &crate::Seed, decls: &str, at: AtB, log_path: &Path) 
     let q_dissolving =
         queue_status(&seed.kv, &crate::prefix("SubtensorModule", "CurrentDissolveCleanupStatus"), |raw| (!raw.is_empty()).then_some(1));
     let q_register = queue_status(&seed.kv, &crate::prefix("SubtensorModule", "NetworkRegistrationQueue"), vec_len);
-    let queue_flag = [&q_agenda, &q_shield, &q_dissolve, &q_dissolving, &q_register].iter().any(|q| q.as_u64().is_some_and(|c| c > 0));
+    let queue_flag = queued_work(&[&q_agenda, &q_shield, &q_dissolve, &q_dissolving, &q_register]);
     let queues = json!({
         "scheduler_agenda_next_block": q_agenda,
         "encrypted_extrinsics_pending": q_shield,
@@ -798,7 +811,7 @@ impl Run<'_> {
         m.insert("binary_sha12".into(), json!(self.shas[2]));
         m.insert("spec_version".into(), json!(v.spec_version));
         m.insert("queues_at_start".into(), self.p.queues.clone());
-        m.insert("queued_work_flag".into(), json!(self.p.queue_flag));
+        m.insert("queued_work_flag".into(), self.p.queue_flag.clone());
         m.insert("emit_set_size".into(), json!(self.p.emit.len()));
         m.insert("assumptions".into(), json!(assumptions(self.a.oracle, self.a.corrections)));
         m.insert("seed_notes".into(), json!(self.p.paged_notes));
@@ -1755,6 +1768,17 @@ mod tests {
         assert!(err(&[(lru_key, json!(lru(want))), ("0xab", json!(7))], want).contains("kv value not hex or null"));
         let aura_hex = crate::tohex(&crate::prefix("Aura", "Authorities"));
         assert!(err(&[(lru_key, json!(lru(want))), (aura_hex.as_str(), json!("0x00"))], want).contains("Aura Authorities unexpectedly in the seed"));
+    }
+
+    #[test]
+    fn queued_work_is_unknown_when_a_queue_was_not_read() {
+        let q = |v: &[Value]| queued_work(&v.iter().collect::<Vec<_>>());
+        assert_eq!(q(&[json!(0), json!(0), json!(0)]), json!(false));
+        assert_eq!(q(&[json!(0), json!(2), json!("not read")]), json!(true));
+        assert_eq!(q(&[json!(0), json!("not read"), json!(0)]), json!("unknown"));
+        assert_eq!(q(&[json!(0), json!("undecodable")]), json!("unknown"));
+        // The golden-2 merged seed's queues at B: three of five not read.
+        assert_eq!(q(&[json!("not read"), json!("not read"), json!(0), json!("not read"), json!(0)]), json!("unknown"));
     }
 
     /// Each output is a file of its own: --state-dump and --unseeded-log may not name another
