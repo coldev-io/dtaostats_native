@@ -15,6 +15,9 @@ Environment:
   FAKE_SIM_CHECKS   the checkpoints' meta.run_checks_pending, comma-separated (default
                     "drains_vs_epochs,bucket_conservation"); "" = no such key (an older simulate)
   FAKE_SIM_FINAL_BLOCK  the final file's meta.sim_block in the checkpoint mode (default: the seed's block)
+  FAKE_SIM_FINAL_COMPLETE  the final file's meta.complete, in both modes: "true" (the default), "false",
+                    or "absent" (no such key); an earlier write of the final file in place
+                    (FAKE_SIM_PARTIAL) has no such key
   FAKE_SIM_YIELD    the alpha_yield_pct value of every row (default 1.5)
   FAKE_SIM_CHILD    a file path: first start a child process (in this process group) that writes its
                     pid there and sleeps 600 s; FAKE_SIM_CHILD_IGNORE_TERM=1 makes it ignore SIGTERM
@@ -42,7 +45,17 @@ def log(what):
             f.write(f"{what} {os.getpid()} {time.time():.6f}\n")
 
 
-def write(out_dir, label, block, netuids, horizons, reached, value):
+def final_meta(meta):
+    """The final file's meta, with meta.complete as FAKE_SIM_FINAL_COMPLETE says."""
+    how = os.environ.get("FAKE_SIM_FINAL_COMPLETE", "true")
+    if how not in ("true", "false", "absent"):
+        raise SystemExit(f"FAKE_SIM_FINAL_COMPLETE={how!r}")
+    if how != "absent":
+        meta["complete"] = how == "true"
+    return meta
+
+
+def write(out_dir, label, block, netuids, horizons, reached, value, final=False):
     subnets = {}
     for n in netuids:
         per = {}
@@ -52,7 +65,8 @@ def write(out_dir, label, block, netuids, horizons, reached, value):
             else:
                 per[str(h)] = {"alpha_yield_pct": None, "price_drop_pct": None, "reason": "not reached yet"}
         subnets[str(n)] = {"none": per}
-    doc = {"meta": {"sim_block": block, "label": label, "horizons_reached": sorted(reached)}, "subnets": subnets}
+    meta = {"sim_block": block, "label": label, "horizons_reached": sorted(reached)}
+    doc = {"meta": final_meta(meta) if final else meta, "subnets": subnets}
     tmp = os.path.join(out_dir, f".sim-{label}.json.tmp")
     with open(tmp, "w") as f:
         json.dump(doc, f)
@@ -89,7 +103,7 @@ def fail(code):
 def write_checkpoints(out_dir, label, block, netuids, horizons, value):
     """simulate's way: sim-<label>.upto-<h>.json at each horizon (complete false, the horizons so far,
     their cells only, and the end checks not run yet), then the end checks and the final
-    sim-<label>.json (complete true). Each waits for its gate file (go-<h>, then go-final) when
+    sim-<label>.json (complete true, unless FAKE_SIM_FINAL_COMPLETE says otherwise). Each waits for its gate file (go-<h>, then go-final) when
     FAKE_SIM_GATE is set. With FAKE_SIM_EXIT not 0 the end checks fail: no final file, that exit code."""
     checks = os.environ.get("FAKE_SIM_CHECKS", "drains_vs_epochs,bucket_conservation")
     for i, h in enumerate(horizons):
@@ -109,7 +123,7 @@ def write_checkpoints(out_dir, label, block, netuids, horizons, value):
                                for x in horizons}} for n in netuids}
     final_block = int(os.environ.get("FAKE_SIM_FINAL_BLOCK", block))
     write_once(os.path.join(out_dir, f"sim-{label}.json"),
-               {"meta": {"complete": True, "sim_block": final_block, "horizons": horizons, "blocks_run": horizons[-1]},
+               {"meta": final_meta({"sim_block": final_block, "horizons": horizons, "blocks_run": horizons[-1]}),
                 "subnets": cells})
     log("end")
     return 0
@@ -142,7 +156,7 @@ def main():
     code = int(os.environ.get("FAKE_SIM_EXIT", "0"))
     if code:
         return fail(code)
-    write(args.out_dir, args.label, seed["block"], netuids, horizons, set(horizons), value)
+    write(args.out_dir, args.label, seed["block"], netuids, horizons, set(horizons), value, final=True)
     log("end")
     return 0
 

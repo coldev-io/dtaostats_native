@@ -1507,6 +1507,55 @@ class SimResultFile(unittest.TestCase):
                  "subnets": {"1": {"none": {"10": cell, "20": cell}}}}
         self.assertNotIn("run_checks_pending", simrunner.parse_result(whole, (10, 20)))
 
+    def test_a_final_file_is_complete_only_when_its_meta_says_so(self):
+        cell = {"alpha_yield_pct": 1.0, "price_drop_pct": 0.5}
+        whole = {"meta": {"complete": True, "sim_block": 5, "horizons": [10, 20]},
+                 "subnets": {"1": {"none": {"10": cell, "20": cell}}}}
+        self.assertEqual(simrunner.parse_result(whole, (10, 20), 5, complete=True)["horizons_reached"], [10, 20])
+        for bad in (False, "absent", "true", 1, None):
+            meta = {k: v for k, v in whole["meta"].items() if k != "complete"}
+            if bad != "absent":
+                meta["complete"] = bad
+            doc = dict(whole, meta=meta)
+            with self.subTest(complete=bad):
+                with self.assertRaisesRegex(simrunner.BadResult, "^not complete: its meta.complete is not true$"):
+                    simrunner.parse_result(doc, (10, 20), 5, complete=True)
+                # read while the run goes on, the same file is carried (as not complete)
+                self.assertEqual(simrunner.parse_result(doc, (10, 20), 5)["horizons_reached"], [10, 20])
+
+    def test_only_a_saved_result_marked_complete_is_loaded(self):
+        runner, _ = self.runner()
+        cell = {"alpha_yield_pct": 1.0, "price_drop_pct": None, "reason": "r"}
+        sim = {"sim_block": 5, "sim_s": 1.5, "label": "b5", "horizons_reached": [10, 20],
+               "subnets": {"1": {"none": {"10": cell, "20": cell}}}}
+        runner._save(sim)
+        path = os.path.join(runner.dir, simrunner.LATEST)
+        saved = read_json(path)
+        self.assertIs(saved["complete"], True)
+        loaded = runner.load()
+        self.assertEqual((loaded["sim_block"], loaded["subnets"], loaded["complete"]), (5, sim["subnets"], True))
+        self.assertIs(runner.current, loaded)
+        # a file not marked complete (one an older build saved, partial results included) is not loaded
+        for bad in (False, "absent", "true", 1, None):
+            doc = {k: v for k, v in saved.items() if k != "complete"}
+            if bad != "absent":
+                doc["complete"] = bad
+            with open(path, "w") as f:
+                json.dump(doc, f)
+            runner.current = None
+            with self.subTest(complete=bad):
+                with self.assertLogs(loop.log, "WARNING") as logs:
+                    self.assertIsNone(runner.load())
+                self.assertIn("not complete: its meta.complete is not true", logs.output[0])
+                self.assertIsNone(runner.current)
+        for bad in ([], "x", 5):  # not an object: refused with one line, not a crash at start
+            with open(path, "w") as f:
+                json.dump(bad, f)
+            with self.subTest(saved=bad):
+                with self.assertLogs(loop.log, "WARNING") as logs:
+                    self.assertIsNone(runner.load())
+                self.assertIn("it is not a JSON object", logs.output[0])
+
     def test_no_checkpoint_is_read_while_a_complete_result_is_held_and_none_is_saved(self):
         runner, path = self.runner()
         upto = os.path.join(os.path.dirname(path), "sim-b5.upto-10.json")
@@ -2149,6 +2198,58 @@ class Simulation(unittest.TestCase):
         self.assertEqual(cell["reason"], simrunner.NOT_CHECKED.format(block=B, why="exit 0 with no usable final file"))
         self.assertFalse(os.path.exists(os.path.join(h.out, "sim", "latest.json")))
 
+    def test_a_final_file_that_is_not_complete_withdraws_the_carried_checkpoint(self):
+        B, hs = GOLDEN["golden2"], [7200, 50400, 201600]
+        for how in ("absent", "false"):  # exit 0, and a final file without meta.complete true
+            with self.subTest(final_complete=how):
+                gates = tempfile.mkdtemp(prefix="sim-gate-")
+                self.addCleanup(shutil.rmtree, gates, True)
+                set_env(self, FAKE_SIM_UPTO="1", FAKE_SIM_GATE=gates, FAKE_SIM_FINAL_COMPLETE=how)
+                h = self.harness()  # a cold start: nothing carried before the run
+                h.at(0)
+                proc = h.loop.sims.proc
+                out = os.path.join(h.out, "sim", f"run-{B}", "out")
+                open(os.path.join(gates, "go-7200"), "w").close()
+                self.assertTrue(wait_for(lambda: os.path.exists(os.path.join(out, f"sim-b{B}.upto-7200.json"))))
+                h.at(1)
+                self.assertEqual(h.latest()["meta"]["native_horizons_reached"], [7200])
+                for name in ("go-50400", "go-201600", "go-final"):
+                    open(os.path.join(gates, name), "w").close()
+                self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "failed"))
+                self.assertEqual(proc.returncode, 0)
+                warns = h.capture.lines("WARN", "exited 0 but its result is not used")
+                self.assertEqual(len(warns), 1)
+                self.assertIn("not complete: its meta.complete is not true", warns[0])
+                self.assertIn("its carried result is withdrawn: every horizon is null", warns[0])
+                self.assertTrue(warns[0].endswith("the next start in 60 s"), warns[0])
+                h.at(2)
+                doc = h.latest()
+                self.assertEqual((doc["meta"]["sim_block"], doc["meta"]["native_horizons_reached"]), (B, []))
+                reason = simrunner.NOT_CHECKED.format(block=B, why="exit 0 with no usable final file")
+                for y in hs:
+                    self.assertEqual(doc["sn1"]["sim"]["none"][str(y)],
+                                     {"alpha_yield_pct": None, "price_drop_pct": None, "reason": reason})
+                self.assertFalse(os.path.exists(os.path.join(h.out, "sim", "latest.json")))
+
+    def test_a_final_file_that_is_not_complete_keeps_the_held_result_and_saves_nothing(self):
+        set_env(self, FAKE_SIM_UPTO="1", FAKE_SIM_FINAL_COMPLETE="false")
+        h, saved = self.saved_harness(10)
+        B = GOLDEN["golden2"]
+        sims = h.loop.sims
+        h.at(0)
+        held = sims.current
+        self.assertTrue(held["complete"])
+        self.assertTrue(wait_for(lambda: sims.poll() == "failed"))
+        self.assertIs(sims.current, held)
+        warns = h.capture.lines("WARN", "exited 0 but its result is not used")
+        self.assertEqual(len(warns), 1)
+        self.assertIn("not complete", warns[0])
+        self.assertNotIn("withdrawn", warns[0])  # nothing of the run was carried
+        h.at(1)
+        self.assertEqual(h.latest()["meta"]["sim_block"], B - 10)
+        with open(os.path.join(h.out, "sim", "latest.json"), "rb") as f:
+            self.assertEqual(f.read(), saved)
+
     def test_a_run_stopped_at_its_time_limit_withdraws_its_carried_checkpoint(self):
         gates = tempfile.mkdtemp(prefix="sim-gate-")
         self.addCleanup(shutil.rmtree, gates, True)
@@ -2194,7 +2295,7 @@ class Simulation(unittest.TestCase):
         out = os.path.join(tempfile.mkdtemp(prefix="loop-test-"), "out")
         self.addCleanup(shutil.rmtree, os.path.dirname(out), True)
         os.makedirs(os.path.join(out, "sim"))
-        saved = {"sim_block": B - age, "sim_s": 12.5, "label": f"b{B - age}",
+        saved = {"complete": True, "sim_block": B - age, "sim_s": 12.5, "label": f"b{B - age}",
                  "horizons": [7200, 50400, 201600], "horizons_reached": [7200, 50400, 201600],
                  "subnets": {"1": {"none": {str(x): {"alpha_yield_pct": 2.0, "price_drop_pct": 0.5}
                                             for x in (7200, 50400, 201600)}}}}
@@ -2304,7 +2405,7 @@ class Simulation(unittest.TestCase):
                 out = os.path.join(tempfile.mkdtemp(prefix="loop-test-"), "out")
                 self.addCleanup(shutil.rmtree, os.path.dirname(out), True)
                 os.makedirs(os.path.join(out, "sim"))
-                saved = {"sim_block": B - age, "sim_s": 12.5, "label": f"b{B - age}",
+                saved = {"complete": True, "sim_block": B - age, "sim_s": 12.5, "label": f"b{B - age}",
                          "horizons": [7200, 50400, 201600], "horizons_reached": [7200, 50400, 201600],
                          "subnets": {"1": {"none": {str(x): {"alpha_yield_pct": 2.0, "price_drop_pct": 0.5}
                                                     for x in (7200, 50400, 201600)}}}}
