@@ -247,7 +247,7 @@
             "number",
             "null"
           ],
-          "description": "The TAO emission of H+1. Null here, with its reason in meta.native_null_reasons.observed."
+          "description": "The TAO emission of H+1, in TAO, from the step's emission terms (the runtime's own functions on the state at H, checked against the hook the step replays). Null when the step could not give it, with its reason in meta.native_null_reasons.observed."
         },
         "emission_share": {
           "type": [
@@ -268,7 +268,7 @@
             "object",
             "null"
           ],
-          "description": "The emission split of H+1. Null here, with its reason in meta.native_null_reasons.observed."
+          "description": "The split of H+1's alpha_out, from the step's emission terms (the runtime's own functions on the state at H, checked against the hook the step replays): burn, recycle, owner, validator (the whole slot, before root's part), miner and gamma in alpha, then each in rao as <part>_rao. Null when the step could not give it, with its reason in meta.native_null_reasons.observed."
         },
         "eq_price": {
           "type": [
@@ -350,7 +350,7 @@
               "type": "null"
             }
           ],
-          "description": "The TAO emission of H+1. Null here, with its reason in meta.native_null_reasons.observed."
+          "description": "The TAO emission of H+1, in rao, from the step's emission terms (the runtime's own functions on the state at H, checked against the hook the step replays). Null when the step could not give it, with its reason in meta.native_null_reasons.observed."
         },
         "tao_reservoir_rao": {
           "$ref": "#/$defs/rao",
