@@ -388,6 +388,11 @@ class BadInputs(Case):
         rc, out = self.run_verify(**docs)
         self.assertEqual(rc, 0, out)
         self.assertIn("SETS from the seed (spec 498, from the seed)", out)
+        self.assertIn("WARN spec 498: the emit and drain rules here were written from the runtime source at "
+                      "spec 497; check them against the source of spec 498", out)
+        rc, plain = self.run_verify()
+        self.assertEqual(rc, 0, plain)
+        self.assertNotIn("WARN", plain)
         self.assertEqual(out.splitlines()[-1], PAIR)
         # With --spec (the binary's runtime spec), the seed must be of that spec.
         rc, out = self.run_verify(spec=498, **docs)

@@ -23,11 +23,13 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -387,7 +389,9 @@ class DeclsRederive(unittest.TestCase):
 FAKE_DOCKER = """#!/bin/sh
 # Stands in for docker: records its arguments. The resolve in the repository adds a line to
 # Cargo.lock (as cargo rewrites it); FAKE_FETCH_FAIL or FAKE_BUILD_FAIL make that resolve or the
-# build fail the way cargo does. Nothing else changes.
+# build fail the way cargo does (FAKE_FETCH_FAIL=quiet: with no output), FAKE_LOCK_UNUSED leaves
+# an unused patch entry in the new lock, and FAKE_BUILD_SLEEP makes the build take that many
+# seconds after it touched FAKE_MARK. Nothing else changes.
 echo "$*" >> "$FAKE_DOCKER_LOG"
 root=""; prev=""
 for a in "$@"; do
@@ -396,9 +400,12 @@ for a in "$@"; do
 done
 case "$*" in
   *"-w /work/. "*"cargo fetch")
-    [ -z "${FAKE_FETCH_FAIL:-}" ] || { echo "error: failed to select a version (stand-in)"; exit 101; }
-    echo "# rewritten by the stand-in resolve" >> "$root/Cargo.lock" ;;
+    [ -z "${FAKE_FETCH_FAIL:-}" ] || { [ "$FAKE_FETCH_FAIL" = quiet ] || echo "error: failed to select a version (stand-in)"; exit 101; }
+    echo "# rewritten by the stand-in resolve" >> "$root/Cargo.lock"
+    [ -z "${FAKE_LOCK_UNUSED:-}" ] || printf '\n[[patch.unused]]\nname = "sc-network"\nversion = "0.51.1"\nsource = "path+stand-in"\n' >> "$root/Cargo.lock" ;;
   *"cargo build "*)
+    [ -z "${FAKE_MARK:-}" ] || : > "$FAKE_MARK"
+    [ -z "${FAKE_BUILD_SLEEP:-}" ] || sleep "$FAKE_BUILD_SLEEP"
     [ -z "${FAKE_BUILD_FAIL:-}" ] || { echo "error: could not compile (stand-in)"; exit 101; }
     echo "    Finished release profile [optimized] target(s) in 0.01s (stand-in)" ;;
   *"cargo test "*) echo "test result: ok. 3 passed; 0 failed (stand-in)" ;;
@@ -407,12 +414,24 @@ exit 0
 """
 
 FAKE_REPLAY_BIN = """#!/bin/sh
-# Stands in for the built binary: only its `version` subcommand is used by the bump.
-[ "$1" = version ] || exit 2
-echo "{\\"spec_name\\": \\"node-subtensor\\", \\"spec_version\\": ${FAKE_BIN_SPEC:-498}}"
+# Stands in for the built binary: only its `version` subcommand is used by the bump. FAKE_BIN_MODE
+# makes it an older binary without that subcommand (absent), a failing one (fail), one that gives
+# no spec_version (nospec), or one with a long output (long: taking line 1 through a pipe would
+# break the binary's output and lose its exit code).
+mode=${FAKE_BIN_MODE:-ok}
+if [ "$1" != version ] || [ "$mode" = absent ]; then
+  echo "usage: step <seed.json> <label> <outdir> | run --seed <seed.json>" >&2; exit 2
+fi
+case $mode in
+  fail) echo "error: the runtime version could not be read (stand-in)" >&2; exit 1 ;;
+  nospec) echo "{}" ;;
+  *) echo "{\\"spec_name\\": \\"node-subtensor\\", \\"spec_version\\": ${FAKE_BIN_SPEC:-498}}"
+     [ "$mode" != long ] || seq 1 200000 ;;
+esac
 """
 
 STUB_RUN_SH = """#!/bin/sh
+[ -z "${FAKE_RUN_FAIL:-}" ] || { echo "SUITE stub FAIL rc=1 (stand-in)"; exit 1; }
 echo "RUN_SUMMARY suites=1 passed=1 failed=0 skipped=0 tests=1 (stub=1) mode: stand-in"
 """
 
@@ -474,17 +493,59 @@ class BumpRun(unittest.TestCase):
         self.wd = os.path.join(repo, "target/bump", self.sha[:12])
         return self.sha
 
-    def bump(self, prefix=(), lock="set", **extra):
+    def env(self, lock="set", **extra):
         env = dict(os.environ, BUMP_DOCKER=self.docker, BUMP_CARGO_HOME=self.cargo_home,
                    FAKE_DOCKER_LOG=self.docker_log, **extra)
-        for k in ("BUMP_LOCK", "FAKE_FETCH_FAIL", "FAKE_BUILD_FAIL", "FAKE_BIN_SPEC"):
+        for k in ("BUMP_LOCK", "FAKE_FETCH_FAIL", "FAKE_BUILD_FAIL", "FAKE_BIN_SPEC", "FAKE_BIN_MODE",
+                  "FAKE_LOCK_UNUSED", "FAKE_BUILD_SLEEP", "FAKE_MARK", "FAKE_RUN_FAIL"):
             if k not in extra:
                 env.pop(k, None)
         if lock == "set":
             env["BUMP_LOCK"] = self.lock
-        r = subprocess.run([*prefix, "bash", os.path.join(self.repo, "tools/bump.sh"), self.sha, "--src", self.st,
-                            "--offline"], capture_output=True, text=True, env=env, timeout=120)
+        elif lock == "empty":
+            env["BUMP_LOCK"] = ""
+        return env
+
+    def cmd(self):
+        return ["bash", os.path.join(self.repo, "tools/bump.sh"), self.sha, "--src", self.st, "--offline"]
+
+    def bump(self, prefix=(), lock="set", **extra):
+        r = subprocess.run([*prefix, *self.cmd()], capture_output=True, text=True, env=self.env(lock, **extra),
+                           timeout=120)
         return r, r.stdout + r.stderr
+
+    def interrupt(self, sig, group, sleep):
+        """Start a bump whose build takes `sleep` seconds; once the build has started, send sig to
+        the whole process group (as Ctrl-C does) or to the bump's shell alone."""
+        mark = os.path.join(self.tmp, "build-started")
+        p = subprocess.Popen(self.cmd(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             env=self.env(FAKE_BUILD_SLEEP=sleep, FAKE_MARK=mark), start_new_session=True)
+        try:
+            deadline = time.monotonic() + 60
+            while not os.path.exists(mark):
+                self.assertIsNone(p.poll(), "the bump ended before its build started")
+                self.assertLess(time.monotonic(), deadline, "the build did not start")
+                time.sleep(0.05)
+            sent = time.monotonic()
+            if group:
+                os.killpg(p.pid, sig)
+            else:
+                p.send_signal(sig)
+            out, _ = p.communicate(timeout=60)
+            return p.returncode, out, time.monotonic() - sent
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
+
+    def assert_interrupted(self, rc, out):
+        self.assertEqual(rc, 1, out)
+        self.assertIn("BUMP STOP at step e: interrupted", out)
+        self.assertIn("BUMP NOTE Cargo.toml and Cargo.lock are restored, byte-equal to before the bump", out)
+        self.assertNotIn("STEP e ok", out)
+        with open(os.path.join(self.wd, "build.log")) as f:
+            self.assertNotIn("BUMP", f.read())
+        self.assert_unchanged()
 
     def calls(self):
         if not os.path.exists(self.docker_log):
@@ -514,8 +575,9 @@ class BumpRun(unittest.TestCase):
         self.make(runtime=RUNTIME_RS.split("construct_runtime!")[0])
         r, out = self.bump()
         self.assertEqual(r.returncode, 1, out)
-        self.assertIn("BUMP STOP at step b: the declarations check could not run (exit 2, an input error, not a "
-                      "declaration change): DECLS ERROR no construct_runtime!", out)
+        self.assertIn("BUMP STOP at step b: the declarations check could not finish (exit 2): it could not read "
+                      "an input, or its parser met a source shape it does not know; check the declarations by "
+                      "hand: DECLS ERROR no construct_runtime!", out)
         self.assertNotIn("declarations changed", out)
         self.assert_unchanged()
 
@@ -560,13 +622,26 @@ class BumpRun(unittest.TestCase):
 
     def test_a_failure_after_the_rewrite_restores_both_files(self):
         self.make()
-        for env, step, why in ((dict(FAKE_FETCH_FAIL="1"), "d", "cargo could not resolve the new manifest"),
-                               (dict(FAKE_BUILD_FAIL="1"), "e", "the build failed"),
-                               (dict(FAKE_BIN_SPEC="497"), "e", "the binary's runtime is spec_version 497, but")):
-            with self.subTest(step=step, why=why):
+        for env, step, why in (
+                (dict(FAKE_FETCH_FAIL="1"), "d", "cargo could not resolve the new manifest"),
+                (dict(FAKE_FETCH_FAIL="quiet"), "d", "/lock-fetch.log: its log is empty"),
+                (dict(FAKE_LOCK_UNUSED="1"), "d", "the new Cargo.lock still lists unused patch entries: 1 "),
+                (dict(FAKE_BUILD_FAIL="1"), "e", "the build failed"),
+                (dict(FAKE_BIN_SPEC="497"), "e", "the binary's runtime is spec_version 497, but"),
+                (dict(FAKE_BIN_MODE="long", FAKE_BIN_SPEC="497"), "e", "the binary's runtime is spec_version 497, but"),
+                (dict(FAKE_BIN_MODE="fail"), "e", "the binary's version subcommand failed (exit 1): error: the "
+                                                  "runtime version could not be read (stand-in)"),
+                (dict(FAKE_BIN_MODE="nospec"), "e", "the binary's version subcommand printed no spec_version on "
+                                                    "its first line: {}"),
+                (dict(FAKE_RUN_FAIL="1"), "f", "tests/run.sh failed")):
+            with self.subTest(env=env, step=step):
                 r, out = self.bump(**env)
                 self.assertEqual(r.returncode, 1, out)
-                self.assertIn(f"BUMP STOP at step {step}: {why}", out)
+                stops = [ln for ln in out.splitlines() if ln.startswith("BUMP STOP")]
+                self.assertEqual(len(stops), 1, out)
+                self.assertTrue(stops[0].startswith(f"BUMP STOP at step {step}: "), stops[0])
+                self.assertIn(why, stops[0])
+                self.assertFalse(stops[0].rstrip().endswith(":"), stops[0])
                 self.assertIn("STEP c ok", out)
                 self.assertIn("BUMP NOTE Cargo.toml and Cargo.lock are restored, byte-equal to before the bump", out)
                 self.assert_unchanged()
@@ -583,13 +658,51 @@ class BumpRun(unittest.TestCase):
         r, out = self.bump()
         self.assertEqual(r.returncode, 1, out)
         self.assertIn("BUMP STOP at step a: " + self.wd + "/before/ holds the Cargo.toml and Cargo.lock from an "
-                      "earlier bump to this commit, and ours differ from them; it is never overwritten", out)
+                      "earlier bump to this commit, and ours differ from them. After a bump to this commit that "
+                      "finished, that is expected and nothing is left to do", out)
         self.assertEqual(sha(os.path.join(self.repo, "Cargo.toml")), edited)
         self.assertEqual(sha(os.path.join(self.wd, "before", "Cargo.toml")), self.before["Cargo.toml"])
         shutil.copy(os.path.join(self.wd, "before", "Cargo.toml"), os.path.join(self.repo, "Cargo.toml"))
         r, out = self.bump()
         self.assertEqual(r.returncode, 0, out)
         self.assertIn("BUMP NOTE kept " + self.wd + "/before/ from an earlier run", out)
+
+    def test_a_later_run_stops_when_only_the_lock_file_differs(self):
+        self.make()
+        r, out = self.bump(FAKE_BUILD_FAIL="1")
+        self.assertEqual(r.returncode, 1, out)
+        self.assert_unchanged()
+        with open(os.path.join(self.repo, "Cargo.lock"), "a", encoding="utf-8") as f:
+            f.write("# edited after the failed bump\n")
+        edited = sha(os.path.join(self.repo, "Cargo.lock"))
+        r, out = self.bump()
+        self.assertEqual(r.returncode, 1, out)
+        self.assertIn("BUMP STOP at step a: " + self.wd + "/before/ holds the Cargo.toml and Cargo.lock", out)
+        self.assertEqual(sha(os.path.join(self.repo, "Cargo.lock")), edited)
+        self.assertEqual(sha(os.path.join(self.wd, "before", "Cargo.lock")), self.before["Cargo.lock"])
+
+    def test_ctrl_c_mid_step_restores_and_reports_on_the_terminal(self):
+        self.make()
+        rc, out, _ = self.interrupt(signal.SIGINT, group=True, sleep="30")
+        self.assert_interrupted(rc, out)
+
+    def test_a_term_to_the_shell_alone_waits_for_the_running_step(self):
+        self.make()
+        rc, out, waited = self.interrupt(signal.SIGTERM, group=False, sleep="3")
+        self.assert_interrupted(rc, out)
+        self.assertGreater(waited, 2.0)
+
+    def test_an_empty_lock_setting_takes_no_lock_and_an_older_binary_is_noted(self):
+        self.make()
+        home = os.path.join(self.tmp, "home")
+        write(os.path.join(home, "coldev/.heavy.lock"), "")
+        r, out = self.bump(lock="empty", HOME=home, FAKE_BIN_MODE="absent")
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("(offline; lock: none)", out)
+        self.assertIn("VERSION absent (the binary has no version subcommand; skipped)", out)
+        for log in ("trial-fetch.log", "lock-fetch.log", "build.log", "unit.log"):
+            with open(os.path.join(self.wd, log)) as f:
+                self.assertNotIn("LOCK_WAIT_S", f.read(), log)
 
     def test_the_default_lock_and_a_lock_the_caller_holds(self):
         self.make()
