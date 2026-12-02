@@ -34,6 +34,16 @@
 //! PendingServerEmission, PendingGammaEmission, PendingValidatorEmission, PendingRootAlphaDivs)
 //! and the gamma the subnet has allotted to other subnets and not yet converted
 //! (UnconvertedGammaEmission of the subnet, summed over its targets). It can be 0 or below.
+//!
+//! emission_share_bits and gate_bits (U64F64 bits): the share code the hook runs is private to the
+//! runtime crate, so mod port below is a line-for-line port of it from the pinned source
+//! (pallets/subtensor/src/coinbase/subnet_emissions.rs), run on the same state at B+1 before
+//! get_subnet_block_emissions, reading storage only. The share is the one after the gate and the
+//! enable switch; the gate is the Hill factor of a subnet whose share before the gate is above 0
+//! (none when the bar is 0). Its guards: the hook's own line "Subnet emission shares = {shares:?}"
+//! (subnet_emissions.rs:41) must equal the port's shares before the enable switch, and the block
+//! emission times each final share must give get_subnet_block_emissions' entry exactly
+//! (subnet_emissions.rs:72-73). A failed guard nulls both keys on every row.
 
 use frame_support::traits::Imbalance as _;
 use node_subtensor_runtime::{Runtime, SubtensorModule, System};
@@ -59,6 +69,7 @@ const BLOCK_LINE: &str = "Running coinbase for block ";
 const EMIT_LINE: &str = "Subnets to emit to: ";
 const EMISSIONS_LINE: &str = "Subnet emissions: ";
 const PVA_LINE: &str = "pending_validator_alpha: ";
+const SHARES_LINE: &str = "Subnet emission shares = ";
 
 /// On while the step runs: the runtime logger hands each record's text to capture_line.
 pub static CAPTURE: AtomicBool = AtomicBool::new(false);
@@ -66,7 +77,7 @@ static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Keep one runtime log line if it is one of the hook lines the guards compare.
 pub fn capture_line(text: String) {
-    if [BLOCK_LINE, EMIT_LINE, EMISSIONS_LINE, PVA_LINE].iter().any(|p| text.starts_with(p)) {
+    if [BLOCK_LINE, EMIT_LINE, EMISSIONS_LINE, PVA_LINE, SHARES_LINE].iter().any(|p| text.starts_with(p)) {
         if let Ok(mut g) = CAPTURED.lock() {
             g.push(text);
         }
@@ -95,6 +106,199 @@ pub struct Pre {
     pub failed: Option<String>,
     /// Why a is not there, when only its part of the computation failed.
     pub vpend_failed: Option<String>,
+    /// The ported share after the gate and the enable switch, per emit-set subnet (U64F64 bits).
+    pub share_bits: BTreeMap<u16, u128>,
+    /// The ported gate factor of each gated emit-set subnet (U64F64 bits).
+    pub gate_bits: BTreeMap<u16, u128>,
+    /// The hook line the port predicts, "Subnet emission shares = {shares:?}".
+    pub want_shares_line: String,
+    /// Why the share and gate are not there: the port failed, or its emissions are not the hook's.
+    pub share_failed: Option<String>,
+}
+
+/// Line-for-line ports of the private share code of pallets/subtensor/src/coinbase/
+/// subnet_emissions.rs at the pinned rev (line numbers below are that file's), with
+/// FixedExt::safe_div of primitives/safe-math/src/lib.rs:222-224. They read storage only: the bar
+/// that maybe_update_emission_gate_bar would store is returned instead, and apply_emission_gate
+/// takes it and returns each subnet's gate factor besides gating the shares in place.
+mod port {
+    use super::*;
+    use substrate_fixed::transcendental::{exp, ln};
+    use substrate_fixed::types::{I32F32, U64F64};
+
+    /// FixedExt::safe_div.
+    fn safe_div(a: U64F64, b: U64F64) -> U64F64 {
+        a.checked_div(b).unwrap_or_default()
+    }
+
+    /// safe_pow (:181-194).
+    pub fn safe_pow(val: U64F64, p: U64F64) -> U64F64 {
+        // If val is too low so that ln(val) doesn't fit I32F32::MIN,
+        // return 0 from the function
+        let zero = U64F64::saturating_from_num(0);
+        let i32f32_max = I32F32::saturating_from_num(i32::MAX);
+        if let Ok(val_ln) = ln(I32F32::saturating_from_num(val)) {
+            // If exp doesn't fit, do the best we can - max out on I32F32::MAX
+            U64F64::saturating_from_num(I32F32::saturating_from_num(
+                exp(I32F32::saturating_from_num(p).saturating_mul(val_ln)).unwrap_or(i32f32_max),
+            ))
+        } else {
+            zero
+        }
+    }
+
+    /// get_shares_price_ema (:513-538).
+    fn get_shares_price_ema(subnets_to_emit_to: &[NetUid]) -> BTreeMap<NetUid, U64F64> {
+        let total_moving_prices = subnets_to_emit_to
+            .iter()
+            .map(|netuid| U64F64::saturating_from_num(SubtensorModule::get_moving_alpha_price(*netuid)))
+            .fold(U64F64::saturating_from_num(0.0), |acc, ema| acc.saturating_add(ema));
+        subnets_to_emit_to
+            .iter()
+            .map(|netuid| {
+                let moving_price = U64F64::saturating_from_num(SubtensorModule::get_moving_alpha_price(*netuid));
+                let share = moving_price.checked_div(total_moving_prices).unwrap_or(U64F64::saturating_from_num(0));
+                (*netuid, share)
+            })
+            .collect::<BTreeMap<NetUid, U64F64>>()
+    }
+
+    /// scale_price_shares_by_miner_burn (:366-394).
+    fn scale_price_shares_by_miner_burn(price_shares: BTreeMap<NetUid, U64F64>) -> BTreeMap<NetUid, U64F64> {
+        let zero = U64F64::saturating_from_num(0);
+        let one = U64F64::saturating_from_num(1);
+        let weighted: BTreeMap<NetUid, U64F64> = price_shares
+            .iter()
+            .map(|(netuid, share)| {
+                let burned = U64F64::saturating_from_num(st::MinerBurned::<Runtime>::get(netuid)).min(one);
+                let factor = one.saturating_sub(burned);
+                (*netuid, share.saturating_mul(factor))
+            })
+            .collect();
+        let total_weight = weighted.values().copied().fold(zero, |acc, weight| acc.saturating_add(weight));
+        if total_weight > zero {
+            weighted.into_iter().map(|(netuid, weight)| (netuid, safe_div(weight, total_weight))).collect()
+        } else {
+            price_shares
+        }
+    }
+
+    /// maybe_update_emission_gate_bar (:415-457): the bar apply_emission_gate then reads, which is
+    /// the new theta when the update is due (or no bar is set) and theta is above 0, else the bar in
+    /// storage.
+    pub fn gate_bar(shares: &BTreeMap<NetUid, U64F64>) -> U64F64 {
+        let zero = U64F64::saturating_from_num(0);
+        let current_bar = st::EmissionGateBar::<Runtime>::get();
+        let block = SubtensorModule::get_current_block_as_u64();
+        let update_due = block.checked_rem(SubtensorModule::EMISSION_BAR_UPDATE_INTERVAL).unwrap_or_default() == 0;
+        if current_bar > zero && !update_due {
+            return current_bar;
+        }
+        let mut sorted: Vec<U64F64> = shares.values().copied().collect();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        let rank = st::EmissionBarRank::<Runtime>::get();
+        let theta = if rank > 0 {
+            sorted
+                .iter()
+                .filter(|share| **share > zero)
+                .nth(usize::from(rank).saturating_sub(1))
+                .or_else(|| sorted.iter().filter(|share| **share > zero).next_back())
+                .copied()
+                .unwrap_or(zero)
+        } else {
+            let q = st::EmissionBarQuantile::<Runtime>::get();
+            let mut cumulative = zero;
+            let mut crossing = zero;
+            for share in sorted {
+                cumulative = cumulative.saturating_add(share);
+                crossing = share;
+                if cumulative >= q {
+                    break;
+                }
+            }
+            crossing
+        };
+        if theta > zero { theta } else { current_bar }
+    }
+
+    /// apply_emission_gate (:470-509) with the bar `theta`; returns the gate factor of each subnet
+    /// it gates (a share above 0, a bar above 0).
+    pub fn apply_emission_gate(shares: &mut BTreeMap<NetUid, U64F64>, theta: U64F64) -> BTreeMap<NetUid, U64F64> {
+        let zero = U64F64::saturating_from_num(0);
+        let one = U64F64::saturating_from_num(1);
+        let mut gates = BTreeMap::new();
+        if theta <= zero {
+            return gates;
+        }
+        let h = st::EmissionGateExponent::<Runtime>::get();
+        let ungated = shares.clone();
+        for (netuid, share) in shares.iter_mut() {
+            if *share <= zero {
+                continue;
+            }
+            let ratio = safe_div(theta, *share);
+            let gate = safe_div(one, one.saturating_add(safe_pow(ratio, h)));
+            gates.insert(*netuid, gate);
+            *share = share.saturating_mul(gate);
+        }
+        let total = shares.values().copied().fold(zero, |acc, s| acc.saturating_add(s));
+        if total > zero {
+            for share in shares.values_mut() {
+                *share = safe_div(*share, total);
+            }
+        } else {
+            *shares = ungated;
+        }
+        gates
+    }
+
+    /// The enable switch of get_subnet_block_emissions (:43-71): a disabled subnet's share goes
+    /// to the enabled ones.
+    pub fn enable_switch(shares: &BTreeMap<NetUid, U64F64>) -> BTreeMap<NetUid, U64F64> {
+        let zero = U64F64::saturating_from_num(0.0);
+        let mut shares_with_emission_enabled = Vec::with_capacity(shares.len());
+        let mut has_disabled_subnets = false;
+        let mut enabled_share_sum = zero;
+        for (netuid, share) in shares.iter() {
+            let emission_enabled = st::SubnetEmissionEnabled::<Runtime>::get(netuid);
+            if emission_enabled {
+                enabled_share_sum = enabled_share_sum.saturating_add(*share);
+            } else {
+                has_disabled_subnets = true;
+            }
+            shares_with_emission_enabled.push((*netuid, *share, emission_enabled));
+        }
+        shares_with_emission_enabled
+            .into_iter()
+            .map(|(netuid, share, emission_enabled)| {
+                let share = if has_disabled_subnets {
+                    if emission_enabled && enabled_share_sum > zero { safe_div(share, enabled_share_sum) } else { zero }
+                } else {
+                    share
+                };
+                (netuid, share)
+            })
+            .collect()
+    }
+
+    /// get_shares (:354-361) and the enable switch: (shares as the hook logs them, final shares,
+    /// gate factors).
+    #[allow(clippy::type_complexity)]
+    pub fn shares(
+        subnets_to_emit_to: &[NetUid],
+    ) -> (BTreeMap<NetUid, U64F64>, BTreeMap<NetUid, U64F64>, BTreeMap<NetUid, U64F64>) {
+        let price_shares = get_shares_price_ema(subnets_to_emit_to);
+        let mut shares = scale_price_shares_by_miner_burn(price_shares);
+        let theta = gate_bar(&shares);
+        let gates = apply_emission_gate(&mut shares, theta);
+        let fin = enable_switch(&shares);
+        (shares, fin, gates)
+    }
+
+    /// The emission get_subnet_block_emissions gives a final share (:72-73).
+    pub fn emission(block_emission: U96F32, share: U64F64) -> U96F32 {
+        U96F32::saturating_from_num(U64F64::saturating_from_num(block_emission).saturating_mul(share))
+    }
 }
 
 /// An amount of alpha as a signed rao count.
@@ -142,6 +346,8 @@ pub fn compute(seed_hash: &str, b1: u32) -> Pre {
         let subnets: Vec<NetUid> =
             SubtensorModule::get_all_subnet_netuids().into_iter().filter(|n| *n != NetUid::ROOT).collect();
         let emit = SubtensorModule::get_subnets_to_emit_to(&subnets);
+        // The ported share code first: get_subnet_block_emissions below may store a new gate bar.
+        let ported = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| port::shares(&emit)));
         let emissions = SubtensorModule::get_subnet_block_emissions(&emit, block_emission);
         let (_, _, alpha_out, _) = SubtensorModule::get_subnet_terms(&emissions);
         let mut pre = Pre {
@@ -175,6 +381,29 @@ pub fn compute(seed_hash: &str, b1: u32) -> Pre {
             pre.etao_rao.insert(u16::from(*n), slots.map(part));
         }
         pre.base_rao = base_rao;
+        match ported {
+            Ok((logged, fin, gates)) => {
+                pre.want_shares_line = format!("{SHARES_LINE}{logged:?}");
+                let off: Vec<String> = emit
+                    .iter()
+                    .filter_map(|n| {
+                        let mine = port::emission(block_emission, fin.get(n).copied().unwrap_or_default());
+                        let hooks = emissions.get(n).copied().unwrap_or_default();
+                        (mine != hooks).then(|| format!("sn{} {mine:?} vs {hooks:?}", u16::from(*n)))
+                    })
+                    .collect();
+                if off.is_empty() && fin.len() == emit.len() {
+                    pre.share_bits = fin.iter().map(|(n, s)| (u16::from(*n), s.to_bits())).collect();
+                    pre.gate_bits = gates.iter().map(|(n, g)| (u16::from(*n), g.to_bits())).collect();
+                } else {
+                    pre.share_failed = Some(format!(
+                        "guard: the ported shares give other emissions than get_subnet_block_emissions on these rows: {}",
+                        off.join("; ")
+                    ));
+                }
+            }
+            Err(e) => pre.share_failed = Some(format!("the share port panicked: {}", panic_text(&*e))),
+        }
         (pre, credit, emit, emissions, pv_before)
     }));
     let mut pre = match r {
@@ -281,6 +510,19 @@ pub fn document(label: &str, seed_block: u64, seed_sha12: &str, netuids: &[u16],
         (None, None) => vpend_verdict(&captured, pre),
     };
     let v_equal = if vwhole.is_none() { pre.emit.len() - vdiffer.len() } else { 0 };
+    // share and gate: nulled with the whole file, when the port failed or its emissions are not the
+    // hook's, or when the hook's shares line is not the port's.
+    let shares_verdict = if whole.is_none() && pre.share_failed.is_none() {
+        line_verdict(&captured, SHARES_LINE, &pre.want_shares_line)
+    } else {
+        "not checked"
+    };
+    let swhole: Option<String> = whole.clone().or_else(|| pre.share_failed.clone()).or_else(|| {
+        (shares_verdict != "equal").then(|| {
+            format!("guard: the hook's line \"{}...\" is {shares_verdict} against the ported share code", SHARES_LINE.trim_end())
+        })
+    });
+    let mut no_gate = Vec::new();
     let mut per = Map::new();
     let rao = |v: u64| json!(v.to_string());
     let mut no_base = Vec::new();
@@ -295,6 +537,11 @@ pub fn document(label: &str, seed_block: u64, seed_sha12: &str, netuids: &[u16],
         if base.is_none() {
             no_base.push(n);
         }
+        let gate = pre.gate_bits.get(&n);
+        if swhole.is_none() && gate.is_none() {
+            no_gate.push(if in_emit { format!("sn{n} share 0 before the gate") } else { format!("sn{n} not in the emit set") });
+        }
+        let ok_share = swhole.is_none();
         per.insert(
             n.to_string(),
             json!({
@@ -303,10 +550,23 @@ pub fn document(label: &str, seed_block: u64, seed_sha12: &str, netuids: &[u16],
                 "etao_rao": if ok_etao { Value::Object(etao) } else { Value::Null },
                 "validator_pending_rao": if ok_vpend { rao(pre.vpend_rao.get(&n).copied().unwrap_or(0)) } else { Value::Null },
                 "stake_base_rao": base.map_or(Value::Null, |s| json!(s.to_string())),
+                "emission_share_bits": if ok_share { json!(pre.share_bits.get(&n).copied().unwrap_or(0).to_string()) } else { Value::Null },
+                "gate_bits": match gate { Some(g) if ok_share => json!(g.to_string()), _ => Value::Null },
             }),
         );
     }
     let mut reasons = Map::new();
+    if let Some(why) = &swhole {
+        reasons.insert("emission_share_bits".into(), json!(why));
+        reasons.insert("gate_bits".into(), json!(why));
+    } else if !no_gate.is_empty() {
+        let why = if pre.gate_bits.is_empty() {
+            "no gate factor: the gate bar is 0 in this block, so the hook gates no subnet".to_string()
+        } else {
+            format!("no gate factor on these rows: {}", no_gate.join("; "))
+        };
+        reasons.insert("gate_bits".into(), json!(why));
+    }
     if let Some(why) = &vwhole {
         reasons.insert("validator_pending_rao".into(), json!(why));
     } else if !vdiffer.is_empty() {
@@ -345,6 +605,8 @@ pub fn document(label: &str, seed_block: u64, seed_sha12: &str, netuids: &[u16],
             "etao_rao": "get_subnet_terms alpha_out times emission_weight_to_fixed of each emission-weight slot and of the summed SubnetGammaEmission shares, floored to rao (run_coinbase.rs:316-392); validator is the whole slot",
             "validator_pending_rao": "what emit_to_subnets (run_coinbase.rs:289-408), run with the block's credit and get_network_root_sell_flag after the values above, adds to PendingValidatorEmission: the validator slot less root's part, floored (run_coinbase.rs:359-396)",
             "stake_base_rao": "S0 at B: SubnetAlphaOut - SubnetProtocolAlpha - AlphaAssets.AlphaBurned - PendingOwnerCut - PendingServerEmission - PendingGammaEmission - PendingValidatorEmission - PendingRootAlphaDivs - the summed UnconvertedGammaEmission of the subnet; can be 0 or below",
+            "emission_share_bits": "the share after the gate and the enable switch, U64F64 bits, from a line-for-line port of the private share code (subnet_emissions.rs:354-361, :513-538, :366-394, :415-457, :470-509, :181-194, :43-71) run on the state at B+1 before get_subnet_block_emissions; 0 outside the emit set",
+            "gate_bits": "the Hill gate factor 1 / (1 + safe_pow(theta / share, h)) of a subnet whose share before the gate is above 0, U64F64 bits, from the same port (subnet_emissions.rs:482-492); null where the hook computes none",
         },
         "block_emission_rao": if pre.failed.is_none() { rao(pre.emission_rao) } else { Value::Null },
         "emit_set": pre.emit,
@@ -352,19 +614,21 @@ pub fn document(label: &str, seed_block: u64, seed_sha12: &str, netuids: &[u16],
             "hook_lines": lines,
             "alpha_out_emission": {"checked": pre.emit.len(), "equal": n_equal, "differ": &differ},
             "pending_validator_alpha": {"checked": pre.emit.len(), "equal": v_equal, "differ": &vdiffer},
+            "emission_shares": {"hook_line": shares_verdict, "emissions": if pre.share_failed.is_some() { "differ or not made" } else { "equal" }},
         },
         "null_reasons": reasons,
         "per_netuid": per,
     });
     let text = serde_json::to_string_pretty(&doc).expect("terms json");
     let summary = format!(
-        "emit_set={} guards: hook_lines={} alpha_out_emission={}/{} pending_validator_alpha={}/{} nulls={} compute_secs={:.3}",
+        "emit_set={} guards: hook_lines={} alpha_out_emission={}/{} pending_validator_alpha={}/{} emission_shares={} nulls={} compute_secs={:.3}",
         pre.emit.len(),
         if whole.is_none() { "equal".into() } else { whole.clone().unwrap_or_default() },
         n_equal,
         pre.emit.len(),
         v_equal,
         pre.emit.len(),
+        shares_verdict,
         doc["null_reasons"].as_object().map(|m| m.len()).unwrap_or(0),
         pre.secs
     );
@@ -400,20 +664,110 @@ mod tests {
             ],
             base_rao: [(1, 5000), (2, -7), (3, 0)].into(),
             vpend_rao: [(1, 354), (2, 4)].into(),
+            want_shares_line: SHARES_OK.to_string(),
+            share_bits: [(1, 6u128 << 60), (2, 10u128 << 60)].into(),
+            gate_bits: [(1, 1u128 << 63), (2, 3u128 << 62)].into(),
             ..Pre::default()
         }
     }
 
     /// The hook's "pending_validator_alpha" lines that confirm sample()'s a.
     const PVA_OK: [&str; 2] = ["pending_validator_alpha: 354.796", "pending_validator_alpha: 4"];
+    /// The hook's shares line that confirms sample()'s port.
+    const SHARES_OK: &str = "Subnet emission shares = {1: 0.375, 2: 0.625}";
+    /// sample() has no gate factor for sn3, which is outside the emit set.
+    const GATE_SN3: &str = "no gate factor on these rows: sn3 not in the emit set";
+
+    #[test]
+    fn share_and_gate_are_kept_only_when_the_hook_logs_the_ported_shares() {
+        let pre = sample();
+        let mut lines: Vec<&str> = pre.want_lines.iter().map(|(_, l)| l.as_str()).collect();
+        lines.extend(PVA_OK);
+        let aoe = [(1, 1000), (2, 1000)];
+        let d = doc_of(&pre, &[&lines[..], &[SHARES_OK][..]].concat(), &aoe);
+        assert_eq!(d["guards"]["emission_shares"], json!({"hook_line": "equal", "emissions": "equal"}));
+        assert_eq!(d["null_reasons"], json!({"gate_bits": GATE_SN3}));
+        assert_eq!(d["per_netuid"]["1"]["emission_share_bits"], json!((6u128 << 60).to_string()));
+        assert_eq!(d["per_netuid"]["2"]["gate_bits"], json!((3u128 << 62).to_string()));
+        assert_eq!((&d["per_netuid"]["3"]["emission_share_bits"], &d["per_netuid"]["3"]["gate_bits"]), (&json!("0"), &Value::Null));
+        // the hook's line differs, is missing, or comes twice: both keys null on every row, the rest kept
+        for (extra, verdict) in [(&["Subnet emission shares = {1: 0.375, 2: 0.6250}"][..], "differs"), (&[][..], "missing"), (&[SHARES_OK, SHARES_OK][..], "repeated")] {
+            let d = doc_of(&pre, &[&lines[..], extra].concat(), &aoe);
+            assert_eq!(d["guards"]["emission_shares"]["hook_line"], verdict);
+            assert!(["1", "2", "3"].iter().all(|n| d["per_netuid"][*n]["emission_share_bits"].is_null() && d["per_netuid"][*n]["gate_bits"].is_null()));
+            let why = format!("guard: the hook's line \"Subnet emission shares =...\" is {verdict} against the ported share code");
+            assert_eq!((&d["null_reasons"]["emission_share_bits"], &d["null_reasons"]["gate_bits"]), (&json!(why), &json!(why)));
+            assert_eq!(d["per_netuid"]["1"]["validator_pending_rao"], "354");
+        }
+        // the port failed, or its emissions were not the hook's: that reason
+        let failed = Pre { share_failed: Some("guard: the ported shares give other emissions".into()), ..sample() };
+        let d = doc_of(&failed, &[&lines[..], &[SHARES_OK][..]].concat(), &aoe);
+        assert_eq!(d["guards"]["emission_shares"], json!({"hook_line": "not checked", "emissions": "differ or not made"}));
+        assert_eq!(d["null_reasons"]["gate_bits"], "guard: the ported shares give other emissions");
+        assert!(d["per_netuid"]["2"]["emission_share_bits"].is_null());
+        // a bar of 0: no subnet is gated, the shares stay
+        let no_bar = Pre { gate_bits: BTreeMap::new(), ..sample() };
+        let d = doc_of(&no_bar, &[&lines[..], &[SHARES_OK][..]].concat(), &aoe);
+        assert_eq!(d["null_reasons"], json!({"gate_bits": "no gate factor: the gate bar is 0 in this block, so the hook gates no subnet"}));
+        assert_eq!(d["per_netuid"]["2"]["emission_share_bits"], json!((10u128 << 60).to_string()));
+    }
+
+    #[test]
+    fn the_gate_passes_half_at_the_bar_and_the_shares_renormalize() {
+        use substrate_fixed::types::U64F64;
+        sp_io::TestExternalities::default().execute_with(|| {
+            let f = |x: f64| U64F64::from_num(x);
+            let n = |x: u16| NetUid::from(x);
+            assert_eq!(port::safe_pow(f(1.0), f(3.0)), f(1.0));
+            assert_eq!(port::safe_pow(f(0.0), f(3.0)), f(0.0));
+            let mut shares: BTreeMap<NetUid, U64F64> = [(n(1), f(0.5)), (n(2), f(0.25)), (n(3), f(0.0))].into();
+            let gates = port::apply_emission_gate(&mut shares, f(0.25));
+            assert_eq!(gates.len(), 2); // a share of 0 gets no factor
+            assert_eq!(gates[&n(2)], f(0.5)); // at the bar: one half (h = 3, the default)
+            assert!(gates[&n(1)] > f(0.888) && gates[&n(1)] < f(0.889), "{:?}", gates[&n(1)]); // 1 / (1 + 1/8)
+            let total = shares.values().fold(f(0.0), |a, s| a + *s);
+            let off = if total > f(1.0) { total - f(1.0) } else { f(1.0) - total };
+            assert!(off < f(0.000001), "{total:?}");
+            assert_eq!(shares[&n(3)], f(0.0));
+            // a bar of 0: no gate, the shares as they were
+            let mut same: BTreeMap<NetUid, U64F64> = [(n(1), f(0.5))].into();
+            assert!(port::apply_emission_gate(&mut same, f(0.0)).is_empty());
+            assert_eq!(same[&n(1)], f(0.5));
+        });
+    }
+
+    #[test]
+    fn s0_takes_off_the_protocol_alpha_the_burned_the_pending_and_the_gamma_the_subnet_owes() {
+        sp_io::TestExternalities::default().execute_with(|| {
+            let n = |x: u16| NetUid::from(x);
+            let a = |x: u64| AlphaBalance::from(x);
+            st::SubnetAlphaOut::<Runtime>::insert(n(7), a(10_000));
+            st::SubnetProtocolAlpha::<Runtime>::insert(n(7), a(1));
+            pallet_alpha_assets::AlphaBurned::<Runtime>::insert(n(7), a(2));
+            st::PendingOwnerCut::<Runtime>::insert(n(7), a(4));
+            st::PendingServerEmission::<Runtime>::insert(n(7), a(8));
+            st::PendingGammaEmission::<Runtime>::insert(n(7), a(16));
+            st::PendingValidatorEmission::<Runtime>::insert(n(7), a(32));
+            st::PendingRootAlphaDivs::<Runtime>::insert(n(7), a(64));
+            // gamma sn7 owes to sn8 and sn9 is taken off; gamma sn8 owes to sn7 is not
+            st::UnconvertedGammaEmission::<Runtime>::insert(n(7), n(8), a(128));
+            st::UnconvertedGammaEmission::<Runtime>::insert(n(7), n(9), a(256));
+            st::UnconvertedGammaEmission::<Runtime>::insert(n(8), n(7), a(512));
+            assert_eq!(stake_base(n(7)), 10_000 - 511);
+            assert_eq!(stake_base(n(8)), -512);
+            st::SubnetAlphaOut::<Runtime>::insert(n(7), a(500));
+            assert_eq!(stake_base(n(7)), -11);
+        });
+    }
 
     #[test]
     fn a_is_kept_only_when_the_hook_logs_it_once_per_emit_subnet_in_order() {
         let pre = sample();
         let mut lines: Vec<&str> = pre.want_lines.iter().map(|(_, l)| l.as_str()).collect();
         lines.extend(PVA_OK);
+        lines.push(SHARES_OK);
         let d = doc_of(&pre, &lines, &[(1, 1000), (2, 1000)]);
-        assert_eq!(d["null_reasons"], json!({}));
+        assert_eq!(d["null_reasons"], json!({"gate_bits": GATE_SN3}));
         assert_eq!(d["guards"]["pending_validator_alpha"], json!({"checked": 2, "equal": 2, "differ": []}));
         assert_eq!((d["per_netuid"]["1"]["validator_pending_rao"].as_str(), d["per_netuid"]["2"]["validator_pending_rao"].as_str()), (Some("354"), Some("4")));
         assert_eq!(d["per_netuid"]["3"]["validator_pending_rao"], "0"); // outside the emit set
@@ -464,14 +818,15 @@ mod tests {
         let pre = sample();
         let mut lines: Vec<&str> = pre.want_lines.iter().map(|(_, l)| l.as_str()).collect();
         lines.extend(PVA_OK);
+        lines.push(SHARES_OK);
         let d = doc_of(&pre, &lines, &[(1, 1000), (2, 1000)]);
-        assert_eq!(d["null_reasons"], json!({}));
+        assert_eq!(d["null_reasons"], json!({"gate_bits": GATE_SN3}));
         assert_eq!(d["per_netuid"]["1"]["tao_emission_rao"], "300");
         assert_eq!(d["per_netuid"]["2"]["etao_rao"]["gamma"], "6");
         // Outside the emit set: the hook gives nothing.
         assert_eq!(d["per_netuid"]["3"], json!({"in_emit_set": false, "tao_emission_rao": "0",
             "etao_rao": {"burn": "0", "recycle": "0", "owner": "0", "validator": "0", "miner": "0", "gamma": "0"},
-            "validator_pending_rao": "0", "stake_base_rao": "0"}));
+            "validator_pending_rao": "0", "stake_base_rao": "0", "emission_share_bits": "0", "gate_bits": null}));
         assert!(d["per_netuid"].get("0").is_none());
 
         // One subnet's alpha_out off: only its etao is null, with the reason naming it.

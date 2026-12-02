@@ -258,14 +258,14 @@
             "number",
             "null"
           ],
-          "description": "The emission share of H+1. Null here, with its reason in meta.native_null_reasons.observed."
+          "description": "The subnet's share of the block emission of H+1, after the gate and the enable switch (emission_share_bits / 2^64), from the step's emission terms: a line-for-line port of the runtime's private share code (subnet_emissions.rs at the pinned rev), run on the state at H+1 and checked against the hook's own \"Subnet emission shares\" line and its emissions. Null when the step could not give it, with its reason in meta.native_null_reasons.observed."
         },
         "gate": {
           "type": [
             "number",
             "null"
           ],
-          "description": "The gate factor of H+1. Null here, with its reason in meta.native_null_reasons.observed."
+          "description": "The subnet's Hill gate factor in H+1, 1 / (1 + (theta / share)^h) (gate_bits / 2^64), from the step's emission terms: a line-for-line port of the runtime's private share code (subnet_emissions.rs at the pinned rev), run on the state at H+1 and checked against the hook's own \"Subnet emission shares\" line and its emissions. Null on a row the hook does not gate (a share of 0 before the gate, or a gate bar of 0), and when the step could not give it, with its reason in meta.native_null_reasons.observed."
         },
         "etao": {
           "type": [
@@ -417,7 +417,7 @@
               "type": "null"
             }
           ],
-          "description": "The emission share of H+1, U64F64 bits. Null here, with its reason in meta.native_null_reasons.observed."
+          "description": "emission_share as U64F64 bits, from the step's emission terms: a line-for-line port of the runtime's private share code (subnet_emissions.rs at the pinned rev), run on the state at H+1 and checked against the hook's own \"Subnet emission shares\" line and its emissions. Null when the step could not give it, with its reason in meta.native_null_reasons.observed."
         },
         "gate_bits": {
           "anyOf": [
@@ -428,7 +428,7 @@
               "type": "null"
             }
           ],
-          "description": "The gate factor of H+1, U64F64 bits. Null here, with its reason in meta.native_null_reasons.observed."
+          "description": "gate as U64F64 bits, from the step's emission terms: a line-for-line port of the runtime's private share code (subnet_emissions.rs at the pinned rev), run on the state at H+1 and checked against the hook's own \"Subnet emission shares\" line and its emissions. Null on a row the hook does not gate (a share of 0 before the gate, or a gate bar of 0), and when the step could not give it, with its reason in meta.native_null_reasons.observed."
         }
       },
       "additionalProperties": false

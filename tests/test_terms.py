@@ -31,9 +31,11 @@ GOOD = {"null_reasons": {}, "per_netuid": {
     "1": {"in_emit_set": True, "tao_emission_rao": "464349",
           "etao_rao": {"burn": "0", "recycle": "0", "owner": "179995422", "validator": "410002288",
                        "miner": "410002288", "gamma": "0"},
-          "validator_pending_rao": "1000", "stake_base_rao": "7200000"},
+          "validator_pending_rao": "1000", "stake_base_rao": "7200000",
+          "emission_share_bits": "17131458032631767", "gate_bits": "4437656674279201654"},
     "2": {"in_emit_set": False, "tao_emission_rao": "0", "etao_rao": dict.fromkeys(terms.ETAO_PARTS, "0"),
-          "validator_pending_rao": "0", "stake_base_rao": "5"}}}
+          "validator_pending_rao": "0", "stake_base_rao": "5", "emission_share_bits": "0",
+          "gate_bits": str(1 << 63)}}}
 
 
 def write(d, doc):
@@ -70,8 +72,23 @@ class Reader(unittest.TestCase):
         o2 = parts[2]["observed"]
         self.assertEqual((o2["tao_emission"], o2["etao"]["miner"], o2["etao"]["miner_rao"]), (0.0, 0.0, "0"))
         self.assertEqual([o2[k] for k in terms.YIELDS], [0.0] * 4)
+        # the share and the gate: bits / 2^64, and the bits as a decimal string
+        self.assertEqual((o["emission_share"], o["emission_share_bits"]), (17131458032631767 / 2**64, "17131458032631767"))
+        self.assertEqual((o["gate"], o["gate_bits"]), (4437656674279201654 / 2**64, "4437656674279201654"))
+        self.assertEqual((o2["emission_share"], o2["gate"], o2["gate_bits"]), (0.0, 0.5, str(1 << 63)))
         # the keys this build does not give stay as they were
-        self.assertIsNone(o["emission_share"])
+        self.assertIsNone(o["moving_price"])
+
+    def test_a_row_the_hook_does_not_gate_has_a_null_gate_with_the_files_reason(self):
+        doc = json.loads(json.dumps(GOOD))
+        doc["per_netuid"]["2"]["gate_bits"] = None
+        doc["null_reasons"] = {"gate_bits": "no gate factor on these rows: sn2 share 0 before the gate"}
+        parts = rows(1, 2)
+        why = terms.fill(parts, write(self.dir, doc))
+        self.assertEqual(why, dict.fromkeys(("gate", "gate_bits"), doc["null_reasons"]["gate_bits"]))
+        self.assertEqual((parts[2]["observed"]["gate"], parts[2]["observed"]["gate_bits"]), (None, None))
+        self.assertEqual(parts[2]["observed"]["emission_share_bits"], "0")
+        self.assertEqual(parts[1]["observed"]["gate_bits"], "4437656674279201654")
 
     def test_each_yield_is_its_own_quotient_of_a_and_the_base(self):
         # a and S0 of three golden-2 rows (our step's values), where other float steps give another last
@@ -127,7 +144,11 @@ class Reader(unittest.TestCase):
         bad_a["per_netuid"]["2"]["validator_pending_rao"] = "-1"
         no_a = json.loads(json.dumps(GOOD))
         del no_a["per_netuid"]["2"]["validator_pending_rao"]
-        for doc in ("{not json", {"per_netuid": {}}, bad_rao, bad_parts, too_big, bad_base, bad_a, no_a):
+        bad_bits = json.loads(json.dumps(GOOD))
+        bad_bits["per_netuid"]["1"]["gate_bits"] = str(1 << 128)
+        no_share = json.loads(json.dumps(GOOD))
+        del no_share["per_netuid"]["1"]["emission_share_bits"]
+        for doc in ("{not json", {"per_netuid": {}}, bad_rao, bad_parts, too_big, bad_base, bad_a, no_a, bad_bits, no_share):
             with self.subTest(doc=str(doc)[:40]):
                 parts = rows(1, 2)
                 why = terms.fill(parts, write(self.dir, doc))
@@ -184,7 +205,15 @@ class Step(unittest.TestCase):
                 self.assertEqual((aoe["checked"], aoe["equal"], aoe["differ"]), (128, 128, []))
                 pva = doc["guards"]["pending_validator_alpha"]
                 self.assertEqual((pva["checked"], pva["equal"], pva["differ"]), (128, 128, []))
-                self.assertEqual(doc["null_reasons"], {})
+                self.assertEqual(doc["guards"]["emission_shares"], {"hook_line": "equal", "emissions": "equal"})
+                # the only nulls: the gate of a row the hook gates no subnet
+                self.assertEqual(list(doc["null_reasons"]), ["gate_bits"])
+                self.assertTrue(doc["null_reasons"]["gate_bits"].startswith("no gate factor on these rows: "))
+                gated = [n for n, r in doc["per_netuid"].items() if r["gate_bits"] is not None]
+                self.assertTrue(all(int(n) in doc["emit_set"] for n in gated))
+                self.assertTrue(all(r["emission_share_bits"] is not None for r in doc["per_netuid"].values()))
+                shares = sum(int(r["emission_share_bits"]) for r in doc["per_netuid"].values())
+                self.assertLess(abs(shares - 2**64), 2**64 // 10**9, shares)  # the shares sum to 1
                 # a is at most the whole validator slot, and above 0 on some row; S0 is on every row
                 for n, r in doc["per_netuid"].items():
                     self.assertLessEqual(int(r["validator_pending_rao"]), int(r["etao_rao"]["validator"]), n)
@@ -218,17 +247,23 @@ class PythonProgram(unittest.TestCase):
         ours = {k: v for k, v in doc.items() if k.startswith("sn")}
         theirs = {k: v for k, v in p2.items() if k.startswith("sn")}
         self.assertEqual(sorted(ours), sorted(theirs))
-        differ = {name: {k: (ours[name]["observed"][k], theirs[name]["observed"][k]) for k in terms.KEYS
-                         if ours[name]["observed"][k] != theirs[name]["observed"][k]}
+        # the Python program leaves gate and gate_bits out of a row the hook does not gate: ours is null there
+        differ = {name: {k: (ours[name]["observed"][k], theirs[name]["observed"].get(k)) for k in terms.KEYS
+                         if ours[name]["observed"][k] != theirs[name]["observed"].get(k)}
                   for name in theirs}
         differ = {name: d for name, d in differ.items() if d}
         self.assertEqual(differ, {})
         nonzero = [name for name, row in theirs.items() if row["observed"]["tao_emission_rao"] != "0"]
         self.assertEqual((len(theirs), len(nonzero)), (128, 102))
+        gated = [name for name, row in theirs.items() if "gate_bits" in row["observed"]]
+        self.assertEqual(len(gated), 108)
+        self.assertEqual(sorted(gated), sorted(name for name, row in ours.items() if row["observed"]["gate_bits"] is not None))
         # the four yields: a number on all 128 rows (equal above), in the Python program's order
         self.assertEqual(sum(all(isinstance(row["observed"][k], float) for k in terms.YIELDS) for row in ours.values()), 128)
         self.assertEqual(list(ours["sn1"]["observed"]), [k for k in theirs["sn1"]["observed"] if k in ours["sn1"]["observed"]])
-        self.assertTrue(all(k not in doc["meta"]["native_null_reasons"]["observed"] for k in terms.KEYS))
+        nulls = doc["meta"]["native_null_reasons"]["observed"]
+        self.assertEqual(sorted(k for k in terms.KEYS if k in nulls), ["gate", "gate_bits"])
+        self.assertTrue(nulls["gate"].startswith("no gate factor on these rows: "))
 
 
 if __name__ == "__main__":

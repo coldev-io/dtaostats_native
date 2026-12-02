@@ -133,8 +133,12 @@ class Parity(unittest.TestCase):
                 ok = ((len(where) == 1 and (key in reasons["rows"] or key in meta["model_pending"]))
                       or (where[:1] == ("observed",) and len(where) == 2 and key in reasons["observed"]))
                 self.assertTrue(ok, f"{name}.{'.'.join(map(str, where))} is null without a reason")
-        # the step's emission terms fill three of them (tools/loop/terms.py)
-        self.assertEqual(sorted(reasons["observed"]), sorted(set(legacy.OBSERVED_NULL_REASONS) - set(terms.KEYS)))
+        # the step's emission terms fill all of them (tools/loop/terms.py); gate and gate_bits stay null, with
+        # the reason, on a row the hook does not gate
+        self.assertEqual(sorted(set(reasons["observed"]) - {"gate", "gate_bits"}),
+                         sorted(set(legacy.OBSERVED_NULL_REASONS) - set(terms.KEYS)))
+        self.assertTrue(all(reasons["observed"][k].startswith("no gate factor")
+                            for k in {"gate", "gate_bits"} & set(reasons["observed"])))
 
     def test_the_values_equal_the_python_row_code_on_the_same_seed(self):
         doc = output(self)
