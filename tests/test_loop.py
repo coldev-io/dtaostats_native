@@ -1574,6 +1574,23 @@ class Caps(unittest.TestCase):
                 self.assertEqual(len(errors), 1)
                 self.assertIn(f"the run cap of {cap} posts: {posts} sent", errors[0])
 
+    def test_the_run_cap_inside_a_catch_up_counts_the_info_and_storage_posts_only(self):
+        set_env(self, FAKE_SIM_SLEEP="0.05")
+        B = GOLDEN["golden2"]
+        h = Harness(self, fake_node.chain_from_seed(golden_seed("golden2"), 4),
+                    env={"SIM_CMD": SIM_CMD, "MAX_CALLS": "8"}).start()
+        h.at(0)  # the head, the info, the storage and the simulation's add-on read
+        self.assertEqual(len(h.node.posts), 4)
+        self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "finished"))  # a start is possible again
+        h.node.head = 3
+        with self.assertRaises(seeder.RunCap):
+            h.loop.iterate()
+        # the head and its info (6 posts), then B+1 caught up with its info and storage (8): its add-on
+        # read would pass the cap, so B+1 is written with no simulation, and B+2 stops the run
+        self.assertEqual((len(h.node.posts), h.loop.rpc.run_calls), (8, 8))
+        self.assertEqual(h.block_files(), [f"dtaostats-{B}.json", f"dtaostats-{B + 1}.json"])
+        self.assertIsNone(h.loop.sims.proc)
+
     def test_the_call_cap_per_block_allows_exactly_that_many_posts(self):
         transport = AnsweringTransport()
         rpc = seeder.Rpc(transport, 0, 2, 32)
