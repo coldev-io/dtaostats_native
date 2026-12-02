@@ -131,7 +131,7 @@ fn current(rpc: &mut Rpc, args: &Args, plan: &mut Plan, block: Option<u64>) -> R
     let snap = snapshot(rpc, plan, &args.plan, block)?;
     let mut run = Run::new(&snap, Scenario::NoTrade);
     run.fetch_from(snap.source(rpc));
-    run.advance_to(1);
+    run.advance_to(1).map_err(|e| anyhow::anyhow!("the runtime failed on block {}: {e}", snap.block + 1))?;
     let (state, reads) = report::read(&snap, Some(snap.source(rpc)));
     if plan.absorb(&run.take_gaps()) + plan.absorb(&reads) > 0 {
         plan.save(&args.plan)?;
@@ -236,7 +236,7 @@ fn verify(rpc: &mut Rpc, args: &Args, plan: &mut Plan, count: u64) -> Result<boo
         let snap = snapshot(rpc, plan, &args.plan, Some(b))?;
         let mut run = Run::new(&snap, Scenario::NoTrade);
         run.fetch_from(snap.source(rpc));
-        run.advance_to(1);
+        run.advance_to(1).map_err(|e| anyhow::anyhow!("the runtime failed on block {}: {e}", b + 1))?;
         if plan.absorb(&run.take_gaps()) > 0 {
             plan.save(&args.plan)?;
         }
@@ -305,6 +305,14 @@ fn main() -> Result<()> {
         .build();
     log::set_max_level(logger.filter());
     log::set_boxed_logger(Box::new(state::QuietProbes(logger))).expect("logger set once");
+    // Probes run runtime code on incomplete state and may panic on purpose
+    // (caught there); only report panics that happen outside of them.
+    let report_panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !state::is_probing() {
+            report_panic(info);
+        }
+    }));
     let args = Args::parse();
     let mut rpc = Rpc::new(&args.node)?;
     let mut plan = Plan::load(&args.plan)?;

@@ -8,6 +8,7 @@
 //! root dividends of each block through the runtime's own swap.
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
 use frame_support::storage::{StoragePrefixedMap, TransactionOutcome, with_transaction};
@@ -200,13 +201,18 @@ fn record_first(first: &mut FirstBlock) {
 /// snapshot. `advance_to` runs `block_step` block by block.
 pub struct Run {
     ext: MemExt,
+    progress: Progress,
+    start: BTreeMap<u16, SubnetSample>,
+}
+
+/// Where a run is, apart from the chain state.
+struct Progress {
     scenario: Scenario,
     block0: u64,
     offset: u64,
     nets: Vec<NetUid>,
     /// Per subnet: Σ ln(1 + epoch nominator yield) so far.
     growth: BTreeMap<u16, f64>,
-    start: BTreeMap<u16, SubnetSample>,
     first: FirstBlock,
     cost: StepCost,
     started: Instant,
@@ -216,18 +222,17 @@ impl Run {
     pub fn new(snap: &Snapshot, scenario: Scenario) -> Self {
         let mut ext = externalities(snap);
         let (nets, start) = ext.execute_with(|| (netuids(), sample(&BTreeMap::new())));
-        Self {
-            ext,
+        let progress = Progress {
             scenario,
             block0: snap.block,
             offset: 0,
             nets,
             growth: BTreeMap::new(),
-            start,
             first: FirstBlock::default(),
             cost: StepCost::default(),
             started: Instant::now(),
-        }
+        };
+        Self { ext, progress, start }
     }
 
     /// Read what the loaded state lacks from `source` from now on.
@@ -242,7 +247,7 @@ impl Run {
 
     /// What the runtime recorded in the first simulated block.
     pub fn first(&self) -> &FirstBlock {
-        &self.first
+        &self.progress.first
     }
 
     /// Reads the loaded state lacked so far (filled in from the source if
@@ -266,50 +271,75 @@ impl Run {
     }
 
     pub fn seconds(&self) -> f64 {
-        self.started.elapsed().as_secs_f64()
+        self.progress.started.elapsed().as_secs_f64()
     }
 
     /// Run blocks until `target` blocks after the snapshot; the subnets there.
-    pub fn advance_to(&mut self, target: u64) -> BTreeMap<u16, SubnetSample> {
-        let Self { ext, scenario, block0, offset, nets, growth, first, cost, started, .. } = self;
-        ext.execute_with(|| {
-            while *offset < target {
-                *offset += 1;
-                let n = *block0 + *offset;
-                System::set_block_number(n as u32);
-                System::reset_events();
-                let step = Instant::now();
-                if let Err(e) = Subtensor::block_step() {
-                    log::warn!("block_step at {n}: {e}");
-                }
-                let step = step.elapsed().as_secs_f64();
-                if let Scenario::SellPressure { root_sell_share } = *scenario {
-                    apply_sell_pressure(nets, root_sell_share);
-                }
-                let mut epochs = 0;
-                for &net in nets.iter() {
-                    if LastEpochBlock::<Runtime>::get(net) == n {
-                        epochs += 1;
-                        *growth.entry(u16::from(net)).or_default() += epoch_growth(net);
-                    }
-                }
-                cost.add(step, epochs);
-                if *offset == 1 {
-                    record_first(first);
-                }
-                if *offset % PROGRESS_EVERY == 0 {
-                    log::debug!(
-                        "{}: day {} after {:.0} s; {}",
-                        scenario.name(),
-                        *offset / BLOCKS_PER_DAY,
-                        started.elapsed().as_secs_f64(),
-                        cost.take()
-                    );
+    /// If the runtime panics (on state that should have been loaded), the
+    /// run cannot go on; its gaps stay readable.
+    pub fn advance_to(&mut self, target: u64) -> Result<BTreeMap<u16, SubnetSample>, String> {
+        let Self { ext, progress, .. } = self;
+        ext.execute_with(|| catch_unwind(AssertUnwindSafe(|| progress.run_to(target)))).map_err(panic_message)
+    }
+}
+
+impl Progress {
+    /// Inside the externalities: `block_step` for every block up to `target`.
+    fn run_to(&mut self, target: u64) -> BTreeMap<u16, SubnetSample> {
+        while self.offset < target {
+            self.offset += 1;
+            let n = self.block0 + self.offset;
+            System::set_block_number(n as u32);
+            System::reset_events();
+            let step = Instant::now();
+            if let Err(e) = Subtensor::block_step() {
+                log::warn!("block_step at {n}: {e}");
+            }
+            let step = step.elapsed().as_secs_f64();
+            if let Scenario::SellPressure { root_sell_share } = self.scenario {
+                apply_sell_pressure(&self.nets, root_sell_share);
+            }
+            let mut epochs = 0;
+            for &net in &self.nets {
+                if LastEpochBlock::<Runtime>::get(net) == n {
+                    epochs += 1;
+                    *self.growth.entry(u16::from(net)).or_default() += epoch_growth(net);
                 }
             }
-            sample(growth)
-        })
+            self.cost.add(step, epochs);
+            if self.offset == 1 {
+                record_first(&mut self.first);
+            }
+            if self.offset % PROGRESS_EVERY == 0 {
+                log::debug!(
+                    "{}: day {} after {:.0} s; {}",
+                    self.scenario.name(),
+                    self.offset / BLOCKS_PER_DAY,
+                    self.started.elapsed().as_secs_f64(),
+                    self.cost.take()
+                );
+            }
+        }
+        sample(&self.growth)
     }
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic".into())
+}
+
+/// Run probe code: a panic (runtime code on state not loaded yet, such as a
+/// division by an unloaded count) only ends the probe early; what it
+/// recorded until then is what matters.
+fn probe_with(ext: &mut MemExt, f: impl FnOnce()) -> Gaps {
+    if let Err(e) = ext.execute_with(|| catch_unwind(AssertUnwindSafe(f))) {
+        log::debug!("probe stopped early: {}", panic_message(e));
+    }
+    std::mem::take(&mut ext.gaps)
 }
 
 /// For discovery of the per-block state: the next block as the chain will
@@ -318,7 +348,7 @@ impl Run {
 pub fn probe(snap: &Snapshot) -> Gaps {
     let mut ext = externalities(snap);
     let gate_block = (snap.block / 360 + 1) * 360;
-    ext.execute_with(|| {
+    probe_with(&mut ext, || {
         let nets = netuids();
         let growth = BTreeMap::new();
         let _ = sample(&growth);
@@ -335,8 +365,7 @@ pub fn probe(snap: &Snapshot) -> Gaps {
             }
             let _ = sample(&growth);
         }
-    });
-    ext.gaps
+    })
 }
 
 /// Discovery for long runs, on a throwaway copy: what blocks spread over a
@@ -346,7 +375,7 @@ pub fn probe(snap: &Snapshot) -> Gaps {
 /// normally).
 pub fn horizon_probe(snap: &Snapshot) -> Gaps {
     let mut ext = externalities(snap);
-    ext.execute_with(|| {
+    probe_with(&mut ext, || {
         System::set_block_number((snap.block + 1) as u32);
         let pots: BTreeMap<NetUid, _> = netuids()
             .into_iter()
@@ -369,8 +398,7 @@ pub fn horizon_probe(snap: &Snapshot) -> Gaps {
         for _ in 0..=queued.len() {
             Subtensor::flush_pending_basket_deposits_block();
         }
-    });
-    ext.gaps
+    })
 }
 
 /// Pool after selling `alpha` (whole α), through the runtime's swap, undone
@@ -389,4 +417,23 @@ pub fn pool_after_sale(netuid: NetUid, alpha: f64) -> (f64, f64) {
         TransactionOutcome::Rollback(Ok(()))
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::ext::Coverage;
+
+    #[test]
+    fn a_panicking_probe_still_reports_what_it_read() {
+        let mut ext = MemExt::new(&BTreeMap::new(), &Arc::new(Coverage::default()));
+        let gaps = probe_with(&mut ext, || {
+            let authorities = frame_support::storage::unhashed::get_raw(b"authorities");
+            let count = authorities.map_or(0, |a| a.len());
+            let _ = 7 % count; // what runtime code does with a count it could not read
+        });
+        assert!(gaps.missing.contains(b"authorities".as_slice()));
+    }
 }

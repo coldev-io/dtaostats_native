@@ -175,7 +175,7 @@ fn start_run(
     }
     let mut run = Run::new(&snap, scenario);
     let day = state::probing(|| run.advance_to(BLOCKS_PER_DAY));
-    if !run.gaps().is_empty() && !last_try {
+    if day.is_err() || (!run.gaps().is_empty() && !last_try) {
         let gaps = run.take_gaps();
         log::info!(
             "{name}: day one read {} entries and {} prefixes that were not loaded ({}); learned, starting over from a newer block",
@@ -187,7 +187,7 @@ fn start_run(
         return None;
     }
     run.fetch_from(snap.source(rpc));
-    Some((run, day))
+    Some((run, day.ok()?))
 }
 
 /// A scenario worker: runs from the newest snapshot through every horizon,
@@ -206,7 +206,17 @@ pub fn work(scenario: Scenario, mut rpc: Rpc, shared: Arc<Shared>, events: Sende
         restarts = 0;
         let start = run.start().clone();
         for (name, blocks) in HORIZONS {
-            let end = if blocks == BLOCKS_PER_DAY { day.clone() } else { run.advance_to(blocks) };
+            let end = if blocks == BLOCKS_PER_DAY {
+                day.clone()
+            } else {
+                match run.advance_to(blocks) {
+                    Ok(end) => end,
+                    Err(e) => {
+                        log::error!("{}: the runtime failed ({e}); starting over from a newer block", scenario.name());
+                        break;
+                    }
+                }
+            };
             let horizon = Horizon::new(snap.block, &start, &end);
             shared
                 .projections

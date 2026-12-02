@@ -202,10 +202,19 @@ thread_local! {
 /// Run `f` as a discovery probe: runtime code runs on incomplete state on
 /// purpose, so what it logs meanwhile (on this thread) is not news.
 pub fn probing<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PROBING.with(|p| p.set(false));
+        }
+    }
     PROBING.with(|p| p.set(true));
-    let result = f();
-    PROBING.with(|p| p.set(false));
-    result
+    let _reset = Reset;
+    f()
+}
+
+pub fn is_probing() -> bool {
+    PROBING.with(|p| p.get())
 }
 
 /// The logger: drops the runtime's log lines while this thread is probing.
@@ -218,7 +227,7 @@ impl<L: log::Log> log::Log for QuietProbes<L> {
 
     fn log(&self, record: &log::Record) {
         let ours = record.target().starts_with(env!("CARGO_CRATE_NAME"));
-        if ours || !PROBING.with(|p| p.get()) {
+        if ours || !is_probing() {
             self.0.log(record);
         }
     }
