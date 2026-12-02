@@ -1,0 +1,243 @@
+//! Tests on a small chain built from the runtime's genesis: one subnet registered and
+//! started through real extrinsics, stake added, blocks produced by the same code path
+//! the forecast uses. No node or network access needed.
+
+use std::collections::BTreeMap;
+
+use frame_support::traits::StorageInfoTrait;
+use node_subtensor_runtime::{
+    AllPalletsWithSystem, AuraConfig, BalancesConfig, Header, Runtime, RuntimeCall, RuntimeGenesisConfig,
+    RuntimeOrigin, SubtensorModuleConfig,
+};
+use sp_core::twox_128;
+use sp_runtime::{
+    BuildStorage,
+    traits::{Dispatchable, Header as _},
+};
+use sp_state_machine::{Backend, TestExternalities};
+use subtensor_runtime_common::{AccountId, NetUid};
+
+use crate::{
+    flat::{self, FlatExt, State},
+    metrics, report,
+    sim,
+};
+
+const TAO: u64 = 1_000_000_000;
+
+fn coldkey() -> AccountId {
+    AccountId::from([1u8; 32])
+}
+fn hotkey() -> AccountId {
+    AccountId::from([2u8; 32])
+}
+fn staker() -> AccountId {
+    AccountId::from([3u8; 32])
+}
+
+fn dispatch(who: &AccountId, call: pallet_subtensor::Call<Runtime>) {
+    let name = format!("{call:?}");
+    RuntimeCall::SubtensorModule(call)
+        .dispatch(RuntimeOrigin::signed(who.clone()))
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+}
+
+/// Genesis + one started dynamic subnet with some stake. Returns the state and the
+/// header of the last block.
+fn small_chain() -> (TestExternalities<sp_runtime::traits::BlakeTwo256>, Header, NetUid) {
+    let balance = 10_000_000 * TAO;
+    let storage = RuntimeGenesisConfig {
+        balances: BalancesConfig {
+            balances: vec![(coldkey(), balance.into()), (staker(), balance.into())],
+            ..Default::default()
+        },
+        aura: AuraConfig { authorities: vec![sp_core::sr25519::Public::from_raw([7u8; 32]).into()] },
+        subtensor_module: SubtensorModuleConfig {
+            balances_issuance: (2 * balance).into(),
+            start_call_delay: Some(0),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .build_storage()
+    .expect("genesis builds");
+    let mut ext = TestExternalities::new(storage);
+    let mut header = Header::new(0, Default::default(), Default::default(), Default::default(), Default::default());
+    let netuid = ext.execute_with(|| {
+        header = sim::next_block(&header);
+        dispatch(&coldkey(), pallet_subtensor::Call::register_network { hotkey: hotkey() });
+        let netuid = pallet_subtensor::NetworksAdded::<Runtime>::iter_keys()
+            .find(|n| pallet_subtensor::SubnetOwner::<Runtime>::get(n) == coldkey())
+            .expect("subnet registered");
+        dispatch(&coldkey(), pallet_subtensor::Call::start_call { netuid });
+        dispatch(
+            &staker(),
+            pallet_subtensor::Call::add_stake {
+                hotkey: hotkey(),
+                netuid,
+                amount_staked: (1_000 * TAO).into(),
+            },
+        );
+        header = sim::next_block(&header);
+        netuid
+    });
+    ext.commit_all().expect("commit");
+    (ext, header, netuid)
+}
+
+#[test]
+fn metrics_on_a_fresh_subnet() {
+    let (mut ext, _, netuid) = small_chain();
+    let snap = ext.execute_with(metrics::collect);
+    assert_eq!(snap.block, 2);
+    let n = snap.subnets.iter().find(|s| s.netuid == u16::from(netuid)).expect("listed");
+    assert!(n.tao_in > 0.0 && n.alpha_in > 0.0, "{n:?}");
+    assert!((n.price - n.tao_in / n.alpha_in).abs() < 1e-15);
+    assert!(n.alpha_staked > 0.0);
+    // Selling everything held leaves less TAO and a lower price.
+    assert!(n.tao_locked < n.tao_in && n.low_price < n.spot);
+    // Alpha is conserved: nothing was burned on a fresh subnet beyond the counter.
+    let burned = (n.alpha_out - n.alpha_held()).max(0.0);
+    assert!((burned - n.alpha_burned_counter).abs() < 1e-6, "{burned} vs {}", n.alpha_burned_counter);
+    assert!(n.eq_price.is_finite() && n.eq_price > 0.0);
+    assert_eq!(n.dereg_rank, None, "a new subnet is immune");
+    assert!(n.immunity_left > 0);
+}
+
+#[test]
+fn simulation_runs_all_scenarios() {
+    let (mut ext, header, netuid) = small_chain();
+    let base = flat::base_from(&mut ext).expect("flat copy");
+    let runs = crate::follow::run_scenarios(&base, &header, 1);
+    assert_eq!(runs.len(), 3);
+    for run in &runs {
+        assert_eq!(run.blocks, sim::BLOCKS_PER_DAY);
+        let (p0, y0) = run.samples[&0][&u16::from(netuid)];
+        let (p1, _) = run.samples[&1][&u16::from(netuid)];
+        assert!(p0 > 0.0 && p1 > 0.0, "{:?}", run.scenario);
+        assert!(y0.abs() < 1e-12 || y0.is_nan());
+    }
+    let forecast = sim::forecast(u64::from(header.number), 1, &runs);
+    let f = &forecast.subnets[&u16::from(netuid)];
+    assert!(f.price_drop_d[0].is_some());
+    assert!(f.net_yield_4w.is_none(), "no 4-week values from a 1-day run");
+}
+
+/// Storage of the pallets whose state the forecast reads.
+fn pallet_storage(ext: &mut impl State) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let prefixes: Vec<[u8; 16]> =
+        ["SubtensorModule", "Swap", "AlphaAssets", "Balances"].map(|p| twox_128(p.as_bytes())).to_vec();
+    ext.execute_with(|| {
+        let mut out = BTreeMap::new();
+        let mut key = Vec::new();
+        while let Some(next) = sp_io::storage::next_key(&key) {
+            if prefixes.iter().any(|p| next.starts_with(p)) {
+                out.insert(next.clone(), sp_io::storage::get(&next).expect("listed").to_vec());
+            }
+            key = next;
+        }
+        out
+    })
+}
+
+/// The flat backend must give the runtime exactly the same state as the trie backend.
+#[test]
+fn flat_backend_matches_trie_backend() {
+    let (mut trie, header, _) = small_chain();
+    let mut flat = FlatExt::new(flat::base_from(&mut trie).expect("flat copy"));
+    let mut h_trie = header.clone();
+    let mut h_flat = header;
+    for _ in 0..800 {
+        h_trie = State::execute_with(&mut trie, || sim::next_block(&h_trie));
+        State::commit(&mut trie);
+        h_flat = flat.execute_with(|| sim::next_block(&h_flat));
+        flat.commit();
+    }
+    assert_eq!(h_trie.number, h_flat.number);
+    let (a, b) = (pallet_storage(&mut trie), pallet_storage(&mut flat));
+    assert_eq!(a.len(), b.len());
+    for (k, v) in &a {
+        assert_eq!(b.get(k), Some(v), "key {}", sp_core::hexdisplay::HexDisplay::from(k));
+    }
+}
+
+#[test]
+fn flat_iteration_skips_deleted_keys() {
+    let mut map = BTreeMap::new();
+    for k in [b"a1".to_vec(), b"a2".to_vec(), b"a3".to_vec(), b"b1".to_vec()] {
+        map.insert(k, vec![1]);
+    }
+    let mut ext = FlatExt::new(std::sync::Arc::new(map));
+    ext.execute_with(|| {
+        sp_io::storage::clear(b"a2");
+        sp_io::storage::set(b"a25", &[2]);
+    });
+    ext.commit();
+    let keys = ext.execute_with(|| {
+        let mut out = vec![];
+        let mut k = b"a".to_vec();
+        while let Some(n) = sp_io::storage::next_key(&k) {
+            out.push(n.clone());
+            k = n;
+        }
+        out
+    });
+    assert_eq!(keys, vec![b"a1".to_vec(), b"a25".to_vec(), b"a3".to_vec(), b"b1".to_vec()]);
+    ext.execute_with(|| {
+        let _ = sp_io::storage::clear_prefix(b"a", None);
+        assert_eq!(sp_io::storage::next_key(b""), Some(b"b1".to_vec()));
+    });
+}
+
+#[test]
+fn compiled_metadata_hash_matches_runtime() {
+    crate::metadata_hash::check().expect("RUNTIME_METADATA_HASH up to date");
+}
+
+#[test]
+fn json_has_the_python_backend_layout() {
+    let (mut ext, header, _) = small_chain();
+    let snap = ext.execute_with(metrics::collect);
+    let meta = report::Meta { block_hash: format!("{:?}", header.hash()), spec_version: 1 };
+    let doc = report::dtaostats_json(&snap, None, &meta);
+    let top: Vec<&str> = doc.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(&top[..2], ["time", "block"]);
+    assert_eq!(top.last(), Some(&"meta"));
+    let sn = doc.as_object().unwrap().iter().find(|(k, _)| k.starts_with("sn")).unwrap().1;
+    let keys: Vec<&str> = sn.as_object().unwrap().keys().map(String::as_str).collect();
+    // The Python backend's per-subnet keys, in its order.
+    let expected = "price trading_price low_price tao_in alpha_in alpha_out alpha_held alpha_burned \
+        alpha_ratio tao_locked tao_dereg_excess liq_price root_prop yield_4wpct burnpct registered_at \
+        moving_price eq_price balancer_weight_tao alpha_protocol alpha_staked alpha_pending \
+        alpha_burned_counter tao_emission tao_in_emission alpha_in_emission chain_buy_tao \
+        alpha_emission burn_share recycle_share owner_share validator_share miner_share gamma_share \
+        gamma_targets root_share miner_burn dividend_stake validator_take yield_per_day \
+        yield_per_week yield_per_4week yield_per_year price_drop_one_day price_drop_one_week \
+        price_drop_four_weeks net_yield_per_4week est_yield_per_4week \
+        price_drop_four_weeks_no_root_sell net_yield_per_4week_no_root_sell emitting immune \
+        immune_days_left dereg_rank dereg_unfavorable owner_lock_refund age_days takeover_possible \
+        takeover_alpha takeover_tao owner";
+    assert_eq!(keys, expected.split_whitespace().collect::<Vec<_>>());
+    let csv = report::dtaostats_csv(&doc);
+    let mut lines = csv.lines();
+    assert!(lines.next().unwrap().starts_with("sn,registered_at,price,low_price,low_price/price%"));
+    assert_eq!(lines.count(), snap.subnets.len());
+}
+
+#[test]
+fn scrape_plan_covers_storage_values() {
+    let (prefixes, keys) = crate::chain::scrape_plan();
+    let infos = AllPalletsWithSystem::storage_info();
+    let timestamp = infos.iter().find(|i| i.storage_name == b"Now").expect("Timestamp::Now");
+    assert!(keys.contains(&timestamp.prefix), "storage values are fetched as keys");
+    assert!(!prefixes.contains(&timestamp.prefix));
+    assert!(keys.contains(&b":code".to_vec()));
+}
+
+#[test]
+fn trie_state_backend_lists_every_key() {
+    let (mut ext, _, _) = small_chain();
+    let n = ext.backend.keys(Default::default()).expect("iter").count();
+    let base = flat::base_from(&mut ext).expect("flat copy");
+    assert_eq!(base.len(), n);
+}

@@ -186,12 +186,21 @@ pub trait State {
     fn commit(&mut self);
 }
 
-impl State for crate::chain::Ext {
+impl State for sp_state_machine::TestExternalities<H> {
     fn execute_with<R>(&mut self, f: impl FnOnce() -> R) -> R {
-        self.inner_ext.execute_with(f)
+        sp_state_machine::TestExternalities::execute_with(self, f)
     }
     fn commit(&mut self) {
-        self.inner_ext.commit_all().expect("in-memory commit cannot fail");
+        self.commit_all().expect("in-memory commit cannot fail");
+    }
+}
+
+impl State for crate::chain::Ext {
+    fn execute_with<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        State::execute_with(&mut self.inner_ext, f)
+    }
+    fn commit(&mut self) {
+        State::commit(&mut self.inner_ext)
     }
 }
 
@@ -223,7 +232,7 @@ impl State for FlatExt {
 }
 
 /// Every key/value of a loaded trie state, as the shared base of [`FlatExt`]s.
-pub fn base_from(ext: &mut crate::chain::Ext) -> Result<Base, String> {
+pub fn base_from(ext: &mut sp_state_machine::TestExternalities<H>) -> Result<Base, String> {
     ext.commit_all()?;
     let mut map = BTreeMap::new();
     for pair in ext.backend.pairs(Default::default()).map_err(|e| e.to_string())? {

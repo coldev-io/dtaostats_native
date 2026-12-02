@@ -7,6 +7,8 @@ mod metadata_hash;
 mod metrics;
 mod report;
 mod sim;
+#[cfg(test)]
+mod tests;
 
 use std::{path::PathBuf, time::Instant};
 
