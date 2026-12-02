@@ -1,8 +1,8 @@
-//! P3 golden files: the item table and the JSON rendering, "decoded with the chain's own
-//! types". Every value is read with the pallet's typed storage getter on `Runtime`, rendered
-//! by `Render`, and can be parsed back (`from_j`) and SCALE-encoded for the round-trip check.
+//! The dump mode's item table and JSON rendering (p3-<label>-pair-<B>.json), decoded with the
+//! chain's own types. Every value is read with the pallet's typed storage getter on `Runtime`,
+//! rendered by `Render`, and can be parsed back (`from_j`) and SCALE-encoded for the roundtrip mode.
 //!
-//! Rendering rules (same as P2): integers are exact JSON integers; fixed-point values are
+//! Rendering rules: integers are exact JSON integers; fixed-point values are
 //! {"bits": N} as stored; structs are objects with their field names; vecs are arrays;
 //! unit enums are their variant name; an absent ValueQuery key carries its default and is
 //! listed under "absent"; an absent OptionQuery key is null (and also listed under "absent").
@@ -260,7 +260,7 @@ fn swap_balancer() -> Item {
     }
 }
 
-/// (a) The CORE: the 57 items both lanes carry (12 globals + 45 per-netuid maps).
+/// CORE: the 57 items rendered under globals / subnets (12 globals + 45 per-netuid maps).
 pub fn core_items() -> Vec<Item> {
     use pallet_alpha_assets as aa;
     use pallet_subtensor as st;
@@ -328,7 +328,7 @@ pub fn core_items() -> Vec<Item> {
     ]
 }
 
-/// (b) EXTRA: every other global VALUE or NetUid-keyed MAP in decls.txt that holds no account id.
+/// EXTRA: every other global VALUE or NetUid-keyed MAP in decls.txt that holds no account id.
 /// (BlockEmission is deprecated in v497 but still stored; it is read as declared.)
 #[allow(deprecated)]
 pub fn extra_items() -> Vec<Item> {

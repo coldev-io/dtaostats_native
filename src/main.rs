@@ -1,32 +1,32 @@
-//! S3 replay (coldev Lane N), parameterized: one binary, five modes: step, dump, roundtrip, run
-//! (S4a) and rawkeys (N1).
+//! Native replay of subtensor's runtime, parameterized: one binary, five modes: step, dump,
+//! roundtrip, run and rawkeys.
 //!
 //! Every output file is write-once (create-new; nothing is ever truncated). Before any seeding or
 //! stepping, each mode refuses to start (exit 2, naming the file) if one of its outputs exists.
 //!
-//! `step <seed.json> <label> <outdir> [<counter-decls.txt>]`: the S3 protocol.
+//! `step <seed.json> <label> <outdir> [<counter-decls.txt>]`: a one-block replay.
 //! Seed raw chain storage at block B
 //! into an EMPTY TestExternalities (no genesis build) plus the one harness write (Aura
 //! Authorities), step block B+1 against subtensor's REAL runtime (System::initialize with an
 //! Aura pre-runtime digest, then SubtensorModule::on_initialize; NO on_idle), read the 20
 //! counter items and freeze them as <outdir>/candidate-<label>.json (write-once). After the
-//! freeze, on_idle runs as a separate labelled extra. This mode never opens a child file.
+//! freeze, on_idle runs as a separate labelled extra. This mode never opens the B+1 recording.
 //!
-//! `dump <seed.json> <label> <outdir> <frozen-candidate.json>`: P3 golden file. The same seed
-//! and step; decodes the item set with the runtime's typed getters at B (observed) and at B+1
-//! (projected), calls the functions behind two runtime APIs, and checks that the re-stepped
-//! counters reproduce the frozen candidate.
+//! `dump <seed.json> <label> <outdir> <frozen-candidate.json>`: writes p3-<label>-pair-<B>.json.
+//! The same seed and step; decodes the item set with the runtime's typed getters at B (observed)
+//! and at B+1 (projected), calls the functions behind two runtime APIs, and checks that the
+//! re-stepped counters reproduce the frozen candidate.
 //!
 //! `roundtrip <seed.json> <p3.json> <outdir>`: parse each decoded value at B back into its
 //! chain type, SCALE-encode it, and compare with the seed's raw bytes.
 //!
-//! `run --seed <seed.json> --blocks K --commit-every N [--out <dir>] [--label <x>]` (S4a): the
+//! `run --seed <seed.json> --blocks K --commit-every N [--out <dir>] [--label <x>]` (timing): the
 //! same seed load (empty storage + raw kv + the Aura write), then K pure chain steps
 //! (System::initialize with an Aura slot digest, SubtensorModule::on_initialize, on_idle with the
 //! remaining weight, System::finalize for the next parent hash), committing the overlay every N
 //! blocks. One timing CSV row per block (write-once). Runtime log at Warn, no stderr echo.
 //!
-//! `rawkeys <seed.json> <keys.txt> <outdir> <label>` (N1): the step mode's seed and B+1 step (no
+//! `rawkeys <seed.json> <keys.txt> <outdir> <label>`: the step mode's seed and B+1 step (no
 //! on_idle), then the raw value of each key in keys.txt, frozen as <outdir>/rawkeys-<label>.json.
 //!
 //! The decls files are read from the seed's directory (decls-counters.txt, decls.txt); step's
@@ -195,7 +195,7 @@ fn open_new(path: &Path) -> fs::File {
         .unwrap_or_else(|e| panic!("{} must not exist yet (write-once): {e}", path.display()))
 }
 
-/// Write a file that must not exist yet (freeze discipline).
+/// Write a file that must not exist yet, then sync it to disk.
 fn write_new(path: &Path, bytes: &[u8]) {
     let mut f = open_new(path);
     f.write_all(bytes).expect("write");
@@ -335,7 +335,7 @@ struct CounterKey {
     key: Vec<u8>,
 }
 
-/// Keys in decls-counters.txt order, netuids in seed order: the layout seed_v2.py writes.
+/// Keys in decls-counters.txt order, netuids in seed order: tools/fixture/record_seed.py's order.
 fn counter_keys(decls: &Path, netuids: &[u16]) -> Vec<CounterKey> {
     let mut out = Vec::new();
     for line in fs::read_to_string(decls).expect("decls-counters.txt").lines() {
@@ -424,10 +424,10 @@ fn step_b1(ext: &mut TestExternalities, seed: &Seed) -> (u32, Weight, Weight, f6
     (b, init, block_weight, secs)
 }
 
-/// The candidate file: the same layout seed_v2.py writes for the child, minus wall time.
-/// From s3g2 on, "seconds" is kept OUT of the candidate (it lives in s3-step-<label>.json),
-/// so the candidate's whole-file sha depends on the state only. (s3/candidate-B1.json, made
-/// before this change, still carries "seconds": 0.1.)
+/// The candidate file: the JSON layout tools/fixture/record_seed.py writes, minus wall time.
+/// "seconds" is kept OUT of the candidate (the wall time goes to s3-step-<label>.json as
+/// candidate_wall_seconds), so the candidate's whole-file sha depends on the state only.
+/// Keys keep the counter-key order; a key with no value after the step is written as null.
 fn candidate_json(seed: &Seed, b: u32, ckeys: &[CounterKey], values: &[Option<Vec<u8>>]) -> String {
     let netuid_list = seed.netuids.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
     let mut kv_json = String::new();
@@ -683,8 +683,8 @@ fn cmd_step(seed_path: &str, label: &str, outdir: &str, decls_path: Option<&str>
         values.iter().filter(|v| v.is_some()).count()
     );
 
-    // Report-only file (pair 3 addendum 2): RootProp and its inputs at each drained netuid, at B
-    // (seed) and at B+1 (after on_initialize). Write-once; its sha12 goes in the FREEZE line.
+    // Report-only file: RootProp and its inputs at each drained netuid, at B (seed) and at B+1
+    // (after on_initialize). Write-once; its sha12 is on the REPORT line and in s3-step-<label>.json.
     let mut per = Map::new();
     for ((n, ks), post) in rkeys.iter().zip(rpost.iter()) {
         let (mut at_b, mut at_b1) = (Map::new(), Map::new());
@@ -734,7 +734,7 @@ fn cmd_step(seed_path: &str, label: &str, outdir: &str, decls_path: Option<&str>
         "candidate_sha12": cand_sha, "candidate_wall_seconds": wall_secs,
         "report_sha12": report_sha,
     });
-    // Write-once, like the candidate: the FREEZE line pins its sha12.
+    // Write-once, like the candidate; it holds the candidate and report sha12s.
     write_new(&out(format!("s3-step-{label}.json")), serde_json::to_string_pretty(&step_meta).unwrap().as_bytes());
 
     // Extra (after the freeze): on_idle, and which counter keys it changed.
@@ -1035,7 +1035,7 @@ fn cmd_roundtrip(seed_path: &str, p3_path: &str, outdir: &str) {
     });
 }
 
-// ---- mode: run (S4a timing) ----------------------------------------------------------------
+// ---- mode: run (timing) --------------------------------------------------------------------
 
 struct RunArgs {
     seed: String,

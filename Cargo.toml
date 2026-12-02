@@ -1,5 +1,5 @@
-# S3 replay, parameterized (coldev Lane N): step / dump / roundtrip / run / rawkeys modes against subtensor's REAL runtime crate.
-# Copied from s3 (same lock, same patches); adds the two runtime-API crates the runtime already builds (std).
+# Native replay, parameterized: step / dump / roundtrip / run / rawkeys modes against subtensor's REAL runtime crate.
+# Besides the runtime and its pallets, it depends on two runtime-API crates the runtime already builds (std).
 # The [patch] tables below follow subtensor's root Cargo.toml; its vendored crates come from subtensor's repo by git.
 [package]
 name = "dtaostats-native-s3"
