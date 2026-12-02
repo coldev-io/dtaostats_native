@@ -34,7 +34,8 @@ docker compose logs -f dtaostats
 * The node (official `ghcr.io/raofoundation/subtensor` image) warp-syncs in about 5
   minutes; dtaostats waits for it, fetches the full state once (3.5 M keys, ~2.5 min),
   then imports block after block and rewrites `./out/dtaostats.json` and
-  `./out/dtaostats.csv` after each one.
+  `./out/dtaostats.csv` after each one. Measured: first output 9 minutes after `up`,
+  then one update per block.
 * The first forecast is available after the first 28-day simulation (see the timings in
   DESIGN.md); until then the forecast columns are `null`. A new forecast starts as soon as
   the previous one is done; `meta.simulation_from_block` says which block it started from.
