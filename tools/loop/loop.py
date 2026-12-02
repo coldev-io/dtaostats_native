@@ -14,8 +14,10 @@ reading starts with one INFO line once it answers. Then, again and again:
      order, each at its own hash (the hash of the next one comes in each info post); further
      behind, jump to the head: one WARN line names the missed blocks, which are never read later;
   c. if the node's spec version at that hash is not the binary's, freeze: no replay, no new block
-     file; dtaostats.json is rewritten once, the last good content with meta.stale true and the
-     reason, the fix and the block since when. The loop stays up, reads the head every poll and
+     file; one ERROR line names the fix (tools/bump.sh); dtaostats.json is rewritten once, the last
+     good content with meta.stale true and the reason, the fix and the block since when. The spec
+     is decided first: a new runtime that lacks or changed a runtime API the info post asks for
+     still freezes here. The loop stays up, reads the head every poll and
      the runtime version at each new finalized head (one more call), and resumes with one INFO
      line when the node runs the compiled spec at its finalized head;
   d. read the seed at that hash and run `BIN step` on it in a fresh temp dir, inside a new network
@@ -351,12 +353,13 @@ class Loop:
         is at most CATCHUP_MAX_BLOCKS past the last one read; the last block file written, or None."""
         t0 = self.clock()
         flags, self.pending_flags = self.pending_flags, []
-        # Stop before the info post and one storage post (and the add-on post when a simulation
-        # will start) if they would pass the run cap.
-        self.rpc.ensure(2 + (1 if self._sim_will_start() else 0))
+        # Stop before the info post and one storage post if they would pass the run cap. The add-on
+        # post of a simulation start is not counted here: when it alone would pass the cap, the block
+        # file is still written, with no simulation (_sim_seed), and the run stops at the next read.
+        self.rpc.ensure(2)
         want = self.last_block + 1 if self.last_block is not None and self.stale is None else None
         info = self._tries(f"the block info at head {head[:12]}",
-                           lambda: seeder.read_info(self.rpc, head, self.decls, hash_of=want))
+                           lambda: seeder.read_info(self.rpc, head, self.decls, hash_of=want, spec=self.spec))
         if info is None:
             self.last_hash, self.prev = head, None
             return None
@@ -368,7 +371,7 @@ class Loop:
                 written = self._catch_up(first, last, info.get("next_hash"))
                 self.rpc.counters = counters  # the head's posts so far belong to the head block
                 t0 = self.clock()
-                if self.stopping.is_set() or self.refused is not None:
+                if self.stopping.is_set():  # a refusal comes out of _catch_up as an exception instead
                     return written
             else:
                 log.warning("gap: blocks %d to %d were not read (%s, more than CATCHUP_MAX_BLOCKS=%d "
@@ -391,10 +394,11 @@ class Loop:
                 if block_hash is None:
                     self.prev = None
                     continue
-            self.rpc.ensure(2 + (1 if self._sim_will_start() else 0))
+            self.rpc.ensure(2)
             ask = n + 1 if n < last else None
             info = self._tries(f"the block info of block {n}",
-                               lambda: seeder.read_info(self.rpc, block_hash, self.decls, hash_of=ask))
+                               lambda: seeder.read_info(self.rpc, block_hash, self.decls, hash_of=ask,
+                                                        spec=self.spec))
             block_hash = None if info is None else info.get("next_hash")
             if info is None:
                 self.prev = None
@@ -588,9 +592,10 @@ class Loop:
             self.sims.current = None
 
     def _freeze(self, info, counters, t0, flags):
-        """The node runs another runtime spec: no step, no new block file; dtaostats.json is rewritten
-        once, the last good content marked stale. The loop stays up and checks the runtime version
-        again at each new finalized head."""
+        """The node runs another runtime spec: no step, no new block file; one ERROR line naming the
+        fix, and dtaostats.json rewritten once, the last good content marked stale (the line says
+        when that rewrite failed). The loop stays up and checks the runtime version again at each
+        new finalized head."""
         H, theirs = info["block"], info["spec_version"]
         reason = f"the node runs runtime spec {theirs}; this build is spec {self.spec}"
         if self.stale is not None and self.stale["reason"] == reason:
@@ -616,11 +621,15 @@ class Loop:
                                         meter_total=self.meter_total, counters=counters, now=self.wall())
             try:
                 document.replace_file(self.latest, data)
+                done = "dtaostats.json marked stale"
             except OSError as e:
                 log.warning("%s could not be marked stale: %s", self.latest, e)
+                done = "dtaostats.json not rewritten (see the WARN line)"
             flags.append("stale")
-            log.warning("%s (block %d): output frozen, dtaostats.json marked stale; checking again at each new "
-                        "finalized head", reason, H)
+            api = info.get("api_errors")
+            log.error("%s (block %d): output frozen, %s%s; fix: %s; checking again at each new finalized head",
+                      reason, H, done, "" if not api else "; that runtime's API answers: " +
+                      "; ".join(f"{k}: {v}" for k, v in sorted(api.items())), STALE_FIX)
         self.stale = {"reason": reason, "since": since}
         total = self.clock() - t0
         log.info("block=%d rows=0 calls=%d MB=%.3f s=%.3f read_s=%.3f compute_s=0.000 sim_age=- meter=- flags=%s",

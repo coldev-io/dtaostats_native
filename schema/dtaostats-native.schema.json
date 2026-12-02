@@ -778,7 +778,7 @@
         },
         "stale": {
           "type": "boolean",
-          "description": "True while the node runs another runtime spec than this build: the file is the last good one, frozen."
+          "description": "True when the loop has stopped writing new blocks, in each case the file being the last good one, marked once (in case (1) with no good file yet, a file with meta only), and the health check failing: (1) the node runs another runtime spec than this build (frozen; it resumes by itself once the node runs this build's spec again); (2) the node refused requests with HTTP 403 or 429 (reading stopped until the process is restarted); (3) the binary does not answer `version` (no block is read until it does). stale_reason and stale_fix say which."
         },
         "stale_fix": {
           "type": [
@@ -799,7 +799,7 @@
             "integer",
             "null"
           ],
-          "description": "The first block of the other runtime spec."
+          "description": "The first block the file does not show: in case (1) of stale, the first block of the other runtime spec; in cases (2) and (3), the block after the one the file shows."
         }
       },
       "additionalProperties": false

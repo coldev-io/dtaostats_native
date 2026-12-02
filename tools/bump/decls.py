@@ -20,8 +20,9 @@ polkadot-sdk revision moves.
 Usage: python3 -I -B decls.py --tree <subtensor source root> --out-dir <dir> <file>...
   (each file's path relative to the current directory is its path under --out-dir)
 Exit 0 when every item is unchanged or only moved within the source, 1 when an item changed,
-is gone or cannot be read (the bump stops), 2 on a usage or input error (a missing source
-directory, an items file that cannot be read): one "DECLS ERROR" line says which.
+is gone or cannot be read (the bump stops), 2 when the check cannot finish (a missing source
+directory, an items file that cannot be read, or a source shape the parser does not know): one
+"DECLS ERROR" line says which. Exit 2 is not a result: the declarations were not checked.
 """
 import argparse
 import hashlib
@@ -300,8 +301,9 @@ def main(argv=None):
     except (OSError, UnicodeDecodeError) as e:
         print(f"DECLS ERROR cannot read an input: {type(e).__name__}: {e}")
         return 2
-    except Exception as e:  # an input of an unexpected shape is an input error, not a changed item
-        print(f"DECLS ERROR the check did not finish: {type(e).__name__}: {e}")
+    except Exception as e:  # the parser met a source or items line it does not know: no result
+        print(f"DECLS ERROR the parser could not read the sources or an items file (a shape it does "
+              f"not know?): {type(e).__name__}: {e}")
         return 2
 
 

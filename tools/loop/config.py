@@ -23,7 +23,9 @@ Every setting has a default below and can be changed by an environment variable 
   CATCHUP_MAX_BLOCKS   when the new finalized head is at most this many blocks past the last block
                        read, every block in between is read and written, in order, each at its own
                        hash; further behind, the loop jumps to the head with one WARN line naming the
-                       missed blocks. Default 100; 0 = always jump.
+                       missed blocks. Default 100: up to 99 missed blocks, then the head. 0 and 1
+                       act the same: a missed block always means a jump (the next block is never a
+                       catch-up).
   BATCH_REQUESTS       JSON-RPC requests in one HTTP post at most. Default 32.
   LOG_LEVEL            DEBUG, INFO, WARN or ERROR. Default INFO: one line per block plus warnings.
   MAX_BLOCKS           exit cleanly after writing this many block files. Default 0 = no limit.

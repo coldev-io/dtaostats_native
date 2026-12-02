@@ -54,6 +54,20 @@ def _strict_json(path):
         return _strict_bytes(f.read())
 
 
+def _wait_group(proc, end):
+    """Wait until the process group led by proc is empty, or until the monotonic time `end`."""
+    try:
+        proc.wait(timeout=max(0.0, end - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return
+    while time.monotonic() < end:
+        try:
+            os.killpg(proc.pid, 0)
+        except OSError:
+            return
+        time.sleep(0.05)
+
+
 def _number_or_null(x):
     return x is None or (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x))
 
@@ -271,20 +285,24 @@ class SimRunner:
 
     def stop(self):
         """End a running simulation (at loop exit, or past its time limit) and remove its seed copy:
-        SIGTERM to its whole process group, SIGKILL after STOP_GRACE_SECONDS."""
+        SIGTERM to its whole process group; then, once the group is empty or STOP_GRACE_SECONDS have
+        passed, SIGKILL to whatever is left of the group, even when the first process has exited (a
+        child that ignores SIGTERM does not outlive the run)."""
         if self.proc is None:
             return
         proc = self.proc
-        for sig, grace in ((signal.SIGTERM, STOP_GRACE_SECONDS), (signal.SIGKILL, None)):
+        end = time.monotonic() + STOP_GRACE_SECONDS
+        for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
                 os.killpg(proc.pid, sig)  # the run has its own session, so its group id is its pid
             except OSError:
-                break  # already gone
-            try:
-                proc.wait(timeout=grace)
-                break
-            except subprocess.TimeoutExpired:
-                continue
+                break  # no process is left in the group
+            if sig == signal.SIGTERM:
+                _wait_group(proc, end)
+        try:
+            proc.wait(timeout=STOP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
         shutil.rmtree(self.run["dir"], ignore_errors=True)
         self.proc = self.run = None
 
