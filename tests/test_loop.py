@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 from unittest import mock
 
-TESTS =os.path.dirname(os.path.abspath(__file__))
+TESTS = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(TESTS)
 LOOP_DIR = os.path.join(REPO, "tools", "loop")
 for _p in (LOOP_DIR, os.path.join(REPO, "tools", "verify")):
