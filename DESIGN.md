@@ -113,6 +113,39 @@ share of the hotkeys that earned dividends at the last epoch (`TotalHotkeyAlpha 
 TotalHotkeySharesV2`). This includes compounding, validator takes, child/parent splits
 and anything else the epoch does.
 
+#### Publishing: horizons as they complete, overlapping runs
+
+A 28-day run takes hours (Timings), however fast a block gets: it is 201,600 blocks of
+the chain's own work, one after the other. Two things keep the columns fresh anyway:
+
+* **Each horizon is published when it is ready.** The three scenario threads report
+  every checkpoint (1, 7, 28 days); once all three have passed one, its columns are
+  written. The 1-day columns appear ~8 minutes after a run starts, the 1-week columns
+  after ~51 minutes, the 4-week ones after ~3 hours. `meta.forecast_from_block` gives, per horizon, the block it was
+  simulated from (`null` while pending).
+* **Runs overlap.** `serve` starts a new run every `DTAOSTATS_FORECAST_EVERY` minutes
+  (60) from the newest imported state, up to `DTAOSTATS_FORECAST_JOBS` (4) at a time. Each
+  run takes 3 cores. With 3-4 runs in flight every horizon, the 4-week one
+  included, is replaced hourly; each value is then at most one run old.
+  `meta.forecast_running_from_blocks` lists the runs in flight. A horizon is never
+  replaced by one simulated from an older state.
+
+The published forecast is saved next to the state cache and reloaded on restart if
+less than a day old. So a restart shows the previous forecast at once, not hours of
+`null`. RPC errors (node restarted, connection lost) are retried with a backoff of 2 s
+to 60 s; the forecast runs, which work on their own copy of the state, carry on.
+
+Tested with `serve --days 1 --forecast-every 4 --forecast-jobs 2` against a lite node:
+first output 2 min 20 s after start (full state fetch), the 1-day horizon of the first
+run published after 482 s and then every ~4 minutes from newer states; after a
+restart, current metrics and the saved forecast were written within 14 s; with the node
+stopped for 45 s, `serve` retried, resumed importing, and the run in flight published
+its horizon on time.
+
+Shared prefixes were considered: the scenarios diverge at the first root sale
+(block 10) and the first miner sale (first epoch), so sharing their common start
+would save under 0.2 % of a run.
+
 #### Flat state backend
 
 Profiling the simulation on `TestExternalities` (trie backend) showed half the time in
