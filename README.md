@@ -30,7 +30,9 @@ In the first two minutes you see:
 @LOG_LINES@
 ```
 
-- `docker compose ps` shows the service `healthy` (5 s after the start in the stand-in run).
+- `docker compose ps` shows the service `healthy` (5 s after the start in the stand-in run);
+- the forecast cells stay null ("not reached yet") until the forecast gets there: about 3.5 min for
+  one day ahead and 32 min for one week (see Resources).
 
 The files are in the Docker volume `coldev-p3_data`, mounted at `/data` in the container.
 `dtaostats.json` is the latest block, and `blocks/dtaostats-<block>.json` keeps the last 7,200
@@ -44,6 +46,7 @@ blocks. Each file is written whole under a temporary name, then renamed into pla
   state. On two recorded block pairs from the main network, the replay reproduced the chain's 13
   counters (emissions, pending payouts, the emission gate bar, moving price and root proportion)
   bit for bit, on all 128 subnets that receive emissions. `tests/run.sh <binary>` checks both pairs.
+  Both are ordinary blocks with no epoch payout; the live meter covers the rest.
 - **Every live block.** The loop compares what it predicted at block H with what the chain recorded
   at H+1. The result is in `meta.native_meter`, running totals in `meta.native_meter_total`, and
   the log line shows `meter=<subnets equal>/<subnets>`. @METER_RESULT@
@@ -55,18 +58,13 @@ The forecast (`sim`) is a model, not a measurement, and no backtest has checked 
 
 ## What is in the file
 
-Each subnet is one row, `sn<netuid>`:
-
-- the 15 original keys, first, in the order of today's file;
-- `observed`: the pool and subnet at block H. Raw rao amounts and fixed-point bits are decimal
-  strings;
-- `next`: the counters after the next block's start, including any epoch payout in it;
-- `sim.none.<horizon>`: the forecast at each horizon, a block count written as text (`7200`,
-  `50400` and `201600` by default), with `alpha_yield_pct` and `price_drop_pct`. A cell is null,
-  with a `reason`, until the forecast reaches it;
-- `drain_note`, only on subnets where it applies (see "Why our numbers differ").
-
-`meta` gives the forecast's base block (`sim_block`) and age (`sim_age_blocks`) and the stale fields.
+Each subnet is one row, `sn<netuid>`: first the 15 original keys, in the order of today's file;
+then `observed`, the pool and subnet at block H (raw rao amounts and fixed-point bits as decimal
+strings); `next`, the counters after the next block's start, including any epoch payout in it;
+`sim.none.<horizon>`, the forecast's `alpha_yield_pct` and `price_drop_pct` at each horizon (a block
+count written as text: `7200`, `50400`, `201600` by default), null with a `reason` until reached;
+and `drain_note` where it applies. `meta` gives the forecast's base block (`sim_block`), its age
+(`sim_age_blocks`) and the stale fields.
 
 ## Settings
 
@@ -95,9 +93,8 @@ same line repeats until the value is fixed.
 | `MAX_BLOCKS` | `0` | Stop after this many block files; 0 = no limit. |
 | `MAX_CALLS` | `0` | A cap on the HTTP posts of the whole run; the loop stops before passing it. 0 = no limit. |
 
-Run by hand (`python3 tools/loop/loop.py`), the options `--max-blocks`, `--max-calls` and `--no-sim`
-win over the environment. `CARGO_JOBS`, set in the shell, limits the parallel compile jobs of the
-build.
+Run by hand (`python3 tools/loop/loop.py`), `--max-blocks`, `--max-calls` and `--no-sim` win over
+the environment. `CARGO_JOBS`, set in the shell, limits the parallel compile jobs of the build.
 
 @CHOICES_ON_MAIN@
 
@@ -143,15 +140,28 @@ no new privileges; the loop writes only to `/data`.
 
 ## Why our numbers differ
 
+For the 15 original keys at the default settings, the Python program's README section "Why our
+numbers differ" applies. For the native keys:
+
 | Key | How to read the native value |
 |---|---|
 | `next` | Balances after the next block's start hook, including any epoch payout. A pending balance can shrink on a block that also accrues new emissions. |
-| `sim.none.<horizon>.alpha_yield_pct` | Validator alpha drained during the horizon, as a percentage of the opening staked alpha base. The site's four-week alpha yield is 28 times its opening day rate; the native four-week value follows the simulated epochs. @YIELD_PROOF@ |
-| `sim.none.<horizon>.price_drop_pct` | The fall of the pool's spot price, in percent. The site's price drops and its net four-week yield assume that all newly credited root alpha is sold at each epoch, an upper bound on sales. The native forecast assumes nobody sells, so expect a smaller drop. Protocol buys and gamma conversions can still move the price. @PRICE_PROOF@ |
+| `sim.none.<horizon>.alpha_yield_pct` | Validator alpha drained during the horizon, as a percentage of the opening staked alpha base. The site's four-week alpha yield is 28 times its opening day rate; the native four-week value follows the simulated epochs. |
+| `sim.none.<horizon>.price_drop_pct` | The fall of the pool's spot price, in percent. The site's price drops and its net four-week yield assume that all newly credited root alpha is sold at each epoch, an upper bound on sales. The native forecast assumes nobody sells, so expect a smaller drop. Protocol buys and gamma conversions can still move the price. |
 | `drain_note` | Marks the subnets where, under null consensus with no UID holding stake, the drain goes to miners. This matters when a drained balance is read as validator yield. |
 
-For the 15 original keys at the default settings, the Python program's README section "Why our
-numbers differ" applies.
+A worked example, from a saved 720-block forecast that starts at block 9,631,888, for subnet 17:
+
+- `alpha_yield_pct`: the opening staked base is 2,323,145,544,962,832 rao (`SubnetAlphaOut`
+  2,956,684,214,504,077 less protocol alpha, burned alpha and the five pending amounts; this
+  subnet owes no unconverted gamma). Two
+  validator drains in the 720 blocks total 256,177,146,779 rao, and 100 x 256,177,146,779 /
+  2,323,145,544,962,832 = 0.011027 %, the value in `sim.none.720.alpha_yield_pct`.
+- `price_drop_pct`: the pool's spot price (its TAO and alpha reserves, weighted by the pool's weight,
+  close to 0.5) goes from 0.0057136275 to 0.0057143148 TAO per alpha, so 100 x (1 - 0.0057143148 /
+  0.0057136275) = -0.0120 %, the value in `sim.none.720.price_drop_pct`. A negative drop is a rise.
+
+This checks the arithmetic of the published numbers, not the model behind them.
 
 ## Moving to a new subtensor release
 
@@ -181,8 +191,8 @@ The first problem stops it with one line, `BUMP STOP at step <x>: <what to check
 Every stop, Ctrl-C and TERM included, first puts `Cargo.toml` and `Cargo.lock` back byte for byte,
 so a failed bump leaves the repository as it was. Run at the current pin, it changed nothing: both
 Cargo files, the 6 declaration files and the binary came out byte-equal (64 s with a warm cache).
-Started in the background with `&` from a script, it ignores Ctrl-C (the shell starts it with SIGINT
-ignored); stop it with TERM or HUP.
+Started with `&` from a script (a shell that is not interactive), it inherits SIGINT ignored, so an
+interrupt does not stop it; TERM and HUP do.
 
 ## Logs, and when something goes wrong
 
