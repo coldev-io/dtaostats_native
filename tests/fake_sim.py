@@ -8,12 +8,23 @@ Environment:
   FAKE_SIM_LOG      a file to append "start <pid> <time>" and "end <pid> <time>" lines to
   FAKE_SIM_PARTIAL  "1" = first write a result with only the first horizon reached, then the full one
   FAKE_SIM_YIELD    the alpha_yield_pct value of every row (default 1.5)
+  FAKE_SIM_CHILD    a file path: first start a child process (in this process group) that writes its
+                    pid there and sleeps 600 s; FAKE_SIM_CHILD_IGNORE_TERM=1 makes it ignore SIGTERM
 """
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
+
+CHILD = 'echo $$ > "$FAKE_SIM_CHILD.tmp" && mv "$FAKE_SIM_CHILD.tmp" "$FAKE_SIM_CHILD"; exec sleep 600'
+
+
+def start_child():
+    if os.environ.get("FAKE_SIM_CHILD"):
+        script = ('trap "" TERM; ' if os.environ.get("FAKE_SIM_CHILD_IGNORE_TERM") == "1" else "") + CHILD
+        subprocess.Popen(["sh", "-c", script], stdin=subprocess.DEVNULL)
 
 
 def log(what):
@@ -49,6 +60,7 @@ def main():
         ap.add_argument(name, required=True)
     args = ap.parse_args()
     log("start")
+    start_child()
     with open(args.seed) as f:
         seed = json.load(f)
     horizons = [int(h) for h in args.horizons.split(",")]

@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -1085,6 +1086,27 @@ class SimResultFile(unittest.TestCase):
         self.assertEqual((runner.current["sim_block"], runner.current["horizons_reached"]), (5, [10, 20]))
         self.assertIsNone(runner._partial())  # unchanged: not carried again
 
+    def test_a_result_that_grows_between_the_read_and_the_stat_is_read_again(self):
+        runner, path = self.runner()
+        whole = json.dumps({"meta": {"sim_block": 5, "horizons_reached": [10, 20]}, "subnets": {"1": {"none": {
+            h: {"alpha_yield_pct": 1.0, "price_drop_pct": 0.5} for h in ("10", "20")}}}}).encode()
+        with open(path, "wb") as f:
+            f.write(whole[:40])
+        stamp = os.stat(path).st_mtime_ns
+        real_fstat = os.fstat
+
+        def grow_then_fstat(fd):  # the writer adds the rest after the read, within the same clock tick
+            with open(path, "ab") as f:
+                f.write(whole[40:])
+            os.utime(path, ns=(stamp, stamp))
+            return real_fstat(fd)
+
+        with mock.patch.object(simrunner.os, "fstat", grow_then_fstat):
+            self.assertIsNone(runner._partial())  # the 40 bytes read do not parse
+        self.assertEqual(os.stat(path).st_size, len(whole))
+        self.assertEqual(runner._partial(), "updated")  # the size read (40) is kept, so the whole file is read
+        self.assertEqual(runner.current["sim_block"], 5)
+
     def test_a_result_whose_sim_block_is_not_a_block_number_is_refused(self):
         by_h = {h: {"alpha_yield_pct": 1.0, "price_drop_pct": 0.5} for h in ("10", "20")}
         for bad in (True, False, -1, 1.5, "5", None):
@@ -1433,6 +1455,32 @@ def wait_for(cond, seconds=20.0):
     return False
 
 
+def pid_alive(pid):
+    """True while the process exists and is not a zombie."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def child_pid(test, path):
+    """The pid the fake simulation's child wrote to path; a child still up after the test is killed."""
+    test.assertTrue(wait_for(lambda: os.path.exists(path)))
+    with open(path) as f:
+        pid = int(f.read())
+
+    def cleanup():
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                if pid_alive(pid) and f.read().startswith(b"sleep"):
+                    os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    test.addCleanup(cleanup)
+    return pid
+
+
 def sim_intervals(path):
     """[(start, end)] of the fake simulation processes, from its log."""
     starts, out = {}, []
@@ -1534,7 +1582,8 @@ class Simulation(unittest.TestCase):
     def test_a_simulation_past_its_time_limit_is_stopped_and_counts_as_failed(self):
         log_path = os.path.join(tempfile.mkdtemp(prefix="sim-log-"), "sim.log")
         self.addCleanup(shutil.rmtree, os.path.dirname(log_path), True)
-        set_env(self, FAKE_SIM_LOG=log_path, FAKE_SIM_SLEEP="60")
+        child_path = os.path.join(os.path.dirname(log_path), "child.pid")
+        set_env(self, FAKE_SIM_LOG=log_path, FAKE_SIM_SLEEP="60", FAKE_SIM_CHILD=child_path)
         h = self.harness(SIM_MAX_SECONDS="100")
         now = [1000.0]
         h.loop.sims.clock = lambda: now[0]
@@ -1543,15 +1592,18 @@ class Simulation(unittest.TestCase):
         proc = h.loop.sims.proc
         self.assertIsNotNone(proc)
         self.assertTrue(wait_for(lambda: os.path.exists(log_path)))  # the simulation process is up
+        child = child_pid(self, child_path)  # and so is the child it started, in its process group
         now[0] += 100.0
         self.assertIsNone(h.loop.sims.poll())  # at the limit: still running
         self.assertIsNone(proc.poll())
+        self.assertTrue(pid_alive(child))
         now[0] += 1.0
         t = time.monotonic()
         self.assertEqual(h.loop.sims.poll(), "failed")
         self.assertLess(time.monotonic() - t, 10)
         self.assertIsNotNone(proc.poll())  # ended by the stop signal
         self.assertLess(proc.returncode, 0)
+        self.assertTrue(wait_for(lambda: not pid_alive(child), 5))  # the whole group was stopped
         warns = h.capture.lines("WARN", "was stopped after")
         self.assertEqual(len(warns), 1)
         self.assertIn(f"the simulation from block {B} was stopped after 101 s (SIM_MAX_SECONDS=100)", warns[0])
@@ -1562,6 +1614,33 @@ class Simulation(unittest.TestCase):
             self.assertEqual([ln.split()[0] for ln in f], ["start"])
         self.assertIsNotNone(h.at(1))
         self.assertEqual(h.latest()["meta"]["calls"], 3)  # inside the wait: no new start
+
+    def test_a_child_that_ignores_sigterm_gets_sigkill_after_the_grace_period(self):
+        child_path = os.path.join(tempfile.mkdtemp(prefix="sim-child-"), "child.pid")
+        self.addCleanup(shutil.rmtree, os.path.dirname(child_path), True)
+        set_env(self, FAKE_SIM_SLEEP="60", FAKE_SIM_CHILD=child_path, FAKE_SIM_CHILD_IGNORE_TERM="1")
+        h = self.harness()
+        h.at(0)
+        proc = h.loop.sims.proc
+        child = child_pid(self, child_path)
+        with mock.patch.object(simrunner, "STOP_GRACE_SECONDS", 1.0):
+            t = time.monotonic()
+            h.loop.sims.stop()
+            took = time.monotonic() - t
+        self.assertEqual(proc.returncode, -signal.SIGTERM)  # the first process ends on SIGTERM at once
+        self.assertTrue(wait_for(lambda: not pid_alive(child), 5))  # its child, deaf to SIGTERM, gets SIGKILL
+        self.assertGreaterEqual(took, 0.9)  # after the grace period, though the first process was gone
+        self.assertLess(took, 5)
+        self.assertIsNone(h.loop.sims.proc)
+
+    def test_the_wait_after_failures_doubles_up_to_one_hour(self):
+        out = tempfile.mkdtemp(prefix="sim-test-")
+        self.addCleanup(shutil.rmtree, out, True)
+        now = [0.0]
+        runner = simrunner.SimRunner(config.load({"OUT_DIR": out, "SIM_CMD": "simulate"}), [], seeder.DECLS,
+                                     loop.log, clock=lambda: now[0])
+        self.assertEqual([runner._failed() for _ in range(9)], [60, 120, 240, 480, 960, 1920, 3600, 3600, 3600])
+        self.assertEqual(runner.retry_at, 3600)
 
     def test_a_result_rewritten_as_horizons_are_reached_is_carried_each_time(self):
         set_env(self, FAKE_SIM_PARTIAL="1", FAKE_SIM_SLEEP="1.0")
