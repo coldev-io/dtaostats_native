@@ -7,10 +7,9 @@ use std::collections::BTreeMap;
 
 use node_subtensor_runtime::Runtime;
 use pallet_subtensor::{
-    MinerBurned, NetworkImmunityPeriod, NetworkRegisteredAt, PendingGammaEmission, PendingOwnerCut,
-    PendingRootAlphaDivs, PendingServerEmission, PendingValidatorEmission, RootProp, SubnetAlphaIn, SubnetAlphaOut,
-    SubnetIdentitiesV3, SubnetMovingPrice, SubnetProtocolAlpha, SubnetTAO, TaoInRefundDeploymentBlock,
-    UnconvertedGammaEmission,
+    MinerBurned, NetworkImmunityPeriod, NetworkRegisteredAt, RootProp, SubnetAlphaIn, SubnetAlphaOut,
+    SubnetGammaEmission, SubnetIdentitiesV3, SubnetMovingPrice, SubnetProtocolAlpha, SubnetTAO,
+    TaoInRefundDeploymentBlock,
 };
 use serde_json::{Value as Json, json};
 use subtensor_runtime_common::{NetUid, Token};
@@ -59,6 +58,8 @@ struct Now {
     low_price: f64,
     /// Balancer weight of the TAO side (0.5 = constant product).
     quote_weight: f64,
+    /// Share of the α emission given to other subnets as gamma (0-1).
+    gamma_share: f64,
 }
 
 impl Now {
@@ -73,12 +74,8 @@ fn subnet_name(n: NetUid) -> Option<String> {
 }
 
 fn read_now(n: NetUid) -> Now {
-    let pending = PendingServerEmission::<Runtime>::get(n).to_u64()
-        + PendingValidatorEmission::<Runtime>::get(n).to_u64()
-        + PendingRootAlphaDivs::<Runtime>::get(n).to_u64()
-        + PendingOwnerCut::<Runtime>::get(n).to_u64()
-        + PendingGammaEmission::<Runtime>::get(n).to_u64()
-        + UnconvertedGammaEmission::<Runtime>::iter_prefix_values(n).map(|a| a.to_u64()).sum::<u64>();
+    let pending = sim::pending_alpha(n);
+    let gamma: u64 = SubnetGammaEmission::<Runtime>::get(n).iter().map(|(_, share)| *share).sum();
     let mut now = Now {
         netuid: u16::from(n),
         name: subnet_name(n),
@@ -97,6 +94,7 @@ fn read_now(n: NetUid) -> Now {
         low_price: 0.0,
         quote_weight: pallet_subtensor_swap::SwapBalancer::<Runtime>::get(n).get_quote_weight().deconstruct() as f64
             / 1e18,
+        gamma_share: gamma as f64 / u64::MAX as f64,
     };
     let free = (now.held() - now.alpha_protocol).max(0.0);
     let (locked, low) = pool_after_sale(n, free);
@@ -301,6 +299,7 @@ pub fn build(
                 + first.excess_tao.get(&id).copied().unwrap_or(0)) as f64 / RAO,
             "chain_buy": first.excess_tao.get(&id).copied().unwrap_or(0) as f64 / RAO,
             "alpha_emission": first.alpha_out_emission.get(&id).copied().unwrap_or(0) as f64 / RAO,
+            "gamma_share": r.gamma_share,
             "yield": yields,
             "price_drop": drops,
             "net_yield_4w": pct(combine(d28)),

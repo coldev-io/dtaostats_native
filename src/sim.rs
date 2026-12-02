@@ -15,9 +15,9 @@ use frame_support::storage::{StoragePrefixedMap, TransactionOutcome, with_transa
 use node_subtensor_runtime::Runtime;
 use pallet_subtensor::{
     AlphaDividendsPerSubnet, AlphaV2, EmissionGateBar, EmissionIndex, LastEpochBlock, MaxEpochsPerBlock, MinerBurned,
-    PendingBasketDeposits, PendingOwnerCut, PendingRootAlphaDivs, PendingServerEmission, PendingValidatorEmission,
-    SubnetAlphaInEmission, SubnetAlphaOutEmission, SubnetExcessTao, SubnetMovingPrice, SubnetTAO, SubnetTaoInEmission,
-    TotalHotkeyAlphaLastEpoch,
+    PendingBasketDeposits, PendingGammaEmission, PendingOwnerCut, PendingRootAlphaDivs, PendingServerEmission,
+    PendingValidatorEmission, SubnetAlphaInEmission, SubnetAlphaOut, SubnetAlphaOutEmission, SubnetExcessTao,
+    SubnetMovingPrice, SubnetProtocolAlpha, SubnetTAO, SubnetTaoInEmission, UnconvertedGammaEmission,
 };
 use sp_runtime::{AccountId32, DispatchError};
 use subtensor_runtime_common::{AlphaBalance, NetUid, TaoBalance, Token};
@@ -148,18 +148,32 @@ fn sample(growth: &BTreeMap<u16, f64>) -> BTreeMap<u16, SubnetSample> {
         .collect()
 }
 
-/// Nominator yield of the epoch that just ran on `netuid`: alpha dividends
-/// credited to nominators over the stake they were credited on.
+/// α inside α out that nobody holds yet: epoch pots and the gamma backlog.
+pub fn pending_alpha(netuid: NetUid) -> u64 {
+    PendingServerEmission::<Runtime>::get(netuid).to_u64()
+        + PendingValidatorEmission::<Runtime>::get(netuid).to_u64()
+        + PendingRootAlphaDivs::<Runtime>::get(netuid).to_u64()
+        + PendingOwnerCut::<Runtime>::get(netuid).to_u64()
+        + PendingGammaEmission::<Runtime>::get(netuid).to_u64()
+        + UnconvertedGammaEmission::<Runtime>::iter_prefix_values(netuid).map(|a| a.to_u64()).sum::<u64>()
+}
+
+/// α held by someone: α out minus burned α and what is still pending.
+pub fn held_alpha(netuid: NetUid) -> u64 {
+    SubnetAlphaOut::<Runtime>::get(netuid)
+        .to_u64()
+        .saturating_sub(pallet_alpha_assets::AlphaBurned::<Runtime>::get(netuid).to_u64())
+        .saturating_sub(pending_alpha(netuid))
+}
+
+/// Growth of one staked α in the epoch that just ran on `netuid`: the alpha
+/// dividends it paid (before validator take) shared over all held α except
+/// the protocol's - the definition the Python backend and the old site use.
 fn epoch_growth(netuid: NetUid) -> f64 {
-    let mut dividends = 0u128;
-    let mut stake = 0u128;
-    for (hotkey, divs) in AlphaDividendsPerSubnet::<Runtime>::iter_prefix(netuid) {
-        let total = TotalHotkeyAlphaLastEpoch::<Runtime>::get(&hotkey, netuid).to_u64() as u128;
-        let divs = divs.to_u64() as u128;
-        dividends += divs;
-        stake += total.saturating_sub(divs);
-    }
-    if stake == 0 { 0.0 } else { (dividends as f64 / stake as f64).ln_1p() }
+    let dividends: u128 =
+        AlphaDividendsPerSubnet::<Runtime>::iter_prefix_values(netuid).map(|d| d.to_u64() as u128).sum();
+    let staked = held_alpha(netuid).saturating_sub(SubnetProtocolAlpha::<Runtime>::get(netuid).to_u64());
+    if staked == 0 { 0.0 } else { (dividends as f64 / staked as f64).ln_1p() }
 }
 
 /// Holders sell this block's miner incentive (the part the owner does not
