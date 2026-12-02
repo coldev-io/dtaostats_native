@@ -13,6 +13,9 @@ Exceptions, each with its reason, and nothing broader:
     default of its --network option names a network, not an address. That one exact line, once,
     is left out of the name check; URLs are still checked on it, and the rest of the file is
     checked in full.
+  - LOOPBACK_DEFAULT: tools/loop/config.py holds the block loop's default node URL, the local node
+    on loopback. That exact URL, once, in that one file, is the only node address allowed. A second
+    copy, another port, host or scheme, or the same URL in any other file is a finding.
 The self-tests build a temp git repo with planted addresses and show that the check fails on
 each one, and that the exceptions reach no further than stated.
 
@@ -39,6 +42,8 @@ NAME_RE = re.compile("|".join(re.escape(n) for n in NAMES), re.I)
 FIXTURE_DIR = "tests/fixtures/"
 SUBMIT_WORK = "submit_work.py"
 SUBMIT_WORK_LINE = '    parser.add_argument("--network", default="' + NAMES[1] + '", help="Subtensor network")'
+LOOPBACK_DEFAULT_FILE = "tools/loop/config.py"
+LOOPBACK_DEFAULT = "http" + SEP + "127.0.0.1:9944"
 
 
 def url_host(authority):
@@ -87,11 +92,15 @@ def findings_in(path, data):
         exempt = next((i for i, ln in name_lines if ln.rstrip("\r") == SUBMIT_WORK_LINE), None)
         name_lines = [(i, ln) for i, ln in name_lines if i != exempt]
     out = []
+    loopback_left = 1 if path == LOOPBACK_DEFAULT_FILE else 0
     for i, ln in enumerate(lines, 1):
         if WS_URL.search(ln):
             out.append(f"{where}:{i}: ws/wss URL")
         for m in HTTP_URL.finditer(ln):
             host = url_host(m.group(1))
+            if loopback_left and m.group(0) == LOOPBACK_DEFAULT:
+                loopback_left = 0
+                continue
             if host not in ALLOWED_HOSTS:
                 out.append(f"{where}:{i}: http(s) URL to host {host!r} (not allowed)")
     for i, ln in name_lines:
@@ -211,6 +220,21 @@ class SelfTest(unittest.TestCase):
         self.assert_check_fails(f"{SUBMIT_WORK}:2: http(s) URL")
         self.put("tools/submit_work.py", SUBMIT_WORK_LINE + "\n")
         self.assert_check_fails("tools/submit_work.py:1: the string")
+
+    def test_the_loopback_default_is_allowed_once_in_its_one_file(self):
+        line = 'DEFAULT_NODE_URL = "' + LOOPBACK_DEFAULT + '"\n'
+        self.put(LOOPBACK_DEFAULT_FILE, "# settings\n" + line)
+        check_repo(self, self.root)
+        self.put(LOOPBACK_DEFAULT_FILE, line + line)
+        self.assert_check_fails(LOOPBACK_DEFAULT_FILE + ":2: http(s) URL to host '127.0.0.1'")
+        for other in (LOOPBACK_DEFAULT + "5", LOOPBACK_DEFAULT.replace("127.0.0.1", "127.0.0.2"),
+                      LOOPBACK_DEFAULT.replace("http", "https", 1)):
+            with self.subTest(other=other):
+                self.put(LOOPBACK_DEFAULT_FILE, 'DEFAULT_NODE_URL = "' + other + '"\n')
+                self.assert_check_fails(LOOPBACK_DEFAULT_FILE + ":1: http(s) URL to host")
+        self.put(LOOPBACK_DEFAULT_FILE, line)
+        self.put("tools/loop/loop.py", line)
+        self.assert_check_fails("tools/loop/loop.py:1: http(s) URL to host '127.0.0.1'")
 
 
 if __name__ == "__main__":

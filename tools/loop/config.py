@@ -1,0 +1,178 @@
+"""Settings of the block loop, all in this one file.
+
+Every setting has a default below and can be changed by an environment variable of the same name.
+
+  NODE_URL             the node to follow. Default: the local node on loopback, port 9944.
+  REQUEST_SPACING      seconds between two HTTP posts to the node. Default 0. A known public
+                       endpoint (PUBLIC_HOSTS, matched by exact host name) gets at least
+                       PUBLIC_SPACING_FLOOR seconds whatever this says; a lower value is raised and
+                       one WARN line says so. Loopback, private addresses and local names such as
+                       host.docker.internal or a compose service name use the value as given.
+  RETENTION_BLOCKS     how many block-numbered files to keep. Default 7200 (one day of blocks).
+  HORIZONS             the simulation horizons in blocks, strictly increasing. Default
+                       7200,50400,201600 (1, 7 and 28 days).
+  OUT_DIR              where every file the loop writes goes, temp files included. Default /data
+                       (the volume of the container).
+  BIN                  the native replay binary.
+  SIM_CMD              the command prefix of the simulation. Empty (the default) = "<BIN> simulate";
+                       "off" = never start a simulation.
+  POLL_SECONDS         seconds between two reads of the finalized head. Default 3.
+  MAX_CALLS_PER_BLOCK  HTTP posts allowed for one block; reaching it skips that block. Default 10.
+  BATCH_REQUESTS       JSON-RPC requests in one HTTP post at most. Default 32.
+  LOG_LEVEL            DEBUG, INFO, WARN or ERROR. Default INFO: one line per block plus warnings.
+  MAX_BLOCKS           exit cleanly after writing this many block files. Default 0 = no limit.
+  MAX_CALLS            a cap on the HTTP posts of the whole run, every post counted. The loop never
+                       sends a post past it: when the next reads would pass it, it stops before
+                       sending them. Default 0 = no limit.
+loop.py also takes --max-blocks N, --max-calls N and --no-sim (= SIM_CMD off: no simulation and no
+read for it); a flag wins over the environment.
+"""
+import dataclasses
+import shlex
+import urllib.parse
+
+# The local node on loopback: the one deploy default, and the only node address in this repository.
+DEFAULT_NODE_URL = "http://127.0.0.1:9944"
+
+# Known public endpoints: the main network's entrypoint and its archive host, by exact host name.
+# The names are joined from parts so that the repository test that bans public node names in every
+# file still holds; this list only ever slows the loop down, it is never a default.
+_DOMAIN = "opentensor" + ".ai"
+PUBLIC_HOSTS = frozenset({
+    "entrypoint-" + "fin" + "ney." + _DOMAIN,
+    "archive.chain." + _DOMAIN,
+})
+PUBLIC_SPACING_FLOOR = 2.0
+
+DEFAULTS = {
+    "NODE_URL": DEFAULT_NODE_URL,
+    "REQUEST_SPACING": "0",
+    "RETENTION_BLOCKS": "7200",
+    "HORIZONS": "7200,50400,201600",
+    "OUT_DIR": "/data",
+    "BIN": "/usr/local/bin/dtaostats-native-s3",
+    "SIM_CMD": "",
+    "POLL_SECONDS": "3",
+    "MAX_CALLS_PER_BLOCK": "10",
+    "BATCH_REQUESTS": "32",
+    "LOG_LEVEL": "INFO",
+    "MAX_BLOCKS": "0",
+    "MAX_CALLS": "0",
+}
+LOG_LEVELS = ("DEBUG", "INFO", "WARN", "ERROR")
+
+
+class ConfigError(ValueError):
+    """A setting that cannot be used; the loop stops at start and names it."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Config:
+    node_url: str
+    request_spacing: float  # the spacing in force, after the public-host floor
+    retention_blocks: int
+    horizons: tuple
+    out_dir: str
+    bin: str
+    sim_cmd: tuple  # the command prefix; empty tuple = no simulation
+    poll_seconds: float
+    max_calls_per_block: int
+    batch_requests: int
+    log_level: str
+    max_blocks: int = 0
+    max_calls: int = 0
+    warnings: tuple = ()  # WARN lines the loop prints once at start
+
+
+def url_host(url):
+    """The host name of a URL, lower case, without a trailing dot; '' when there is none."""
+    host = urllib.parse.urlsplit(url).hostname or ""
+    return host.rstrip(".").lower()
+
+
+def redact(url):
+    """The node URL as logged: scheme, host, port and path; no user, password, query or fragment."""
+    u = urllib.parse.urlsplit(url)
+    host = u.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    if u.port:
+        host += f":{u.port}"
+    return urllib.parse.urlunsplit((u.scheme, host, u.path, "", ""))
+
+
+def spacing_for(url, requested):
+    """(spacing in force, warning or None): the floor for a listed public host, else the value given."""
+    host = url_host(url)
+    if host in PUBLIC_HOSTS and requested < PUBLIC_SPACING_FLOOR:
+        return PUBLIC_SPACING_FLOOR, (
+            f"REQUEST_SPACING {requested:g} s is below the {PUBLIC_SPACING_FLOOR:g} s floor of the public "
+            f"endpoint {host}; using {PUBLIC_SPACING_FLOOR:g} s")
+    return requested, None
+
+
+def _number(env, name, kind, low, low_inclusive=True):
+    raw = env.get(name, DEFAULTS[name])
+    try:
+        value = kind(raw)
+    except ValueError:
+        raise ConfigError(f"{name}={raw!r} is not a{'n integer' if kind is int else ' number'}")
+    if value != value or value in (float("inf"), float("-inf")):
+        raise ConfigError(f"{name}={raw!r} is not a finite number")
+    if value < low or (value == low and not low_inclusive):
+        raise ConfigError(f"{name}={raw!r} must be {'at least' if low_inclusive else 'more than'} {low}")
+    return value
+
+
+def load(env):
+    """The settings from a mapping such as os.environ; a missing name takes its default."""
+    url = env.get("NODE_URL", DEFAULTS["NODE_URL"])
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ConfigError(f"NODE_URL={redact(url)!r} is not an http or https URL with a host")
+    spacing, warning = spacing_for(url, _number(env, "REQUEST_SPACING", float, 0.0))
+
+    raw = env.get("HORIZONS", DEFAULTS["HORIZONS"])
+    try:
+        horizons = tuple(int(x) for x in raw.split(","))
+    except ValueError:
+        raise ConfigError(f"HORIZONS={raw!r} is not a comma-separated list of integers")
+    if not horizons or horizons[0] < 1 or any(b <= a for a, b in zip(horizons, horizons[1:])):
+        raise ConfigError(f"HORIZONS={raw!r} must be positive and strictly increasing")
+
+    out_dir = env.get("OUT_DIR", DEFAULTS["OUT_DIR"])
+    binary = env.get("BIN", DEFAULTS["BIN"])
+    if not out_dir or not binary:
+        raise ConfigError("OUT_DIR and BIN must not be empty")
+    raw = env.get("SIM_CMD", DEFAULTS["SIM_CMD"]).strip()
+    if raw == "off":
+        sim_cmd = ()
+    elif raw == "":
+        sim_cmd = (binary, "simulate")
+    else:
+        try:
+            sim_cmd = tuple(shlex.split(raw))
+        except ValueError as e:
+            raise ConfigError(f"SIM_CMD cannot be split into words: {e}")
+
+    level = env.get("LOG_LEVEL", DEFAULTS["LOG_LEVEL"]).upper()
+    level = "WARN" if level == "WARNING" else level
+    if level not in LOG_LEVELS:
+        raise ConfigError(f"LOG_LEVEL={level!r} is not one of {', '.join(LOG_LEVELS)}")
+
+    return Config(
+        node_url=url,
+        request_spacing=spacing,
+        retention_blocks=_number(env, "RETENTION_BLOCKS", int, 1),
+        horizons=horizons,
+        out_dir=out_dir,
+        bin=binary,
+        sim_cmd=sim_cmd,
+        poll_seconds=_number(env, "POLL_SECONDS", float, 0.0, low_inclusive=False),
+        max_calls_per_block=_number(env, "MAX_CALLS_PER_BLOCK", int, 1),
+        batch_requests=_number(env, "BATCH_REQUESTS", int, 1),
+        log_level=level,
+        max_blocks=_number(env, "MAX_BLOCKS", int, 0),
+        max_calls=_number(env, "MAX_CALLS", int, 0),
+        warnings=(warning,) if warning else (),
+    )

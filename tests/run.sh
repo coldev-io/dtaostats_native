@@ -3,6 +3,8 @@
 #   recorder         tools/fixture/run-tests.sh (the recorder tests)
 #   no-node-address  tests/test_no_node_address.py
 #   verify           tests/test_verify.py
+#   loop             tests/test_loop.py (the block loop; the tests that run the binary skip without $1)
+#   parity           tests/test_schema_parity.py (the keys of the Python program's file; as loop)
 #   golden           tests/golden.sh <binary>, only when a binary path is given as $1
 # Each suite runs under unshare -rn (a new network namespace with no route). Where the kernel
 # does not permit unshare (as inside a container), the suites run only if this network
@@ -51,6 +53,12 @@ else
 fi
 suite no-node-address "tests/test_no_node_address.py" $NONET python3 -I -B "$ROOT/tests/test_no_node_address.py"
 suite verify "tests/test_verify.py" $NONET python3 -I -B "$ROOT/tests/test_verify.py"
+LOOPBIN=""
+if [ $# -ge 1 ]; then LOOPBIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); fi
+suite loop "tests/test_loop.py" $NONET env LOOP_TEST_REAL_BIN="$LOOPBIN" \
+  python3 -I -B -m unittest discover -s "$ROOT/tests" -p test_loop.py
+suite parity "tests/test_schema_parity.py" $NONET env LOOP_TEST_REAL_BIN="$LOOPBIN" \
+  python3 -I -B -m unittest discover -s "$ROOT/tests" -p test_schema_parity.py
 if [ $# -ge 1 ]; then
   suite golden "tests/golden.sh, fixtures as tests" sh "$ROOT/tests/golden.sh" "$1"
   grep -E '^GOLDEN ' "$LOGS/golden.log" | sed 's/^/  /'

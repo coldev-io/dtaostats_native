@@ -1,0 +1,480 @@
+"""The per-block JSON: its rows and groups, its meta, and the atomic writes of its two files.
+
+Layout (keys in this order; groups and meta in a fixed order too, so the bytes are deterministic):
+  time            when the file was written (seconds since 1970, UTC)
+  block           block number H
+  sn<netuid>      one row per started non-root subnet, in ascending price (then netuid), as today:
+                    today's 15 keys first, in today's order (legacy.py);
+                    observed: the Python program's observed keys at H, in its order (legacy.py);
+                      the ones this build does not compute are null with their reason;
+                    next: the 12 per-subnet counters of H+1 from the replay, raw decimal strings;
+                    sim: <scenario>.<horizon> from the newest simulation result, when there is one
+                      and it is not stale; every row carries the same run, or no row does;
+                    drain_note: only on a subnet whose epoch consensus is Null.
+  emission_gate_bar ... totals   the Python program's top-level keys at H, in its order (top_at_h)
+  next            the global counter of H+1 from the replay: EmissionGateBar (raw bits as a string)
+  meta            how the file was made (build_meta).
+The same bytes go to blocks/dtaostats-<block>.json and to dtaostats.json.
+"""
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (_HERE, os.path.join(os.path.dirname(_HERE), "verify")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+import legacy  # noqa: E402
+import seeder  # noqa: E402
+import verify  # noqa: E402  (the decoder of the 13 counters)
+
+SUB = "SubtensorModule"
+# The row key for a Null-consensus subnet, kept in this one constant: its name may still change.
+DRAIN_NOTE_KEY = "drain_note"
+DRAIN_NOTE = "null consensus: if no UID holds stake, this drain goes to miners, not validators"
+SIM_STALE_BLOCKS = 21_600  # rows drop a simulation older than this (3 days of blocks)
+ALPHA_HELD_SOURCE = "alpha_out - AlphaAssets.AlphaBurned"
+NOT_REACHED = "not reached yet"
+METER_MISMATCHES = 5
+BLOCK_FILE = re.compile(r"dtaostats-(\d+)\.json\Z")
+LATEST = "dtaostats.json"
+BLOCKS_DIR = "blocks"
+
+# The Python program's meta keys, in its order; then the keys it adds for simulations.
+# The chain's value of a key that is absent from storage, where it is not zero.
+SWAP_BALANCER_DEFAULT = 5 * 10**17  # Swap.SwapBalancer: the default balancer, half of 10^18 parts
+FEE_RATE_DEFAULT = 33  # Swap.FeeRate: the default fee rate, in parts of 65535
+EMISSION_BAR_RANK_DEFAULT = 32  # SubtensorModule.EmissionBarRank
+FRAC64 = 1 << 64  # U64F64 fraction bits
+# The Python program's top-level keys between the rows and next, in its order.
+TOP_KEYS = ("emission_gate_bar", "emission_gate_bar_bits", "emission_bar_rank", "block_emission",
+            "block_emission_rao", "dereg_next", "totals")
+_API = ("a runtime API answer at H, not storage: it needs one more request a block, which this build "
+        "does not make ({})")
+TOP_NULL_REASONS = {
+    "block_emission": _API.format("SubnetInfoRuntimeApi_get_block_emission"),
+    "block_emission_rao": _API.format("SubnetInfoRuntimeApi_get_block_emission"),
+    "dereg_next": _API.format("SubnetInfoRuntimeApi_get_subnet_to_prune"),
+}
+META_ORDER = ("block", "hash", "time", "spec_version", "calls", "requests", "bytes_up", "bytes_down",
+              "http_seconds", "wall_seconds", "sim_s", "step", "sell_scenario", "oracle", "version", "labels",
+              "not_started", "model_pending", "rejected_lots", "alpha_held_source", "selfcheck",
+              "horizons", "sim_block", "sim_age_blocks")
+NO_SIM = "no simulation result is carried (meta.model_pending lists sim)"
+NO_REPLAY = "no replay ran for this file"
+META_NULL_REASONS = {
+    "time": "Timestamp.Now is absent at H",
+    "step": "the native simulation has no step setting",
+    "sell_scenario": "this program runs the sell scenario none only",
+    "labels": "the group labels do not fit: next here is the state of H+1 after any epoch drain",
+    "rejected_lots": "the native simulation reports no rejected claim slices",
+    "selfcheck": "no runtime self-check; the live next-block meter (native_meter) checks the replay instead",
+    "oracle": NO_SIM, "sim_block": NO_SIM, "sim_age_blocks": NO_SIM, "horizons_reached": NO_SIM,
+    "native_meter": "no meter: the block before this one was not processed just before it",
+    "native_step_s": NO_REPLAY, "native_seed_sha12": NO_REPLAY, "native_drained": NO_REPLAY,
+    "not_started": NO_REPLAY, "alpha_held_source": NO_REPLAY,
+    "stale_reason": "not stale", "stale_fix": "not stale", "stale_since": "not stale",
+}
+
+
+class BadSeed(Exception):
+    """A seed or candidate value that cannot be used; the block is skipped."""
+
+
+# ---- values at H, from the seed --------------------------------------------------------------------
+
+class SeedValues:
+    """Typed reads of a seed kv. A key the decls name is always in the kv (null = absent)."""
+
+    def __init__(self, seed):
+        self.kv = seed["kv"]
+
+    def raw(self, item, netuid, pallet=SUB, hasher="Identity"):
+        key = seeder.map_key(pallet, item, hasher, netuid)
+        if key not in self.kv:
+            raise BadSeed(f"the seed has no key for {pallet}.{item}[{netuid}]")
+        v = self.kv[key]
+        if v is None:
+            return None
+        if not isinstance(v, str) or not verify.HEX_VALUE.match(v):
+            raise BadSeed(f"{pallet}.{item}[{netuid}] is not hex")
+        return bytes.fromhex(v[2:])
+
+    def uint(self, item, netuid, size, default=0, signed=False, **kw):
+        """A little-endian integer of `size` bytes; `default` (the chain's value) when the key is absent."""
+        b = self.raw(item, netuid, **kw)
+        if b is None:
+            return default
+        if len(b) != size:
+            raise BadSeed(f"{item}[{netuid}] is {len(b)} bytes, not {size}")
+        return int.from_bytes(b, "little", signed=signed)
+
+    def flag(self, item, netuid, default=False):
+        b = self.raw(item, netuid)
+        if b is None:
+            return default
+        if b not in (b"\x00", b"\x01"):
+            raise BadSeed(f"{item}[{netuid}] is not a bool")
+        return b == b"\x01"
+
+
+def not_started(seed):
+    """Netuids with FirstEmissionBlockNumber unset AND SubtokenEnabled false: no row, as on the site."""
+    sv = SeedValues(seed)
+    return [n for n in seed["netuids"]
+            if sv.raw("FirstEmissionBlockNumber", n) is None and not sv.flag("SubtokenEnabled", n)]
+
+
+def null_consensus(seed):
+    """Netuids whose SubnetEpochConsensus at H is Null (enum index 1). An absent key is Yuma (index 0)."""
+    sv = SeedValues(seed)
+    out = []
+    for n in seed["netuids"]:
+        b = sv.raw("SubnetEpochConsensus", n)
+        if b is None or b == b"\x00":
+            continue
+        if b == b"\x01":
+            out.append(n)
+        else:
+            raise BadSeed(f"SubnetEpochConsensus[{n}] is not Yuma (0) or Null (1)")
+    return out
+
+
+def rows_at_h(seed):
+    """({netuid: row parts}, not-started netuids, {netuid: undefined outputs}) of the started non-root
+    subnets. Row parts: legacy (the 15 keys), observed, drain_note (or None)."""
+    sv = SeedValues(seed)
+    skip = set(not_started(seed))
+    nulls = set(null_consensus(seed))
+    rows, undefined = {}, {}
+    for n in seed["netuids"]:
+        if n == 0 or n in skip:
+            continue
+        swap = {"pallet": "Swap", "hasher": "Twox64Concat"}
+        raw = {
+            "tao_in": sv.uint("SubnetTAO", n, 8),
+            "alpha_in": sv.uint("SubnetAlphaIn", n, 8),
+            "alpha_out": sv.uint("SubnetAlphaOut", n, 8),
+            "alpha_burned": sv.uint("AlphaBurned", n, 8, pallet="AlphaAssets", hasher="Twox64Concat"),
+            "alpha_protocol": sv.uint("SubnetProtocolAlpha", n, 8),
+            "root_prop_bits": sv.uint("RootProp", n, 16),
+            "moving_price_bits": sv.uint("SubnetMovingPrice", n, 16, signed=True),
+            "registered_at": sv.uint("NetworkRegisteredAt", n, 8),
+            "quote": sv.uint("SwapBalancer", n, 8, default=SWAP_BALANCER_DEFAULT, **swap),
+            "fee_rate": sv.uint("FeeRate", n, 2, default=FEE_RATE_DEFAULT, **swap),
+            "emission_enabled": sv.flag("SubnetEmissionEnabled", n, default=True),
+            "participant_alpha": sv.uint("SubnetAlphaOutEmission", n, 8),
+            "pool_alpha": sv.uint("SubnetAlphaInEmission", n, 8),
+            "chain_buy_tao": sv.uint("SubnetExcessTao", n, 8),
+            "tao_reservoir": sv.uint("BalancerTaoReservoir", n, 8, **swap),
+            "alpha_reservoir": sv.uint("BalancerAlphaReservoir", n, 8, **swap),
+        }
+        values, observed, why = legacy.subnet_row(raw)
+        rows[n] = {"legacy": values, "observed": observed, "drain_note": DRAIN_NOTE if n in nulls else None}
+        if why:
+            undefined[n] = why
+    return rows, sorted(skip), undefined
+
+
+def top_at_h(seed, parts):
+    """The Python program's top-level keys at H, in its order: the stored emission gate bar and bar
+    rank, and the totals (tao_in_total over the rows; root_sell_tao_observed_rao, SubnetRootSellTao
+    summed as that program sums it: root, then every added subnet, root included when added).
+    block_emission, block_emission_rao and dereg_next are null (TOP_NULL_REASONS); so is
+    totals.root_sell_tao_per_block (meta.model_pending names it)."""
+    kv, sv = seed["kv"], SeedValues(seed)
+
+    def value(item, size, default=0):
+        key = "0x" + seeder.prefix(SUB, item).hex()
+        if key not in kv:
+            raise BadSeed(f"the seed has no key for {SUB}.{item}")
+        if kv[key] is None:
+            return default
+        b = bytes.fromhex(kv[key][2:])
+        if len(b) != size:
+            raise BadSeed(f"{item} is {len(b)} bytes, not {size}")
+        return int.from_bytes(b, "little")
+
+    bar = value("EmissionGateBar", 16)
+    added = [n for n in seed["netuids"] if sv.flag("NetworksAdded", n)]
+    root_sell = sv.uint("SubnetRootSellTao", 0, 8) + sum(sv.uint("SubnetRootSellTao", n, 8) for n in added)
+    top = {
+        "emission_gate_bar": bar / FRAC64,
+        "emission_gate_bar_bits": str(bar),
+        "emission_bar_rank": value("EmissionBarRank", 2, EMISSION_BAR_RANK_DEFAULT),
+        "block_emission": None,
+        "block_emission_rao": None,
+        "dereg_next": None,
+        "totals": {
+            "tao_in_total": sum(int(p["observed"]["tao_in_rao"]) for p in parts.values()) / legacy.RAO,
+            "root_sell_tao_observed_rao": str(root_sell),
+            "root_sell_tao_per_block": None,
+        },
+    }
+    return {k: top[k] for k in TOP_KEYS}
+
+
+def observed_null_reasons(parts, undefined):
+    """{key: reason} for every null in the rows' observed groups: the keys this port does not compute,
+    and the ratios undefined on some rows (0.0 in today's keys), with those rows and their causes."""
+    out, where = {}, {}
+    for n in sorted(parts):
+        for k, v in parts[n]["observed"].items():
+            if v is not None:
+                continue
+            if k in legacy.OBSERVED_NULL_REASONS:
+                out[k] = legacy.OBSERVED_NULL_REASONS[k]
+            else:
+                cause = undefined.get(n, {}).get("alpha_held" if k == "alpha_held_rao" else k, "undefined")
+                where.setdefault(k, []).append(f"sn{n} {cause}")
+    for k, rows in where.items():
+        out[k] = "undefined on these rows: " + "; ".join(rows)
+    return dict(sorted(out.items()))
+
+
+def undefined_text(undefined):
+    """One line naming every undefined output, by row and cause; "" when there is none."""
+    parts = []
+    for n in sorted(undefined):
+        by_cause = {}
+        for output, why in undefined[n].items():
+            by_cause.setdefault(why, []).append(output)
+        parts += [f"sn{n} {why}: {', '.join(outs)}" for why, outs in by_cause.items()]
+    return "; ".join(parts)
+
+
+# ---- the 13 counters: H+1 from the replay, and the chain's own at H+1 --------------------------------
+
+def check_candidate(cand, seed):
+    """The candidate must be the step of this seed: block H+1, parent = the seed hash, same netuids."""
+    try:
+        verify.check_header(cand, "candidate")
+    except verify.BadInput as e:
+        raise BadSeed(str(e))
+    if cand["block"] != seed["block"] + 1 or cand["parent"] != seed["hash"] or cand["netuids"] != seed["netuids"]:
+        raise BadSeed("the candidate is not the step of this seed (block, parent or netuids differ)")
+
+
+def counter_values(kv, netuids, label):
+    """({netuid: the 12 per-subnet counters}, {"EmissionGateBar": bits}) as raw decimal strings, from a
+    kv that holds them (a step candidate, or a seed). A null value is the storage default, 0."""
+    per, top = {n: {} for n in netuids}, {}
+    for item, vtype, phase in verify.GOLDEN:
+        for n in ([None] if phase == "gate" else netuids):
+            try:
+                b = verify.counter_value(kv, verify.sub_key(item, n), label, item, n, vtype)
+            except verify.BadInput as e:
+                raise BadSeed(str(e))
+            text = "0" if b is None else str(verify.decode(vtype, b)[0])
+            (top if n is None else per[n])[item] = text
+    return {n: dict(sorted(v.items())) for n, v in per.items()}, top
+
+
+def meter(predicted, predicted_top, predicted_at, chain_seed):
+    """The next-block meter: the `next` values predicted at H against the chain's values in the seed
+    of H+1, all 13 counters on every subnet both hold. A subnet is equal when its 12 counters and the
+    global EmissionGateBar all match."""
+    netuids = [n for n in sorted(predicted) if n in set(chain_seed["netuids"])]
+    chain, chain_top = counter_values(chain_seed["kv"], netuids, "seed of H+1")
+    misses = []
+    gate_ok = predicted_top["EmissionGateBar"] == chain_top["EmissionGateBar"]
+    if not gate_ok:
+        misses.append({"netuid": None, "counter": "EmissionGateBar",
+                       "ours": predicted_top["EmissionGateBar"], "chain": chain_top["EmissionGateBar"]})
+    equal = 0
+    for n in netuids:
+        bad = [item for item in predicted[n] if predicted[n][item] != chain[n][item]]
+        equal += gate_ok and not bad
+        misses += [{"netuid": n, "counter": item, "ours": predicted[n][item], "chain": chain[n][item]}
+                   for item in bad]
+    return {"predicted_at": predicted_at, "subnets": len(netuids), "counters": len(verify.GOLDEN),
+            "equal": equal, "mismatch": misses[:METER_MISMATCHES]}
+
+
+# ---- the simulation groups ------------------------------------------------------------------------
+
+def sim_groups(sim, netuids, horizons, block):
+    """({netuid: sim group} or {} when the rows carry none, carried: bool).
+
+    sim = the newest simulation result ({"sim_block", "subnets": {netuid text: {scenario: {h: obj}}}}),
+    complete or with some horizons not reached yet, or None. A stale one (older than
+    SIM_STALE_BLOCKS) is not carried. A row the run has no result for gets null values with a reason,
+    so that every row carries the same run and every configured horizon."""
+    if sim is None or block - sim["sim_block"] > SIM_STALE_BLOCKS:
+        return {}, False
+    scenarios = sorted({s for per in sim["subnets"].values() for s in per})
+    missing = {"alpha_yield_pct": None, "price_drop_pct": None,
+               "reason": f"the simulation from block {sim['sim_block']} has no result for this subnet"}
+    out = {}
+    for n in netuids:
+        per = sim["subnets"].get(str(n)) or {}
+        out[n] = {s: {str(h): (per.get(s) or {}).get(str(h)) or dict(missing) for h in horizons}
+                  for s in scenarios}
+    return out, True
+
+
+def assemble_row(parts, nxt, sim_group):
+    """Today's 15 keys first, in today's order, then observed, next, sim and drain_note."""
+    row = dict(parts["legacy"])
+    row["observed"] = parts["observed"]
+    row["next"] = nxt
+    if sim_group is not None:
+        row["sim"] = sim_group
+    if parts["drain_note"] is not None:
+        row[DRAIN_NOTE_KEY] = parts["drain_note"]
+    return row
+
+
+def build_doc(write_time, block, rows, top_next, meta, top=None):
+    """The whole file as an ordered dict: rows in ascending price, then netuid, as today; then the
+    top-level keys (top_at_h), next and meta."""
+    doc = {"time": write_time, "block": block}
+    for n in sorted(rows, key=lambda n: (rows[n]["price"], n)):
+        doc[f"sn{n}"] = rows[n]
+    doc.update(top or {})
+    if top_next is not None:
+        doc["next"] = top_next
+    doc["meta"] = meta
+    return doc
+
+
+# ---- meta ------------------------------------------------------------------------------------------
+
+def iso_ms(ms):
+    """Timestamp.Now (milliseconds) as ISO 8601 UTC with milliseconds."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ms // 1000)) + f".{ms % 1000:03d}Z"
+
+
+def build_meta(*, info, counters, wall_seconds, version, horizons, sim, carried, has_rows, not_started_list,
+               step_s, binary_sha12, seed_sha12, drained, meter_now, meter_total, observed_nulls=None):
+    """meta: the Python program's key names, with this program's value where it has one and null
+    where it has none; then keys of its own (stale, horizons_reached, native_...). Every null is
+    named in native_null_reasons with its reason (or, for yield_4wpct and sim, in model_pending)."""
+    sim_block = sim["sim_block"] if carried else None
+    pending = set()
+    if has_rows:
+        pending.update(("yield_4wpct", "root_sell_tao_per_block"))
+    if not carried:
+        pending.add("sim")
+    values = {
+        "block": info["block"],
+        "hash": info["hash"],
+        "time": None if info.get("timestamp_ms") is None else iso_ms(info["timestamp_ms"]),
+        "spec_version": info["spec_version"],
+        **counters.as_meta(),
+        "wall_seconds": round(wall_seconds, 6),
+        "sim_s": float(sim["sim_s"]) if carried else 0.0,
+        "step": None,
+        "sell_scenario": None,
+        "oracle": "maintained" if carried else None,
+        "version": version,
+        "labels": None,
+        "not_started": not_started_list,
+        "model_pending": sorted(pending),
+        "rejected_lots": None,
+        "alpha_held_source": ALPHA_HELD_SOURCE if has_rows else None,
+        "selfcheck": None,
+        "horizons": list(horizons),
+        "sim_block": sim_block,
+        "sim_age_blocks": None if sim_block is None else info["block"] - sim_block,
+        "horizons_reached": list(sim["horizons_reached"]) if carried else None,
+        "native_binary_sha12": binary_sha12,
+        "native_drained": drained,
+        "native_meter": meter_now,
+        "native_meter_total": dict(meter_total),
+        "native_seed_sha12": seed_sha12,
+        "native_step_s": None if step_s is None else round(step_s, 6),
+        "stale": False,
+        "stale_fix": None,
+        "stale_reason": None,
+        "stale_since": None,
+    }
+    values["native_null_reasons"] = null_reasons(values, has_rows, observed_nulls)
+    meta = {k: values[k] for k in META_ORDER}
+    meta.update((k, values[k]) for k in sorted(values) if k not in meta)
+    return meta
+
+
+def null_reasons(meta, has_rows, observed_nulls=None):
+    """{"meta", "rows", "observed", "top": {key: reason}} for every null this file holds (rows: today's
+    keys; observed: the keys of the rows' observed groups; top: the top-level keys). totals.root_sell_tao_per_block
+    is named in meta.model_pending instead."""
+    return {"meta": {k: META_NULL_REASONS.get(k, "no value for this block") for k in sorted(meta)
+                     if meta[k] is None},
+            "rows": dict(sorted(legacy.NULL_REASONS.items())) if has_rows else {},
+            "observed": dict(sorted((observed_nulls or {}).items())) if has_rows else {},
+            "top": dict(sorted(TOP_NULL_REASONS.items())) if has_rows else {}}
+
+
+def render(doc):
+    """The file bytes: compact, in the order the dicts were built, no NaN or infinity."""
+    return json.dumps(doc, separators=(",", ":"), allow_nan=False).encode()
+
+
+def stale_bytes(previous, *, reason, fix, since, info, version, horizons, binary_sha12, meter_total, counters):
+    """The latest file while the node runs another runtime spec: the last good content with meta.stale
+    true and the stale reason, fix and since; a file with meta only when there is no good content."""
+    doc = None
+    if previous:
+        try:
+            doc = json.loads(previous)
+        except ValueError:
+            doc = None
+    if not isinstance(doc, dict) or not isinstance(doc.get("meta"), dict):
+        meta = build_meta(info=info, counters=counters, wall_seconds=0.0, version=version, horizons=horizons,
+                          sim=None, carried=False, has_rows=False, not_started_list=None, step_s=None,
+                          binary_sha12=binary_sha12, seed_sha12=None, drained=None, meter_now=None,
+                          meter_total=meter_total)
+        doc = {"time": time.time(), "block": info["block"], "meta": meta}
+    meta = doc["meta"]
+    meta.update(stale=True, stale_fix=fix, stale_reason=reason, stale_since=since)
+    reasons = meta.get("native_null_reasons")
+    if isinstance(reasons, dict) and isinstance(reasons.get("meta"), dict):
+        for k in ("stale_fix", "stale_reason", "stale_since"):
+            reasons["meta"].pop(k, None)
+    return render(doc)
+
+
+# ---- files -----------------------------------------------------------------------------------------
+
+def replace_file(path, data):
+    """Write data under a temp name in the same directory, then rename it over path."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def write_block(out_dir, block, data):
+    """blocks/dtaostats-<block>.json, then dtaostats.json: the same bytes, each renamed into place."""
+    path = os.path.join(out_dir, BLOCKS_DIR, f"dtaostats-{block}.json")
+    replace_file(path, data)
+    replace_file(os.path.join(out_dir, LATEST), data)
+    return path
+
+
+def prune(out_dir, keep):
+    """Delete the block files beyond the newest `keep`, oldest first; returns how many."""
+    d = os.path.join(out_dir, BLOCKS_DIR)
+    found = sorted((int(m.group(1)), name) for name in os.listdir(d) if (m := BLOCK_FILE.match(name)))
+    gone = 0
+    for _, name in found[:max(0, len(found) - keep)]:
+        try:
+            os.unlink(os.path.join(d, name))
+            gone += 1
+        except FileNotFoundError:
+            pass
+    return gone
