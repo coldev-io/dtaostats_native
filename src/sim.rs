@@ -1837,13 +1837,14 @@ mod tests {
         assert!(with(&[("--state-dump", src.join("s.txt")), ("--unseeded-log", src.join("u.txt"))]).is_empty());
     }
 
+    /// The version line against the line written out here, not against the runtime's VERSION
+    /// itself: spec 497 is the runtime the golden pairs and the fixtures were recorded at. A
+    /// runtime bump fails this test on purpose: check the new line, then write it here.
     #[test]
-    fn version_line_matches_the_upgrade_marker_check() {
-        let v: Value = serde_json::from_str(&crate::version_line()).unwrap();
-        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["impl_version", "spec_name", "spec_version", "transaction_version"]);
-        assert_eq!(v["spec_version"].as_u64(), Some(u64::from(crate::upgrade_marker_spec())));
-        assert_eq!(v["spec_version"].as_u64(), Some(u64::from(node_subtensor_runtime::VERSION.spec_version)));
-        assert_eq!(v["spec_name"].as_str(), Some(&*node_subtensor_runtime::VERSION.spec_name));
+    fn version_line_is_the_recorded_runtime() {
+        const LINE: &str = r#"{"impl_version":1,"spec_name":"node-subtensor","spec_version":497,"transaction_version":2}"#;
+        assert_eq!(crate::version_line(), LINE, "the version line changed (a runtime bump?): check it, then update LINE");
+        // The upgrade-marker check wants the same spec version.
+        assert_eq!(crate::upgrade_marker_spec(), 497);
     }
 }
