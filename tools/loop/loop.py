@@ -197,10 +197,10 @@ class Loop:
         self.sims = simrunner.SimRunner(self.cfg, self.nonet, seeder.DECLS, log, clock=self.clock)
         self.sims.load()
         log.info("start version=%s node=%s spacing_s=%g spec_version=%s bin_sha12=%s out_dir=%s "
-                 "retention_blocks=%d horizons=%s sim=%s", VERSION, self.endpoint, self.cfg.request_spacing,
-                 "-" if self.spec is None else self.spec, self.bin_sha12 or "-", self.cfg.out_dir,
-                 self.cfg.retention_blocks, ",".join(map(str, self.cfg.horizons)),
-                 "on" if self.sims.enabled else "off")
+                 "retention_blocks=%d horizons=%s sim=%s choices=%s", VERSION, self.endpoint,
+                 self.cfg.request_spacing, "-" if self.spec is None else self.spec, self.bin_sha12 or "-",
+                 self.cfg.out_dir, self.cfg.retention_blocks, ",".join(map(str, self.cfg.horizons)),
+                 "on" if self.sims.enabled else "off", ",".join(f"{k}={v}" for k, v in self.cfg.choices))
 
     def _check_bin(self):
         """Ask BIN for its runtime spec; True when it answers. The first failure logs one ERROR line
@@ -283,7 +283,8 @@ class Loop:
         since = shown + 1 if isinstance(shown, int) else None  # the first block the file does not show
         data = document.stale_bytes(previous, reason=reason, fix=fix, since=since, info=None,
                                     version=VERSION, horizons=self.cfg.horizons, binary_sha12=self.bin_sha12,
-                                    meter_total=self.meter_total, counters=self.rpc.counters, now=self.wall())
+                                    meter_total=self.meter_total, counters=self.rpc.counters, now=self.wall(),
+                                    choices=self.cfg.chosen)
         try:
             document.replace_file(self.latest, data)
         except OSError as e:
@@ -454,7 +455,7 @@ class Loop:
             return None
         document.check_candidate(cand, seed)
         refund_block = document.info_values(info)[0]
-        parts, not_started, undefined = document.rows_at_h(seed, refund_block)
+        parts, not_started, undefined = document.rows_at_h(seed, refund_block, self.cfg.chosen)
         top_keys = document.top_at_h(seed, parts, info)
         netuids = sorted(parts)
         nxt, top = document.counter_values(cand["kv"], netuids, "candidate")
@@ -479,7 +480,8 @@ class Loop:
             not_started_list=not_started, step_s=step_s, binary_sha12=self.bin_sha12, seed_sha12=seed_sha12,
             drained=drained, meter_now=meter_now, meter_total=self.meter_total,
             observed_nulls=document.observed_null_reasons(parts, undefined),
-            top_nulls=document.top_null_reasons(top_keys))
+            top_nulls=document.top_null_reasons(top_keys), row_nulls=document.row_null_reasons(parts),
+            choices=self.cfg.chosen)
         t_render = self.clock()
         data = document.render(document.build_doc(self.wall(), H, rows, top, meta, top_keys))
         t_write = self.clock()
@@ -618,7 +620,8 @@ class Loop:
         else:
             data = document.stale_bytes(previous, reason=reason, fix=STALE_FIX, since=H, info=info, version=VERSION,
                                         horizons=self.cfg.horizons, binary_sha12=self.bin_sha12,
-                                        meter_total=self.meter_total, counters=counters, now=self.wall())
+                                        meter_total=self.meter_total, counters=counters, now=self.wall(),
+                                        choices=self.cfg.chosen)
             try:
                 document.replace_file(self.latest, data)
                 done = "dtaostats.json marked stale"
@@ -644,6 +647,9 @@ def settings(argv=None, env=None):
     ap.add_argument("--max-blocks", type=int, help="exit cleanly after this many block files (MAX_BLOCKS)")
     ap.add_argument("--max-calls", type=int, help="cap on the HTTP posts of the whole run (MAX_CALLS)")
     ap.add_argument("--no-sim", action="store_true", help="run no simulation and no read for it")
+    for name, (allowed, default) in config.CHOICES.items():  # checked by config.load, as the environment is
+        ap.add_argument("--" + name.lower().replace("_", "-"), dest=name, metavar="VALUE",
+                        help=f"the modelling choice {name}: {' or '.join(allowed)} (default {default})")
     args = ap.parse_args(argv)
     env = dict(os.environ if env is None else env)
     if args.max_blocks is not None:
@@ -652,6 +658,9 @@ def settings(argv=None, env=None):
         env["MAX_CALLS"] = str(args.max_calls)
     if args.no_sim:
         env["SIM_CMD"] = "off"
+    for name in config.CHOICES:
+        if getattr(args, name) is not None:
+            env[name] = getattr(args, name)
     return config.load(env)
 
 

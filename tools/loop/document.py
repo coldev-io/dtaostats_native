@@ -4,16 +4,18 @@ Layout (keys in this order; groups and meta in a fixed order too, so the bytes a
   time            when the file was written (seconds since 1970, UTC)
   block           block number H
   sn<netuid>      one row per started non-root subnet, in ascending price (then netuid), as today:
-                    today's 15 keys first, in today's order (legacy.py);
+                    today's 15 keys first, in today's order, as the modelling choices count them
+                      (legacy.py; config.CHOICES);
                     observed: the Python program's observed keys at H, in its order (legacy.py);
-                      the ones this build does not compute are null with their reason;
+                      the ones this build does not compute are null with their reason; gate and
+                      gate_bits only where that program writes them (legacy.demand_shares);
+                    drain_note: the note on a subnet whose epoch consensus is Null, else null;
                     next: the 12 per-subnet counters of H+1 from the replay, raw decimal strings;
                     sim: <scenario>.<horizon> from the newest simulation result, when there is one
-                      and it is not stale; every row carries the same run, or no row does;
-                    drain_note: only on a subnet whose epoch consensus is Null.
+                      and it is not stale; every row carries the same run, or no row does.
   emission_gate_bar ... totals   the Python program's top-level keys at H, in its order (top_at_h)
   next            the global counter of H+1 from the replay: EmissionGateBar (raw bits as a string)
-  meta            how the file was made (build_meta).
+  meta            how the file was made (build_meta), the choices of the run in meta.choices.
 The same bytes go to blocks/dtaostats-<block>.json and to dtaostats.json.
 """
 import json
@@ -35,8 +37,20 @@ SUB = "SubtensorModule"
 # The row key for a Null-consensus subnet, kept in this one constant: its name may still change.
 DRAIN_NOTE_KEY = "drain_note"
 DRAIN_NOTE = "null consensus: if no UID holds stake, this drain goes to miners, not validators"
+# Why drain_note is null on a row (the Python program writes null there too).
+NO_DRAIN_NOTE = "the subnet's epoch consensus at H (SubtensorModule.SubnetEpochConsensus) is Yuma, not Null"
 SIM_STALE_BLOCKS = 21_600  # rows drop a simulation older than this (3 days of blocks)
-ALPHA_HELD_SOURCE = "alpha_out - AlphaAssets.AlphaBurned"
+# meta.alpha_held_source by ALPHA_HELD, in the Python program's words.
+ALPHA_HELD_SOURCE = {
+    "site": "TotalAlphaStaked + SubnetProtocolAlpha: the alpha staked on the subnet plus the protocol's alpha, "
+            "as the site counts it",
+    "unburned": "SubnetAlphaOut - AlphaAssets.AlphaBurned: the subnet's outstanding alpha less the burned-alpha "
+                "counter",
+}
+# meta.sell_scenario: the fixed object of the shared schema, in the Python program's words. This program does
+# not model it: its yield_4wpct is null and its simulation runs the scenario none only, so meta.model_pending
+# always lists sell_scenario (and yield_4wpct while it is null).
+SELL_SCENARIO = {"yield_4wpct": "root_miner", "new_default": "none"}
 NOT_REACHED = "not reached yet"
 METER_MISMATCHES = 5
 BLOCK_FILE = re.compile(r"dtaostats-(\d+)\.json\Z")
@@ -54,16 +68,17 @@ TOP_KEYS = ("emission_gate_bar", "emission_gate_bar_bits", "emission_bar_rank", 
             "block_emission_rao", "dereg_next", "totals")
 # dereg_next is null when the runtime API answers that no subnet would be deregistered.
 NO_DEREG = "the runtime API (SubnetInfoRuntimeApi_get_subnet_to_prune) names no subnet to deregister at H"
+# The Python program's meta keys this program writes, in that program's order (its forecast's sim_labels and
+# its settings are not written here), then choices.
 META_ORDER = ("block", "hash", "time", "spec_version", "calls", "requests", "bytes_up", "bytes_down",
-              "http_seconds", "wall_seconds", "sim_s", "step", "sell_scenario", "oracle", "version", "labels",
-              "not_started", "model_pending", "rejected_lots", "alpha_held_source", "selfcheck",
-              "horizons", "sim_block", "sim_age_blocks")
+              "http_seconds", "wall_seconds", "sim_s", "horizons", "sim_block", "sim_age_blocks", "step",
+              "sell_scenario", "oracle", "version", "labels", "not_started", "model_pending", "rejected_lots",
+              "alpha_held_source", "selfcheck", "choices")
 NO_SIM = "no simulation result is carried (meta.model_pending lists sim)"
 NO_REPLAY = "no replay ran for this file"
 META_NULL_REASONS = {
     "time": "Timestamp.Now is absent at H",
     "step": "the native simulation has no step setting",
-    "sell_scenario": "this program runs the sell scenario none only",
     "labels": "the group labels do not fit: next here is the state of H+1 after any epoch drain",
     "rejected_lots": "the native simulation reports no rejected claim slices",
     "selfcheck": "no runtime self-check; the live next-block meter (native_meter) checks the replay instead",
@@ -182,13 +197,46 @@ def info_values(info):
             None if prune == b"\x00" else int.from_bytes(prune[1:], "little"))
 
 
-def rows_at_h(seed, refund_block=0):
+def global_uint(seed, item, size, default=0):
+    """A little-endian SubtensorModule value of `size` bytes from the seed; `default` when it is absent."""
+    kv = seed["kv"]
+    key = "0x" + seeder.prefix(SUB, item).hex()
+    if key not in kv:
+        raise BadSeed(f"the seed has no key for {SUB}.{item}")
+    if kv[key] is None:
+        return default
+    b = bytes.fromhex(kv[key][2:])
+    if len(b) != size:
+        raise BadSeed(f"{item} is {len(b)} bytes, not {size}")
+    return int.from_bytes(b, "little")
+
+
+def gated(seed):
+    """The netuids the Python program has a gate factor for at H+1: the emit set, less a zero demand share
+    (legacy.demand_shares), from the state at H."""
+    sv = SeedValues(seed)
+    subnets = {n: {"networks_added": sv.flag("NetworksAdded", n),
+                   "first_emission": sv.raw("FirstEmissionBlockNumber", n),
+                   "subtoken_enabled": sv.flag("SubtokenEnabled", n),
+                   "registration_allowed": sv.flag("NetworkRegistrationAllowed", n, default=True),
+                   "mechanism": sv.uint("SubnetMechanism", n, 2),
+                   "moving_price_bits": sv.uint("SubnetMovingPrice", n, 16, signed=True),
+                   "miner_burned_bits": sv.uint("MinerBurned", n, 16)}
+               for n in seed["netuids"] if n != 0}
+    return {n for n, share in legacy.demand_shares(subnets).items() if share}
+
+
+def rows_at_h(seed, refund_block=0, chosen=None):
     """({netuid: row parts}, not-started netuids, {netuid: undefined outputs}) of the started non-root
     subnets. Row parts: legacy (the 15 keys), observed, drain_note (or None). refund_block is
-    TaoInRefundDeploymentBlock at H (a value of the info post, not of the seed)."""
+    TaoInRefundDeploymentBlock at H (a value of the info post, not of the seed); chosen = the run's
+    modelling choices ({setting: value}; the defaults when None)."""
     sv = SeedValues(seed)
     skip = set(not_started(seed))
     nulls = set(null_consensus(seed))
+    with_gate = gated(seed)
+    weighted_root = legacy.root_weight(sv.uint("SubnetTAO", 0, 8),
+                                       global_uint(seed, "TaoWeight", 8, legacy.TAO_WEIGHT_DEFAULT))
     rows, undefined = {}, {}
     for n in seed["netuids"]:
         if n == 0 or n in skip:
@@ -200,6 +248,7 @@ def rows_at_h(seed, refund_block=0):
             "alpha_out": sv.uint("SubnetAlphaOut", n, 8),
             "alpha_burned": sv.uint("AlphaBurned", n, 8, pallet="AlphaAssets", hasher="Twox64Concat"),
             "alpha_protocol": sv.uint("SubnetProtocolAlpha", n, 8),
+            "alpha_staked": sv.uint("TotalAlphaStaked", n, 8),
             "root_prop_bits": sv.uint("RootProp", n, 16),
             "moving_price_bits": sv.uint("SubnetMovingPrice", n, 16, signed=True),
             "registered_at": sv.uint("NetworkRegisteredAt", n, 8),
@@ -216,7 +265,7 @@ def rows_at_h(seed, refund_block=0):
             "emission_weights": emission_weights(sv, n),
             "refund_block": refund_block,
         }
-        values, observed, why = legacy.subnet_row(raw)
+        values, observed, why = legacy.subnet_row(raw, n, chosen, weighted_root, n in with_gate)
         rows[n] = {"legacy": values, "observed": observed, "drain_note": DRAIN_NOTE if n in nulls else None}
         if why:
             undefined[n] = why
@@ -229,18 +278,10 @@ def top_at_h(seed, parts, info):
     post; and the totals (tao_in_total over the rows; root_sell_tao_observed_rao, SubnetRootSellTao
     summed as that program sums it: over root and every added subnet, each netuid once).
     totals.root_sell_tao_per_block is null (meta.model_pending names it)."""
-    kv, sv = seed["kv"], SeedValues(seed)
+    sv = SeedValues(seed)
 
     def value(item, size, default=0):
-        key = "0x" + seeder.prefix(SUB, item).hex()
-        if key not in kv:
-            raise BadSeed(f"the seed has no key for {SUB}.{item}")
-        if kv[key] is None:
-            return default
-        b = bytes.fromhex(kv[key][2:])
-        if len(b) != size:
-            raise BadSeed(f"{item} is {len(b)} bytes, not {size}")
-        return int.from_bytes(b, "little")
+        return global_uint(seed, item, size, default)
 
     bar = value("EmissionGateBar", 16)
     _, emission, prune = info_values(info)
@@ -278,6 +319,11 @@ def observed_null_reasons(parts, undefined):
     for k, rows in where.items():
         out[k] = "undefined on these rows: " + "; ".join(rows)
     return dict(sorted(out.items()))
+
+
+def row_null_reasons(parts):
+    """{key: reason} for the null keys of today's part of the rows: drain_note where a row has no note."""
+    return {DRAIN_NOTE_KEY: NO_DRAIN_NOTE} if any(p["drain_note"] is None for p in parts.values()) else {}
 
 
 def undefined_text(undefined):
@@ -362,14 +408,14 @@ def sim_groups(sim, netuids, horizons, block):
 
 
 def assemble_row(parts, nxt, sim_group):
-    """Today's 15 keys first, in today's order, then observed, next, sim and drain_note."""
+    """Today's 15 keys first, in today's order, then observed and drain_note (the note or null), as the
+    Python program writes them, then next and sim."""
     row = dict(parts["legacy"])
     row["observed"] = parts["observed"]
+    row[DRAIN_NOTE_KEY] = parts["drain_note"]
     row["next"] = nxt
     if sim_group is not None:
         row["sim"] = sim_group
-    if parts["drain_note"] is not None:
-        row[DRAIN_NOTE_KEY] = parts["drain_note"]
     return row
 
 
@@ -395,12 +441,17 @@ def iso_ms(ms):
 
 def build_meta(*, info, counters, wall_seconds, version, horizons, sim, carried, has_rows, not_started_list,
                step_s, binary_sha12, seed_sha12, drained, meter_now, meter_total, observed_nulls=None,
-               top_nulls=None):
+               top_nulls=None, row_nulls=None, choices=None):
     """meta: the Python program's key names, with this program's value where it has one and null
     where it has none; then keys of its own (the stale keys and the native_ keys). Every null is
-    named in native_null_reasons with its reason (or, for yield_4wpct and sim, in model_pending)."""
+    named in native_null_reasons with its reason (or, for yield_4wpct and sim, in model_pending).
+    choices = the run's modelling choices ({setting: value}; the defaults when None), recorded in
+    meta.choices in the Python program's order; meta.alpha_held_source names ALPHA_HELD's definition.
+    meta.sell_scenario is the shared schema's fixed object, which this program does not model:
+    model_pending always lists sell_scenario."""
+    chosen = {**legacy.DEFAULT_CHOICES, **(choices or {})}
     sim_block = sim["sim_block"] if carried else None
-    pending = set()
+    pending = {"sell_scenario"}
     if has_rows:
         pending.update(("yield_4wpct", "root_sell_tao_per_block"))
     if not carried:
@@ -414,15 +465,16 @@ def build_meta(*, info, counters, wall_seconds, version, horizons, sim, carried,
         "wall_seconds": round(wall_seconds, 6),
         "sim_s": float(sim["sim_s"]) if carried else 0.0,
         "step": None,
-        "sell_scenario": None,
+        "sell_scenario": dict(SELL_SCENARIO),
         "oracle": "maintained" if carried else None,
         "version": version,
         "labels": None,
         "not_started": not_started_list,
         "model_pending": sorted(pending),
         "rejected_lots": None,
-        "alpha_held_source": ALPHA_HELD_SOURCE if has_rows else None,
+        "alpha_held_source": ALPHA_HELD_SOURCE[chosen["ALPHA_HELD"]] if has_rows else None,
         "selfcheck": None,
+        "choices": {name: chosen[name] for name in legacy.DEFAULT_CHOICES},
         "horizons": list(horizons),
         "sim_block": sim_block,
         "sim_age_blocks": None if sim_block is None else info["block"] - sim_block,
@@ -438,7 +490,7 @@ def build_meta(*, info, counters, wall_seconds, version, horizons, sim, carried,
         "stale_reason": None,
         "stale_since": None,
     }
-    values["native_null_reasons"] = null_reasons(values, has_rows, observed_nulls, top_nulls)
+    values["native_null_reasons"] = null_reasons(values, has_rows, observed_nulls, top_nulls, row_nulls)
     meta = {k: values[k] for k in META_ORDER}
     meta.update((k, values[k]) for k in sorted(values) if k not in meta)
     return meta
@@ -449,13 +501,13 @@ def top_null_reasons(top):
     return {"dereg_next": NO_DEREG} if top.get("dereg_next", 0) is None else {}
 
 
-def null_reasons(meta, has_rows, observed_nulls=None, top_nulls=None):
+def null_reasons(meta, has_rows, observed_nulls=None, top_nulls=None, row_nulls=None):
     """{"meta", "rows", "observed", "top": {key: reason}} for every null this file holds (rows: today's
-    keys; observed: the keys of the rows' observed groups; top: the top-level keys). totals.root_sell_tao_per_block
-    is named in meta.model_pending instead."""
+    keys and drain_note; observed: the keys of the rows' observed groups; top: the top-level keys).
+    totals.root_sell_tao_per_block is named in meta.model_pending instead."""
     return {"meta": {k: META_NULL_REASONS.get(k, "no value for this block") for k in sorted(meta)
                      if meta[k] is None},
-            "rows": dict(sorted(legacy.NULL_REASONS.items())) if has_rows else {},
+            "rows": dict(sorted({**legacy.NULL_REASONS, **(row_nulls or {})}.items())) if has_rows else {},
             "observed": dict(sorted((observed_nulls or {}).items())) if has_rows else {},
             "top": dict(sorted((top_nulls or {}).items())) if has_rows else {}}
 
@@ -466,11 +518,12 @@ def render(doc):
 
 
 def stale_bytes(previous, *, reason, fix, since, info, version, horizons, binary_sha12, meter_total, counters,
-                now):
+                now, choices=None):
     """The latest file marked stale (the node runs another runtime spec, it refused requests, or the
     binary does not answer `version`): the last good content with meta.stale true and the stale
     reason, fix and since; a file with meta only when there is no good content (then info must be
-    given, and `now`, the loop's wall clock in seconds since 1970, is its time)."""
+    given, and `now`, the loop's wall clock in seconds since 1970, is its time; choices, the run's
+    modelling choices, go to its meta.choices)."""
     doc = None
     if previous:
         try:
@@ -481,7 +534,7 @@ def stale_bytes(previous, *, reason, fix, since, info, version, horizons, binary
         meta = build_meta(info=info, counters=counters, wall_seconds=0.0, version=version, horizons=horizons,
                           sim=None, carried=False, has_rows=False, not_started_list=None, step_s=None,
                           binary_sha12=binary_sha12, seed_sha12=None, drained=None, meter_now=None,
-                          meter_total=meter_total)
+                          meter_total=meter_total, choices=choices)
         doc = {"time": now, "block": info["block"], "meta": meta}
     meta = doc["meta"]
     meta.update(stale=True, stale_fix=fix, stale_reason=reason, stale_since=since)
