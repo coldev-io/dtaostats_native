@@ -15,8 +15,9 @@ scenarios. The result is `dtaostats.json` in the schema the
   is dropped into a subtensor checkout (`support/`, already a workspace
   member); `subtensor.version` names the release. A runtime upgrade is a
   one-line change and a rebuild ([Upgrading subtensor](#upgrading-subtensor)).
-- **Light on the node**: only the ~110k entries the runtime reads are loaded
-  (not the full state), in batched calls that respect public nodes' scan
+- **Light on the node**: only the entries the runtime reads are loaded (~27k
+  per block, ~450k once per projection run)
+  - not the full state - in batched calls that respect public nodes' scan
   budgets and rate limits.
 - **Self-healing state**: what to load is learned by running the runtime
   and recording what it touches; the list is kept between runs and grows by
@@ -108,7 +109,8 @@ busy 16-core machine, public endpoint:
 
 | | time |
 |---|---|
-| state update (load ~120k entries, run the next block) | 10-20 s; up to ~70 s when the endpoint rate-limits; a few seconds with an own node |
+| state update (load ~27k entries, run the next block) | a few seconds |
+| `--verify`, per block (the whole block, epochs included) | 40-90 s |
 | first run only: learn and load what long runs need (~300k entries) | a few minutes of probes, sometimes one repeated first day |
 | one simulated day, per scenario | 20-30 min |
 | four weeks | about half a day at that pace |

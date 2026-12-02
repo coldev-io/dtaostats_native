@@ -56,8 +56,9 @@ moving prices - is done here by the same Rust code, compiled natively.
    for what would otherwise be ~800 scans; refused calls are queued again
    after the delay the node asks for, with fewer calls per request.
 
-   On mainnet (block 9.63M) the plan holds ~39k keys and ~970 prefixes,
-   ~110k values in all, loaded in about 5 s from the public endpoint.
+   On mainnet (block 9.63M) the per-block plan comes to ~27k entries,
+   learned from nothing in six probe rounds and loaded in a few seconds from
+   the public endpoint.
 
    Two refinements keep it small and exact:
 
@@ -86,8 +87,11 @@ moving prices - is done here by the same Rust code, compiled natively.
 
 3. **Current state, every block.** For each new finalized block the
    snapshot is loaded, the runtime runs one block (the next block's
-   emissions: τ/day, chain buys) and the report's own reads run through the
-   runtime too: prices from the swap pallet, τ locked and the low price by
+   emissions: τ/day, chain buys) with its epochs deferred - coinbase runs
+   before them in `block_step`, so nothing reported depends on them, and
+   their inputs (every UID of every subnet) stay out of the per-block load;
+   `--verify` runs the whole block, epochs included. The report's own reads
+   run through the runtime too: prices from the swap pallet, τ locked and the low price by
    executing the sale in a storage transaction that is rolled back, the next
    subnet to prune from `get_network_to_prune`. This takes seconds (most of
    it loading state), so the current columns are always fresh.
@@ -162,7 +166,8 @@ implementations agreeing is a good sign for both.
   changing that line; the code only uses public pallet functions and storage
   items (`block_step`, `swap_alpha_for_tao`, `get_network_to_prune`, ...).
 - **Light on the node.** Only what the runtime reads is fetched, in batched
-  calls: ~110k of the chain's millions of entries, a few seconds per update.
+  calls: ~27k entries per update, ~450k for a projection run, out of the
+  chain's millions.
   There is no full-state snapshot to scrape (30-40 minutes for mainnet
   according to subtensor's own CI).
 - **Fresh where it can be.** The current state is reported on every block;

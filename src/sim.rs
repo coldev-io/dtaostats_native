@@ -14,7 +14,7 @@ use std::time::Instant;
 use frame_support::storage::{StoragePrefixedMap, TransactionOutcome, with_transaction};
 use node_subtensor_runtime::Runtime;
 use pallet_subtensor::{
-    AlphaDividendsPerSubnet, AlphaV2, EmissionGateBar, EmissionIndex, LastEpochBlock, MinerBurned,
+    AlphaDividendsPerSubnet, AlphaV2, EmissionGateBar, EmissionIndex, LastEpochBlock, MaxEpochsPerBlock, MinerBurned,
     PendingBasketDeposits, PendingOwnerCut, PendingRootAlphaDivs, PendingServerEmission, PendingValidatorEmission,
     SubnetAlphaInEmission, SubnetAlphaOutEmission, SubnetExcessTao, SubnetMovingPrice, SubnetTAO, SubnetTaoInEmission,
     TotalHotkeyAlphaLastEpoch,
@@ -241,6 +241,14 @@ impl Run {
         Self { ext, progress, start }
     }
 
+    /// Defer every epoch (the runtime's own per-block epoch cap, set to 0).
+    /// For the next block's report: coinbase runs before the epochs in
+    /// `block_step`, so emissions and chain buys do not depend on them, and
+    /// their state (every UID of every subnet) need not be loaded per block.
+    pub fn defer_epochs(&mut self) {
+        self.ext.execute_with(|| MaxEpochsPerBlock::<Runtime>::put(0));
+    }
+
     /// Read what the loaded state lacks from `source` from now on.
     pub fn fetch_from(&mut self, source: Box<dyn Source>) {
         self.ext.set_source(source);
@@ -348,13 +356,18 @@ fn probe_with(ext: &mut MemExt, f: impl FnOnce()) -> Gaps {
     std::mem::take(&mut ext.gaps)
 }
 
-/// For discovery of the per-block state: the next block as the chain will
-/// run it, a block that updates the emission gate, the sell-pressure swaps
-/// and the sampling reads. Its results are discarded.
-pub fn probe(snap: &Snapshot) -> Gaps {
+/// For discovery of the per-block state: the next block, a block that
+/// updates the emission gate, the sell-pressure swaps and the sampling reads.
+/// Its results are discarded. Without `epochs` the blocks' epochs are
+/// deferred (see `Run::defer_epochs`): what they need is learned for
+/// projections (`horizon_probe`) and for `--verify`.
+pub fn probe(snap: &Snapshot, epochs: bool) -> Gaps {
     let mut ext = externalities(snap);
     let gate_block = (snap.block / 360 + 1) * 360;
     probe_with(&mut ext, || {
+        if !epochs {
+            MaxEpochsPerBlock::<Runtime>::put(0);
+        }
         let nets = netuids();
         let growth = BTreeMap::new();
         let _ = sample(&growth);

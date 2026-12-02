@@ -72,7 +72,7 @@ fn snapshot(rpc: &mut Rpc, plan: &mut Plan, plan_path: &Path, block: Option<u64>
     };
     let number = rpc.block_number(&hash)?;
     let probe = |snap: &Snapshot| {
-        let mut gaps = sim::probe(snap);
+        let mut gaps = sim::probe(snap, false);
         let reads = report::probe(snap);
         gaps.missing.extend(reads.missing);
         gaps.iterated.extend(reads.iterated);
@@ -130,6 +130,7 @@ fn current(rpc: &mut Rpc, args: &Args, plan: &mut Plan, block: Option<u64>) -> R
     let calls_before = rpc.stats.calls;
     let snap = snapshot(rpc, plan, &args.plan, block)?;
     let mut run = Run::new(&snap, Scenario::NoTrade);
+    run.defer_epochs();
     run.fetch_from(snap.source(rpc));
     run.advance_to(1).map_err(|e| anyhow::anyhow!("the runtime failed on block {}: {e}", snap.block + 1))?;
     let (state, reads) = report::read(&snap, Some(snap.source(rpc)));
@@ -145,6 +146,12 @@ fn current(rpc: &mut Rpc, args: &Args, plan: &mut Plan, block: Option<u64>) -> R
         rpc.stats.calls - calls_before
     );
     Ok(Current { snap: Arc::new(snap), state, first: run.first().clone(), timestamp })
+}
+
+/// State only long runs need (every epoch's inputs, the basket queue), kept
+/// next to the per-block plan.
+fn projection_plan_path(args: &Args) -> PathBuf {
+    args.plan.with_file_name("projection-plan.json")
 }
 
 fn settings(args: &Args) -> Json {
@@ -171,7 +178,7 @@ fn write_report(args: &Args, now: &Current, shared: &Shared) -> Result<()> {
 /// either changes. Without `--loop`, stop once both scenarios reached four
 /// weeks.
 fn run(rpc: &mut Rpc, args: &Args, plan: &mut Plan) -> Result<()> {
-    let shared = Arc::new(Shared::new(args.plan.with_file_name("projection-plan.json"))?);
+    let shared = Arc::new(Shared::new(projection_plan_path(args))?);
     let once = !args.run_loop;
     let mut now = current(rpc, args, plan, args.block)?;
     let first_block = now.snap.block;
@@ -223,22 +230,36 @@ fn run(rpc: &mut Rpc, args: &Args, plan: &mut Plan) -> Result<()> {
     }
 }
 
-/// Predict block N+1 from N with the runtime and compare with what the chain
-/// stored, value for value. Any difference means the loaded state is
-/// incomplete or the build does not match the chain's runtime.
+/// Predict block N+1 from N with the runtime - the whole block, epochs
+/// included - and compare with what the chain stored, value for value. Any
+/// difference means the loaded state is incomplete or the build does not
+/// match the chain's runtime.
 fn verify(rpc: &mut Rpc, args: &Args, plan: &mut Plan, count: u64) -> Result<bool> {
     const ITEMS: [&str; 5] = ["TAO injected", "alpha injected", "chain buy TAO", "alpha emitted", "moving price"];
     let finalized = rpc.finalized_head()?;
     let head = rpc.block_number(&finalized)?;
     let start = args.block.unwrap_or(head - count);
     let mut all_ok = true;
+    let extra_path = projection_plan_path(args);
+    let mut extra = Plan::load(&extra_path)?;
     for b in start..start + count {
-        let snap = snapshot(rpc, plan, &args.plan, Some(b))?;
+        // The per-block plan leaves out what epochs read: probe the whole
+        // block and load that in batches (it goes into the projection plan).
+        let mut snap = snapshot(rpc, plan, &args.plan, Some(b))?;
+        for _ in 0..8 {
+            let gaps = state::probing(|| sim::probe(&snap, true));
+            if gaps.is_empty() {
+                break;
+            }
+            extra.absorb(&gaps);
+            snap.load(rpc, &gaps.missing, &gaps.iterated)?;
+        }
+        extra.save(&extra_path)?;
         let mut run = Run::new(&snap, Scenario::NoTrade);
         run.fetch_from(snap.source(rpc));
         run.advance_to(1).map_err(|e| anyhow::anyhow!("the runtime failed on block {}: {e}", b + 1))?;
-        if plan.absorb(&run.take_gaps()) > 0 {
-            plan.save(&args.plan)?;
+        if extra.absorb(&run.take_gaps()) > 0 {
+            extra.save(&extra_path)?;
         }
         let first = run.first();
         let next = rpc.block_hash(b + 1)?;
