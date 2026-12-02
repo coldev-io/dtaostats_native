@@ -148,13 +148,14 @@ class Case(unittest.TestCase):
             f.write(data)
         return path
 
-    def run_verify(self, seed=None, cand=None, child=None):
+    def run_verify(self, seed=None, cand=None, child=None, spec=None):
         paths = [self.write(n, d) for n, d in (("seed.json", self.seed if seed is None else seed),
                                                 ("candidate.json", self.cand if cand is None else cand),
                                                 ("child.json", self.child if child is None else child))]
+        opts = [] if spec is None else ["--spec", str(spec)]
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = verify.main(["verify.py"] + paths)
+            rc = verify.main(["verify.py"] + opts + paths)
         return rc, buf.getvalue()
 
     def assert_bad(self, why, **files):
@@ -369,7 +370,7 @@ class BadInputs(Case):
                  ("candidate", "spec_version", 496, "spec_version 496 is not the seed's"),
                  ("child", "netuids", NETUIDS[:-1], "netuids differ"),
                  ("child", "status", "STOPPED: x", "status is not OK"),
-                 ("seed", "spec_version", 496, "rules here are for 497")]
+                 ("seed", "spec_version", 496, "spec_version 497 is not the seed's 496")]
         for which, field, value, why in cases:
             with self.subTest(which=which, field=field):
                 docs = {"seed": seed_doc(), "cand": counter_doc(counters()), "child": counter_doc(counters())}
@@ -378,6 +379,21 @@ class BadInputs(Case):
         child = counter_doc(counters())
         del child["parent"]
         self.assert_bad("missing header key 'parent'", child=child)
+
+    def test_spec_comes_from_the_binary_or_the_seed(self):
+        docs = {"seed": seed_doc(), "cand": counter_doc(counters()), "child": counter_doc(counters())}
+        for d in docs.values():
+            d["spec_version"] = 498
+        # Without --spec the seed's own spec is the one checked: no spec is fixed in the script.
+        rc, out = self.run_verify(**docs)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("SETS from the seed (spec 498, from the seed)", out)
+        self.assertEqual(out.splitlines()[-1], PAIR)
+        # With --spec (the binary's runtime spec), the seed must be of that spec.
+        rc, out = self.run_verify(spec=498, **docs)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("SETS from the seed (spec 498, from the binary)", out)
+        self.assert_bad("seed: spec_version 498; the binary's runtime is spec 497", spec=497, **docs)
 
     def test_missing_key(self):
         cand = counter_doc(counters())
@@ -421,6 +437,12 @@ class Command(unittest.TestCase):
                 self.assertEqual(p.returncode, want, p.stdout + p.stderr)
         p = subprocess.run([sys.executable, "-I", "-B", VERIFY_PY], capture_output=True, text=True)
         self.assertEqual(p.returncode, 2)
+        for spec_args, want in ((["--spec", "497"], 0), (["--spec", "496"], 2), (["--spec", "x"], 2),
+                                (["--spec"], 2)):
+            with self.subTest(spec=spec_args):
+                p = subprocess.run([sys.executable, "-I", "-B", VERIFY_PY, *spec_args, paths["seed"],
+                                    paths["same"], paths["same"]], capture_output=True, text=True)
+                self.assertEqual(p.returncode, want, p.stdout + p.stderr)
 
     def test_imports_hold_no_network_module(self):
         with open(VERIFY_PY) as f:

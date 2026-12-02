@@ -1,13 +1,18 @@
 """Compare a replayed block with the chain's own record of it, on the 13 golden counters.
 
-Usage: python3 -I -B tools/verify/verify.py <seed.json> <candidate.json> <child.json>
+Usage: python3 -I -B tools/verify/verify.py [--spec <N>] <seed.json> <candidate.json> <child.json>
 
+  --spec N        the runtime spec_version the replay binary was built for (tests/golden.sh reads
+                  it from `<binary> version`); the seed must be of that spec. Without it, the spec
+                  is the seed's own spec_version. Candidate and child must match the seed's.
   seed.json       raw chain storage at block B (the layout tools/fixture/record_seed.py writes)
   candidate.json  the counters after the replay stepped block B+1 (same layout, `step` output)
   child.json      the counters the chain recorded at block B+1 (same layout)
 
-The emit set and the drained set are derived from the seed alone, by the rules of runtime
-spec 497 (pallets/subtensor/src at that spec):
+The emit set and the drained set are derived from the seed alone, by these rules, written from
+the runtime source at spec 497 (pallets/subtensor/src at that spec). The spec is not fixed here:
+when subtensor moves, tools/bump.sh lists the lines that name the old spec so a person checks
+these rules against the new source.
   emit set   coinbase/subnet_emissions.rs get_subnets_to_emit_to over get_all_subnet_netuids:
              not root, NetworksAdded, FirstEmissionBlockNumber set, SubtokenEnabled, and
              NetworkRegistrationAllowed (an absent value means allowed);
@@ -34,8 +39,6 @@ import json
 import math
 import re
 import sys
-
-SPEC = 497  # the runtime spec whose emit and drain rules are coded below
 
 # The 13 counters, in output order: (item, value type, phase). The phase says where block_step
 # (coinbase/block_step.rs) writes the item in block B+1, and so how it is compared:
@@ -374,7 +377,8 @@ def show(vtype, b):
     return "absent" if b is None else decode(vtype, b)[1]
 
 
-def run(seed_path, cand_path, child_path):
+def run(seed_path, cand_path, child_path, spec=None):
+    """spec: the runtime spec the replay binary was built for, or None to take the seed's own."""
     seed, seed_sha = load_strict(seed_path, "seed")
     cand, cand_sha = load_strict(cand_path, "candidate")
     child, child_sha = load_strict(child_path, "child")
@@ -385,8 +389,10 @@ def run(seed_path, cand_path, child_path):
 
     B = seed["block"]
     b1 = B + 1
-    if seed["spec_version"] != SPEC:
-        raise BadInput(f"seed: spec_version {seed['spec_version']}; the emit and drain rules here are for {SPEC}")
+    if spec is not None and seed["spec_version"] != spec:
+        raise BadInput(f"seed: spec_version {seed['spec_version']}; the binary's runtime is spec {spec}")
+    spec_from = "the binary" if spec is not None else "the seed"
+    spec = seed["spec_version"]
     if not isinstance(seed.get("hash"), str):
         raise BadInput("seed: hash is not a string")
     for doc, label in ((cand, "candidate"), (child, "child")):
@@ -406,7 +412,7 @@ def run(seed_path, cand_path, child_path):
     emit, drained = derive_sets(seed, b1)
     emit_s, drained_s = set(emit), set(drained)
     not_emit = [n for n in seed["netuids"] if n not in emit_s]
-    print(f"SETS from the seed (spec {SPEC} rules): emit set {len(emit)}, not in it {not_emit}; "
+    print(f"SETS from the seed (spec {spec}, from {spec_from}): emit set {len(emit)}, not in it {not_emit}; "
           f"drained at B+1 {sorted(drained)}")
 
     rows, diffs, report_only, notes = [], [], [], []
@@ -490,11 +496,17 @@ def run(seed_path, cand_path, child_path):
 
 
 def main(argv):
-    if len(argv) != 4:
-        print("usage: verify.py <seed.json> <candidate.json> <child.json>", file=sys.stderr)
+    args, spec = argv[1:], None
+    if args[:1] == ["--spec"]:
+        if len(args) < 2 or not re.fullmatch(r"[0-9]{1,9}", args[1]):
+            print("verify.py: --spec needs the runtime's spec_version, a number", file=sys.stderr)
+            return 2
+        spec, args = int(args[1]), args[2:]
+    if len(args) != 3:
+        print("usage: verify.py [--spec <spec_version>] <seed.json> <candidate.json> <child.json>", file=sys.stderr)
         return 2
     try:
-        return run(argv[1], argv[2], argv[3])
+        return run(args[0], args[1], args[2], spec)
     except BadInput as e:
         print(f"BAD_INPUT {e}")
         return 2

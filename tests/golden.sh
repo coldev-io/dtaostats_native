@@ -5,7 +5,9 @@
 #      seed's directory);
 #   2. require the candidate's sha12 (first 12 hex of its sha256) to equal the fixture's pin;
 #   3. run tools/verify/verify.py <seed> <candidate> <child> and require exit 0 and the
-#      expected PAIR line as its last line.
+#      expected PAIR line as its last line. When the binary has a `version` subcommand, its
+#      runtime spec_version is passed as --spec, and verify.py requires each seed to be of that
+#      spec; without it, verify.py takes the spec from the seed.
 # Steps 1 and 3 run under unshare -rn (a new network namespace with no route). Where the kernel
 # does not permit unshare (as inside a container), they run only if this network namespace
 # already has no interface but loopback (as under docker --network none). Anywhere else nothing
@@ -33,6 +35,12 @@ else
 fi
 
 sha12() { sha256sum "$1" | cut -c1-12; }
+SPEC=$($NONET "$BIN" version 2>/dev/null | sed -n 's/.*"spec_version": *\([0-9][0-9]*\).*/\1/p' | head -n 1)
+if [ -n "$SPEC" ]; then
+  SPEC_ARGS="--spec $SPEC"; SPEC_NOTE="spec $SPEC from the binary"
+else
+  SPEC_ARGS=""; SPEC_NOTE="spec from each seed: the binary has no version subcommand"
+fi
 
 # fixture | seed block B | candidate pin (sha12) | expected last line of verify.py
 FIXTURES="golden1|9632036|6a52e26f4cc1|PAIR B=9632036 128 of 128 subnets bit-equal on the 13 counters (emit set 128, drained 0)
@@ -51,7 +59,8 @@ while IFS='|' read -r name b pin want; do
   [ -f "$cand" ] && sha=$(sha12 "$cand")
   verify_rc=-; last=-
   if [ "$step_rc" -eq 0 ] && [ "$sha" = "$pin" ]; then
-    $NONET python3 -I -B "$VERIFY" "$seed" "$cand" "$child" > "$out/verify.log" 2>&1
+    # shellcheck disable=SC2086
+    $NONET python3 -I -B "$VERIFY" $SPEC_ARGS "$seed" "$cand" "$child" > "$out/verify.log" 2>&1
     verify_rc=$?
     last=$(tail -n 1 "$out/verify.log")
   fi
@@ -67,5 +76,5 @@ done <<EOF
 $FIXTURES
 EOF
 
-echo "GOLDEN_SUMMARY $passed of $total fixtures PASS (binary sha12=$(sha12 "$BIN"); $NOTE)"
+echo "GOLDEN_SUMMARY $passed of $total fixtures PASS (binary sha12=$(sha12 "$BIN"); $SPEC_NOTE; $NOTE)"
 [ "$passed" -eq "$total" ]
