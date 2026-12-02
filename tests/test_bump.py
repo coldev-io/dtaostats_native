@@ -472,6 +472,24 @@ STUB_RUN_SH = """#!/bin/sh
 echo "RUN_SUMMARY suites=1 passed=1 failed=0 skipped=0 tests=1 (stub=1) mode: stand-in"
 """
 
+# Stand-ins put first on PATH by two tests, each slow on one file only. {real} is the real command.
+SLOW_CP = """#!/bin/sh
+# cp, slow when it puts Cargo.lock back from before/ (the second copy of the bump's restore), so
+# that a test can send a signal while the restore runs. It marks the moment in $SLOW_CP_MARK.
+case "$1" in
+  */before/Cargo.lock) : > "$SLOW_CP_MARK"; sleep 2 ;;
+esac
+exec {real} "$@"
+"""
+SLOW_SHA256SUM = """#!/bin/sh
+# sha256sum, slow on before/Cargo.toml (the first line after BUMP_SUMMARY reads it), so that a
+# reader that quits right after BUMP_SUMMARY is gone before the next line is written.
+case "$1" in
+  */before/Cargo.toml) sleep 1 ;;
+esac
+exec {real} "$@"
+"""
+
 
 def sha(path):
     with open(path, "rb") as f:
@@ -692,12 +710,138 @@ class BumpRun(unittest.TestCase):
         r, out = self.bump(prefix=("bash", "-c", 'exec "$@" >&-', "_"), FAKE_BUILD_FAIL="1")
         self.assertEqual(r.returncode, 2, out)
         stops = [ln for ln in r.stderr.splitlines() if "BUMP STOP" in ln]
-        self.assertEqual(stops, ["BUMP STOP at step a: the bump's standard output or standard error is closed; "
-                                 "nothing was changed"], r.stderr)
+        self.assertEqual(stops, ["BUMP STOP at step a: the bump's standard output is closed; nothing was changed"],
+                         r.stderr)
         self.assertEqual(r.stdout, "")
         self.assertFalse(os.path.exists(os.path.join(self.repo, "target/bump")), out)
         for f, h in self.before.items():
             self.assertEqual(sha(os.path.join(self.repo, f)), h, f)
+
+    def test_a_reader_that_quits_mid_run_leaves_the_files_as_they_were(self):
+        """`tools/bump.sh | <a reader that quits>`: the bump's next write finds no reader. It stops
+        there with exit 1 and puts both files back; its stop line goes to standard error."""
+        self.make()
+        for after in ("start", "b", "c", "d"):
+            marker = "BUMP start" if after == "start" else f"STEP {after} ok"
+            with self.subTest(reader_quits_after=marker):
+                err = os.path.join(self.tmp, f"stderr-{after}")
+                with open(err, "w") as ef:
+                    p = subprocess.Popen(self.cmd(), stdout=subprocess.PIPE, stderr=ef, text=True,
+                                         env=self.env(FAKE_BUILD_SLEEP="1"))
+                    try:
+                        seen = []
+                        for line in p.stdout:
+                            seen.append(line)
+                            if line.startswith(marker):
+                                break
+                        p.stdout.close()
+                        rc = p.wait(timeout=120)
+                    finally:
+                        if p.poll() is None:
+                            p.kill()
+                            p.wait()
+                with open(err) as f:
+                    text = f.read()
+                self.assertTrue(seen and seen[-1].startswith(marker), "".join(seen))
+                self.assertEqual(rc, 1, text)
+                if after == "start":
+                    # Quit before any step: the stop comes early (no file changed yet, nothing to restore).
+                    self.assertRegex(text, r"BUMP STOP at step [a-h]: its output has no reader any more \(the "
+                                           r"command reading it quit\)\n")
+                    for f, h in self.before.items():
+                        self.assertEqual(sha(os.path.join(self.repo, f)), h, f)
+                    continue
+                self.assertRegex(text, r"BUMP STOP at step [c-h]: its output has no reader any more \(the command "
+                                       r"reading it quit\)\n")
+                self.assertIn("BUMP NOTE Cargo.toml and Cargo.lock are restored, byte-equal to before the bump", text)
+                self.assert_unchanged()
+
+    def test_a_reader_that_quits_after_the_summary_leaves_the_finished_bump(self):
+        """`tools/bump.sh | head`: a reader that quits right after the BUMP_SUMMARY line saw a finished
+        bump, and it stays finished: exit 0, no stop, the new Cargo.toml kept, and the rest of the
+        summary on standard error. A slow sha256sum (a stand-in) makes the reader quit before the
+        next line is written."""
+        self.make()
+        slow = os.path.join(self.tmp, "slow-bin")
+        write(os.path.join(slow, "sha256sum"), SLOW_SHA256SUM.format(real=shutil.which("sha256sum")), 0o755)
+        env = self.env()
+        env["PATH"] = slow + os.pathsep + env["PATH"]
+        err = os.path.join(self.tmp, "stderr-summary")
+        with open(err, "w") as ef:
+            p = subprocess.Popen(self.cmd(), stdout=subprocess.PIPE, stderr=ef, text=True, env=env)
+            try:
+                seen = []
+                for line in p.stdout:
+                    seen.append(line)
+                    if line.startswith("BUMP_SUMMARY"):
+                        break
+                p.stdout.close()
+                rc = p.wait(timeout=120)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+        with open(err) as f:
+            text = f.read()
+        self.assertTrue(seen and seen[-1].startswith("BUMP_SUMMARY"), "".join(seen))
+        self.assertEqual(rc, 0, text)
+        self.assertNotIn("BUMP STOP", text)
+        self.assertNotIn("restored", text)
+        self.assertRegex(text, r"(?m)^  Cargo\.toml  [0-9a-f]{12} -> [0-9a-f]{12}, ")
+        self.assertIn("  left        review git diff Cargo.toml Cargo.lock and commit them", text)
+        with open(os.path.join(self.repo, "Cargo.toml"), encoding="utf-8") as f:
+            self.assertIn(f'rev = "{self.sha}"', f.read())
+        for f, h in self.before.items():
+            self.assertEqual(sha(os.path.join(self.wd, "before", f)), h, f"before/{f}")
+
+    def test_a_second_signal_during_the_restore_is_ignored_until_both_files_are_back(self):
+        """A failed build stops the bump and starts the restore. A slow cp (a stand-in) holds the copy
+        of Cargo.lock while a second signal comes: a TERM to the bump's shell alone, or a Ctrl-C to
+        the whole process group. Neither stops the restore half way: both files are back, exit 1,
+        one stop line."""
+        self.make()
+        slow = os.path.join(self.tmp, "slow-bin")
+        write(os.path.join(slow, "cp"), SLOW_CP.format(real=shutil.which("cp")), 0o755)
+        mark = os.path.join(self.tmp, "restore-started")
+        for sig, group in ((signal.SIGTERM, False), (signal.SIGINT, True)):
+            with self.subTest(signal=sig.name, to_the_group=group):
+                if os.path.exists(mark):
+                    os.unlink(mark)
+                env = self.env(FAKE_BUILD_FAIL="1")
+                env.update(PATH=slow + os.pathsep + env["PATH"], SLOW_CP_MARK=mark)
+                p = subprocess.Popen(self.cmd(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                     env=env, start_new_session=True)
+                try:
+                    deadline = time.monotonic() + 60
+                    while not os.path.exists(mark):
+                        self.assertIsNone(p.poll(), "the bump ended before its restore started")
+                        self.assertLess(time.monotonic(), deadline, "the restore did not start")
+                        time.sleep(0.02)
+                    if group:
+                        os.killpg(p.pid, sig)
+                    else:
+                        p.send_signal(sig)
+                    out, _ = p.communicate(timeout=60)
+                finally:
+                    if p.poll() is None:
+                        os.killpg(p.pid, signal.SIGKILL)
+                        p.wait()
+                self.assertEqual(p.returncode, 1, out)
+                stops = [ln for ln in out.splitlines() if ln.startswith("BUMP STOP")]
+                self.assertEqual(len(stops), 1, out)
+                self.assertTrue(stops[0].startswith("BUMP STOP at step e: the build failed"), stops[0])
+                self.assertIn("BUMP NOTE Cargo.toml and Cargo.lock are restored, byte-equal to before the bump", out)
+                self.assert_unchanged()
+
+    def test_a_closed_error_output_still_restores_after_a_failure(self):
+        """A closed standard error is not detected at the start (bash takes descriptor 2 for the
+        script file); a failure past step c still puts both files back, its stop line on stdout."""
+        self.make()
+        r, out = self.bump(prefix=("bash", "-c", 'exec "$@" 2>&-', "_"), FAKE_BUILD_FAIL="1")
+        self.assertEqual(r.returncode, 1, out)
+        self.assertIn("BUMP STOP at step e: the build failed", r.stdout)
+        self.assertIn("BUMP NOTE Cargo.toml and Cargo.lock are restored, byte-equal to before the bump", r.stdout)
+        self.assert_unchanged()
 
     def test_a_later_run_never_overwrites_the_copies_from_before(self):
         self.make()
