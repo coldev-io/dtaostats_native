@@ -6,7 +6,8 @@
 # The steps run in order. The first failure stops the bump with one line
 # "BUMP STOP at step <x>: <what to check>" and exit 1. A stop, or an interrupt, first puts
 # Cargo.toml and Cargo.lock back byte for byte as they were before the bump, so a failed bump
-# leaves the repository as it found it.
+# leaves the repository as it found it. Ctrl-C stops at once. A TERM sent to this shell alone
+# waits until the running command (a cargo container can take minutes) ends, then stops.
 #   a  Get subtensor's root Cargo.toml and Cargo.lock, the manifests of its vendored patch crates,
 #      and the runtime and pallet sources, all at that commit. With --src they are read from the
 #      local clone (git show / git archive); without it, that one commit is fetched from
@@ -23,9 +24,10 @@
 #   d  Regenerate Cargo.lock: start from subtensor's own Cargo.lock and let cargo prune it to our
 #      graph (cargo fetch in the pinned rust image), so every crate we share with subtensor stays
 #      at subtensor's version.
-#   e  Build (cargo build --release --locked) and print the binary's runtime version, when the
-#      binary has a `version` subcommand; a version that is not the spec_version of the runtime
-#      source at the new commit stops the bump.
+#   e  Build (cargo build --release --locked) and print the binary's runtime version. A version
+#      that is not the spec_version of the runtime source at the new commit stops the bump, and so
+#      does a `version` subcommand that fails or prints no spec_version. A binary whose usage
+#      names no `version` subcommand (an older one) is noted and the check skipped.
 #   f  Run the unit tests (cargo test) and tests/run.sh with the new binary, which also runs
 #      tests/golden.sh. When the runtime's spec_version is not the one the golden pairs were
 #      recorded at, the golden suite is skipped: the replay refuses such a seed.
@@ -56,6 +58,9 @@
 # before/: it keeps it when it equals our files, and stops when it does not (copy the files back
 # from there, or remove that directory, then run again).
 set -u -o pipefail
+# Where this run's own output goes (the terminal, or whatever ran us), kept on two spare
+# descriptors: a stop can come while a step's output is sent to its log.
+exec {OUT_FD}>&1 {ERR_FD}>&2
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HERE=$ROOT/tools/bump
@@ -104,6 +109,7 @@ restore() {
   fi
 }
 stop() {
+  exec 1>&"$OUT_FD" 2>&"$ERR_FD"
   trap - INT TERM HUP
   echo "BUMP STOP at step $STEP: $*"
   restore
@@ -123,7 +129,14 @@ why() {
   local m=""
   m=$(grep -m 1 '^LOCK_TIMEOUT ' "$1" 2>/dev/null) \
     || m=$(grep -m 1 -i -E "$2" "$1" 2>/dev/null) \
-    || m=$(grep -v '^LOCK_WAIT_S ' "$1" 2>/dev/null | tail -n 1)
+    || m=$(last "$1")
+  printf '%s' "$m"
+}
+# last <log>: the last line of a log that is not blank, else a note that it is empty, so that a
+# stop line never ends in ": ".
+last() {
+  local m
+  m=$(grep -v -e '^LOCK_WAIT_S ' -e '^[[:space:]]*$' "$1" 2>/dev/null | tail -n 1)
   printf '%s' "${m:-its log is empty}"
 }
 # waited <log>: the seconds a container waited for the lock, from the first line of its log.
@@ -215,7 +228,7 @@ WD=$ROOT/target/bump/${SHA:0:12}
 # before/ is never overwritten: an earlier run's copies are kept when they equal our files now.
 if [ -d "$WD/before" ]; then
   cmp -s "$WD/before/Cargo.toml" Cargo.toml && cmp -s "$WD/before/Cargo.lock" Cargo.lock \
-    || stop "$WD/before/ holds the Cargo.toml and Cargo.lock from an earlier bump to this commit, and ours differ from them; it is never overwritten: copy those files back, or remove $WD, then run again"
+    || stop "$WD/before/ holds the Cargo.toml and Cargo.lock from an earlier bump to this commit, and ours differ from them. After a bump to this commit that finished, that is expected and nothing is left to do (remove $WD to run it again). Otherwise copy those files back, or remove $WD, then run again; before/ is never overwritten"
   echo "BUMP NOTE kept $WD/before/ from an earlier run (it equals our Cargo.toml and Cargo.lock)"
 fi
 for x in "$WD"/*; do
@@ -234,7 +247,7 @@ fi
 sgit show "$SHA:Cargo.toml" > "$WD/subtensor-Cargo.toml" || stop "cannot read Cargo.toml at $SHA from $SRC"
 sgit show "$SHA:Cargo.lock" > "$WD/subtensor-Cargo.lock" || stop "cannot read Cargo.lock at $SHA from $SRC"
 py "$HERE/manifest.py" vendor-paths --upstream "$WD/subtensor-Cargo.toml" > "$WD/vendor-paths.log" 2>&1 \
-  || stop "cannot list the vendored patch crates of subtensor's Cargo.toml: $(tail -n 1 "$WD/vendor-paths.log")"
+  || stop "cannot list the vendored patch crates of subtensor's Cargo.toml: $(last "$WD/vendor-paths.log")"
 while IFS= read -r p; do
   mkdir -p "$WD/vendor/$p" && sgit show "$SHA:$p/Cargo.toml" > "$WD/vendor/$p/Cargo.toml" \
     || stop "cannot read $p/Cargo.toml at $SHA from $SRC"
@@ -259,9 +272,9 @@ grep -v '^DECLS_FILE ' "$WD/decls.log"
 DECLS_SUMMARY=$(grep '^DECLS_SUMMARY' "$WD/decls.log")
 case $rc in
   0) [ -n "$DECLS_SUMMARY" ] || stop "the declarations check gave no summary line (see $WD/decls.log)" ;;
-  1) [ -n "$DECLS_SUMMARY" ] || stop "the declarations check failed before its result (exit 1): $(tail -n 1 "$WD/decls.log")"
+  1) [ -n "$DECLS_SUMMARY" ] || stop "the declarations check failed before its result (exit 1): $(last "$WD/decls.log")"
      stop "storage declarations changed (lines above); the items and decls files and the golden pairs must be checked by hand before this release is used" ;;
-  *) stop "the declarations check could not run (exit $rc, an input error, not a declaration change): $(tail -n 1 "$WD/decls.log")" ;;
+  *) stop "the declarations check could not finish (exit $rc): it could not read an input, or its parser met a source shape it does not know; check the declarations by hand: $(last "$WD/decls.log")" ;;
 esac
 DECLS_EQUAL=$(grep -c '^DECLS_FILE .* byte-equal$' "$WD/decls.log")
 DECLS_N=$(grep -c '^DECLS_FILE ' "$WD/decls.log")
@@ -274,7 +287,7 @@ done_step "${DECLS_SUMMARY#DECLS_SUMMARY }; re-derived files byte-equal to ours:
 # ---- c: our Cargo.toml -------------------------------------------------------------------------
 STEP=c
 py "$HERE/manifest.py" trial --ours Cargo.toml --upstream "$WD/subtensor-Cargo.toml" --sha "$SHA" \
-  --vendor "$WD/vendor" --out "$WD/trial/Cargo.toml" > "$WD/trial-manifest.log" 2>&1 || stop "$(tail -n 1 "$WD/trial-manifest.log")"
+  --vendor "$WD/vendor" --out "$WD/trial/Cargo.toml" > "$WD/trial-manifest.log" 2>&1 || stop "the trial manifest could not be written: $(last "$WD/trial-manifest.log")"
 printf 'fn main() {}\n' > "$WD/trial/src/main.rs"
 cp "$WD/subtensor-Cargo.lock" "$WD/trial/Cargo.lock"
 container trial "target/bump/${SHA:0:12}/trial" cargo fetch > "$WD/trial-fetch.log" 2>&1 \
@@ -282,7 +295,7 @@ container trial "target/bump/${SHA:0:12}/trial" cargo fetch > "$WD/trial-fetch.l
 WAITS="$WAITS c=$(waited "$WD/trial-fetch.log")"
 py "$HERE/manifest.py" final --ours Cargo.toml --upstream "$WD/subtensor-Cargo.toml" --sha "$SHA" \
   --vendor "$WD/vendor" --unused-from "$WD/trial/Cargo.lock" --out "$WD/Cargo.toml.new" > "$WD/manifest.log" 2>&1 \
-  || stop "$(tail -n 1 "$WD/manifest.log")"
+  || stop "the new Cargo.toml could not be written: $(last "$WD/manifest.log")"
 grep -v '^DEP ' "$WD/manifest.log"
 CHANGED=1
 cp "$WD/Cargo.toml.new" Cargo.toml || stop "cannot write Cargo.toml"
@@ -298,7 +311,7 @@ WAITS="$WAITS d=$(waited "$WD/lock-fetch.log")"
 py "$HERE/manifest.py" unused Cargo.lock > "$WD/lock-unused.log" 2>&1 \
   || stop "the new Cargo.lock still lists unused patch entries: $(grep -c '^UNUSED ' "$WD/lock-unused.log") (see $WD/lock-unused.log)"
 py "$HERE/manifest.py" lockdiff "$WD/before/Cargo.lock" Cargo.lock > "$WD/lockdiff.log" 2>&1 \
-  || stop "cannot compare the old and new Cargo.lock: $(tail -n 1 "$WD/lockdiff.log")"
+  || stop "cannot compare the old and new Cargo.lock: $(last "$WD/lockdiff.log")"
 LOCKDIFF=$(head -n 1 "$WD/lockdiff.log")
 cat "$WD/lockdiff.log"
 done_step "Cargo.lock $(sha12 "$WD/before/Cargo.lock") -> $(sha12 Cargo.lock) ($LOCKDIFF; $(waited "$WD/lock-fetch.log"))"
@@ -311,16 +324,25 @@ container build . cargo build --release --locked "${OFF[@]}" > "$WD/build.log" 2
 WAITS="$WAITS e=$(waited "$WD/build.log")"
 BIN=$ROOT/target/release/$NAME
 [ -x "$BIN" ] || stop "no binary at $BIN"
-VERSION=$($NONET "$BIN" version 2>/dev/null | head -n 1); vrc=$?
-if [ -n "$VERSION" ] && [ "$vrc" = 0 ]; then
-  echo "VERSION $VERSION"
-  BIN_SPEC=$(printf '%s' "$VERSION" | sed -n 's/.*"spec_version": *\([0-9][0-9]*\).*/\1/p')
-  [ -z "$BIN_SPEC" ] || [ "$BIN_SPEC" = "$NEW_SPEC" ] \
+# The whole output of `version` is read first and line 1 taken from it (no pipe that could break).
+VOUT=$($NONET "$BIN" version 2> "$WD/version.err"); vrc=$?
+VERSION=${VOUT%%$'\n'*}
+SPEC_RE='"spec_version": *([0-9]+)'
+if [ "$vrc" != 0 ]; then
+  # An older binary prints its usage, which names no version subcommand; anything else is a failure.
+  if [ -z "$VOUT" ] && grep -q '^usage:' "$WD/version.err" && ! grep -qw version "$WD/version.err"; then
+    VERSION="absent (the binary has no version subcommand; skipped)"
+  else
+    stop "the binary's version subcommand failed (exit $vrc): $(last "$WD/version.err")"
+  fi
+elif [[ $VERSION =~ $SPEC_RE ]]; then
+  BIN_SPEC=${BASH_REMATCH[1]}
+  [ "$BIN_SPEC" = "$NEW_SPEC" ] \
     || stop "the binary's runtime is spec_version $BIN_SPEC, but runtime/src/lib.rs at ${SHA:0:12} says $NEW_SPEC"
 else
-  VERSION="absent (the binary has no version subcommand; skipped)"
-  echo "VERSION $VERSION"
+  stop "the binary's version subcommand printed no spec_version on its first line: ${VERSION:-an empty line}"
 fi
+echo "VERSION $VERSION"
 done_step "built $NAME ($(waited "$WD/build.log")), binary sha12 $(sha12 "$BIN") ($(grep -m 1 'Finished' "$WD/build.log" | sed 's/^ *//'))"
 
 # ---- f: tests ------------------------------------------------------------------------------------
