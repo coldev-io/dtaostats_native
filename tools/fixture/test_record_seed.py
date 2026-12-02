@@ -1,4 +1,6 @@
-"""Offline tests for record_seed.py: no network. Run: python3 -I tools/fixture/test_record_seed.py"""
+"""Offline tests for record_seed.py. Run them with no network at all: tools/fixture/run-tests.sh
+(unshare -rn python3 -I -B test_record_seed.py). Every test also runs with urlopen patched to
+fail, and the URLs it passes cannot resolve."""
 import contextlib
 import hashlib
 import io
@@ -18,6 +20,21 @@ import record_seed as rs  # noqa: E402
 HEAD = "0x" + "11" * 32
 PARENT = "0x" + "22" * 32
 ROOT = "0x" + "33" * 32
+URL = "https://node.invalid:443"  # .invalid never resolves (RFC 2606)
+NO_NET = mock.Mock(side_effect=AssertionError("a test reached for the network"))
+_PATCHES = [mock.patch.object(rs.urllib.request, "urlopen", NO_NET),
+            mock.patch.object(rs.time, "sleep")]
+
+
+def setUpModule():
+    """No test may reach a node: a test that needs one patches its own fake over this."""
+    for p in _PATCHES:
+        p.start()
+
+
+def tearDownModule():
+    for p in reversed(_PATCHES):
+        p.stop()
 
 
 def fake_node(netuids=(0, 1, 2), block=100):
@@ -106,7 +123,7 @@ class Recording(unittest.TestCase):
         items = os.path.join(HERE, "counter-items.txt")
         with mock.patch.object(rs.Rpc, "call", fake_node()):
             rc, text = self.run_main(["--items", items, "--no-accounts", "--block", "100",
-                                      "--out", self.out, "--seal", "--url", "http://u:p@127.0.0.1:9/?k=v"])
+                                      "--out", self.out, "--seal", "--url", "http://u:p@node.invalid:9/?k=v"])
         self.assertEqual(rc, 0)
         self.assertEqual(stat.S_IMODE(os.stat(self.out).st_mode), 0)
         with open(self.out + ".meta.json") as f:
@@ -123,14 +140,14 @@ class Recording(unittest.TestCase):
             data = f.read()
         self.assertEqual(hashlib.sha256(data).hexdigest(), meta["sha256"])
         rec = json.loads(data)
-        self.assertEqual(rec["endpoint"], "http://127.0.0.1:9/")
+        self.assertEqual(rec["endpoint"], "http://node.invalid:9/")
         self.assertEqual(len(rec["kv"]), meta["keys"])
 
     def test_stop_on_429_without_retry(self):
-        err = urllib.error.HTTPError("http://127.0.0.1:9", 429, "Too Many Requests", {}, None)
+        err = urllib.error.HTTPError(URL, 429, "Too Many Requests", {}, None)
         items = os.path.join(HERE, "counter-items.txt")
         with mock.patch.object(rs.urllib.request, "urlopen", side_effect=err) as op:
-            rc, text = self.run_main(["--items", items, "--out", self.out, "--url", "http://127.0.0.1:9"])
+            rc, text = self.run_main(["--items", items, "--out", self.out, "--url", URL])
         self.assertEqual(rc, 1)
         self.assertEqual(op.call_count, 1)
         self.assertIn("STOPPED: HTTP 429", text)
@@ -138,14 +155,25 @@ class Recording(unittest.TestCase):
     def test_any_error_stops_without_retry(self):
         items = os.path.join(HERE, "counter-items.txt")
         for err in (urllib.error.URLError("refused"),
-                    urllib.error.HTTPError("http://127.0.0.1:9", 500, "Server Error", {}, None)):
+                    urllib.error.HTTPError(URL, 500, "Server Error", {}, None)):
             with mock.patch.object(rs.urllib.request, "urlopen", side_effect=err) as op, \
                     mock.patch.object(rs.time, "sleep") as sl:
-                rc, text = self.run_main(["--items", items, "--url", "http://127.0.0.1:9"])
+                rc, text = self.run_main(["--items", items, "--url", URL])
             self.assertEqual(rc, 1)
             self.assertEqual(op.call_count, 1)
             self.assertEqual(sl.call_count, 0)
             self.assertIn("STOPPED:", text)
+
+    def test_url_is_required(self):
+        items = os.path.join(HERE, "counter-items.txt")
+        calls = NO_NET.call_count
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as ctx, contextlib.redirect_stderr(err):
+            rs.main(["--items", items, "--out", self.out])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--url is required", err.getvalue())
+        self.assertEqual(NO_NET.call_count, calls)
+        self.assertFalse(os.path.exists(self.out))
 
     def test_guards(self):
         items = os.path.join(HERE, "counter-items.txt")

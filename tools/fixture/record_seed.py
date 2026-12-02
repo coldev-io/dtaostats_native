@@ -199,7 +199,7 @@ def main(argv=None):
     if prefix("System", "Account").hex() != KNOWN_SYSTEM_ACCOUNT:
         sys.exit("twox128 self-check failed")
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", default="https://entrypoint-finney.opentensor.ai:443")
+    ap.add_argument("--url", help="the node to read (required unless --plan; there is no default node)")
     ap.add_argument("--items", required=True, help="items file (seed-items.txt or counter-items.txt)")
     ap.add_argument("--out", help="output JSON (not needed with --plan)")
     ap.add_argument("--block", type=int, help="block number; default = the finalized head")
@@ -211,6 +211,8 @@ def main(argv=None):
     ap.add_argument("--seal", action="store_true",
                     help="after writing --out: print its sha256, write <out>.meta.json, chmod 000 <out>")
     args = ap.parse_args(argv)
+    if not args.plan and not args.url:
+        ap.error("--url is required: there is no default node")
     if args.min_gap < 2.0:
         sys.exit("--min-gap below 2 s is not allowed (light reads)")
     if args.chunk > 500:
