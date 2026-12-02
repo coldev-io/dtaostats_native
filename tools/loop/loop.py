@@ -3,8 +3,10 @@
 Run: python3 tools/loop/loop.py      (every setting is in tools/loop/config.py, read from the
 environment)
 
-At start it asks the binary for its compiled runtime spec version (`BIN version`, one JSON line);
-without an answer it stops. Then, again and again:
+At start it asks the binary for its compiled runtime spec version (`BIN version`, one JSON line).
+Without an answer it stays up but reads nothing: one ERROR line naming the fix, the latest file
+marked stale once (so the health check fails), no node call, and the binary asked again every poll;
+reading starts with one INFO line once it answers. Then, again and again:
   a. read the finalized head hash; a hash already seen means no new block yet;
   b. read the block number at that hash (with the runtime version, Timestamp.Now and the other
      values of the info post, one post). If blocks were missed since the last one read: when the
@@ -29,8 +31,8 @@ A block that takes longer than the next one to come just leads to a jump at (b):
 Logs go to stdout: one INFO line per block (block, rows, calls, MB, seconds, the forecast age, the
 meter, flags), WARN lines, a few INFO lines at start, and stage lines at DEBUG.
 SIGTERM or SIGINT ends the loop between blocks. Exit codes: 0 after a stop signal or MAX_BLOCKS
-files; 2 a bad setting or a binary that cannot tell its spec version; 4 the next reads would pass
-MAX_CALLS (not sent).
+files; 2 a bad setting; 4 the next reads would pass MAX_CALLS (not sent). A binary that cannot
+tell its spec version is not an exit (see above), so a container restart policy cannot loop on it.
 When the node refuses requests (HTTP 403 or 429), reading stops at once: one ERROR line, the
 latest file is rewritten once marked stale (so the health check fails), and the process stays up
 with no further node call until it is restarted. It never exits on a refusal, so a container
@@ -73,16 +75,15 @@ EXIT_STOPPED, EXIT_SETUP, EXIT_RUN_CAP = 0, 2, 4
 SAVED_SIM_MAX_AGE = 7_200  # blocks: at start, a saved simulation result older than this is not carried
 STALE_FIX = "rebuild for the node's release: tools/bump.sh <that release's subtensor commit>"
 REFUSED_FIX = "check the node's rate limit, then restart this process"
+BIN_FIX = ("point BIN at this build's native binary, one that answers `version` with one JSON line "
+           "holding spec_version; the loop asks it again every poll")
+BIN_STALE = "the binary does not answer `version`; no block is read"
 
 log = logging.getLogger("dtaostats.loop")
 
 
-class Stop(Exception):
-    """A named reason to stop the loop."""
-
-    def __init__(self, name, text, code):
-        super().__init__(f"{name}: {text}")
-        self.name, self.code = name, code
+class BinUnusable(Exception):
+    """BIN does not answer `version` with its runtime spec version."""
 
 
 def setup_logging(level):
@@ -114,12 +115,13 @@ def unshare_allowed():
 
 
 def compiled_spec(binary):
-    """The runtime spec version compiled into the binary, from BIN version (one JSON line)."""
+    """The runtime spec version compiled into the binary, from BIN version (one JSON line); raises
+    BinUnusable when there is none."""
     try:
         p = subprocess.run([binary, "version"], stdin=subprocess.DEVNULL, capture_output=True,
                            timeout=VERSION_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as e:
-        raise Stop("BIN_VERSION", f"cannot run {binary!r} version: {e}; fix the BIN setting", EXIT_SETUP)
+        raise BinUnusable(f"cannot run {binary!r} version: {e}")
     lines = [ln for ln in p.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
     try:
         if p.returncode != 0 or len(lines) != 1:
@@ -128,8 +130,7 @@ def compiled_spec(binary):
         if not isinstance(spec, int) or isinstance(spec, bool):
             raise ValueError("spec_version is not an integer")
     except (ValueError, KeyError, TypeError) as e:
-        raise Stop("BIN_VERSION", f"{binary!r} version gave no spec_version ({e}); the loop needs a binary "
-                   "that answers `version` with one JSON line; fix the BIN setting", EXIT_SETUP)
+        raise BinUnusable(f"{binary!r} version gave no spec_version ({e})")
     return spec
 
 
@@ -154,6 +155,8 @@ class Loop:
         self.meter_total = {"blocks": 0, "subnet_blocks": 0, "equal": 0}
         self.stale = None  # set while the node runs another runtime spec: the output is frozen
         self.refused = None  # set once the node refused us (HTTP 403 / 429): no node call until a restart
+        self.bin_error = None  # set while BIN does not answer `version`: no node call until it does
+        self.deferred_refusal = None  # a refusal of the add-on post, raised once the block file is written
         self.node_down = False
         self.backoff = 0.0
         self.pending_flags = []
@@ -180,8 +183,7 @@ class Loop:
             for name in os.listdir(d):  # temp files of an interrupted write
                 if name.startswith(".tmp-"):
                     os.unlink(os.path.join(d, name))
-        self.spec = compiled_spec(self.cfg.bin)
-        self.bin_sha12 = sha12_file(self.cfg.bin)
+        self._check_bin()
         if unshare_allowed():
             self.nonet = ["unshare", "-rn"]
         else:
@@ -190,10 +192,30 @@ class Loop:
                      "network namespace (the binary has no network code)")
         self.sims = simrunner.SimRunner(self.cfg, self.nonet, seeder.DECLS, log, clock=self.clock)
         self.sims.load()
-        log.info("start version=%s node=%s spacing_s=%g spec_version=%d bin_sha12=%s out_dir=%s "
+        log.info("start version=%s node=%s spacing_s=%g spec_version=%s bin_sha12=%s out_dir=%s "
                  "retention_blocks=%d horizons=%s sim=%s", VERSION, self.endpoint, self.cfg.request_spacing,
-                 self.spec, self.bin_sha12, self.cfg.out_dir, self.cfg.retention_blocks,
-                 ",".join(map(str, self.cfg.horizons)), "on" if self.sims.enabled else "off")
+                 "-" if self.spec is None else self.spec, self.bin_sha12 or "-", self.cfg.out_dir,
+                 self.cfg.retention_blocks, ",".join(map(str, self.cfg.horizons)),
+                 "on" if self.sims.enabled else "off")
+
+    def _check_bin(self):
+        """Ask BIN for its runtime spec; True when it answers. The first failure logs one ERROR line
+        naming the fix and marks the latest file stale once; while it lasts the loop makes no node
+        call and asks again every poll; the answer that ends it logs one INFO line."""
+        try:
+            spec = compiled_spec(self.cfg.bin)
+            sha12 = sha12_file(self.cfg.bin)
+        except (BinUnusable, OSError) as e:
+            if self.bin_error is None:
+                self.bin_error = str(e)
+                log.error("%s (%s); fix: %s", BIN_STALE, e, BIN_FIX)
+                self._mark_stale(BIN_STALE, BIN_FIX)
+            return False
+        if self.bin_error is not None:
+            log.info("the binary answers `version` again (runtime spec %d, sha12 %s): reading starts", spec, sha12)
+            self.bin_error = None
+        self.spec, self.bin_sha12 = spec, sha12
+        return True
 
     def run(self):
         try:
@@ -207,9 +229,6 @@ class Loop:
             else:
                 log.info("stopped by a signal after block %s", self.last_block)
             return EXIT_STOPPED
-        except Stop as e:
-            log.error("STOP %s", e)
-            return e.code
         except seeder.RunCap as e:
             log.error("STOP RUN_CALL_CAP: %s (posts sent: %d)", e, self.rpc.run_calls)
             return EXIT_RUN_CAP
@@ -229,6 +248,8 @@ class Loop:
             self.pending_flags.append(f"sim_{ended}")
         if self.refused is not None:
             return None, self.cfg.poll_seconds  # no node call until the process is restarted
+        if self.bin_error is not None and not self._check_bin():
+            return None, self.cfg.poll_seconds  # no node call until the binary answers `version`
         try:
             return self._poll()
         except seeder.NodeRefused as e:
@@ -239,9 +260,15 @@ class Loop:
         """The node refused us: stop reading for good (until a restart), say so once, and mark the
         latest file stale once so that the health check fails."""
         self.refused = {"status": err.status}
+        self.deferred_refusal = None
         log.error("the node refused requests with HTTP %d; reading has stopped; check the node's rate limit, "
                   "then restart (NODE_URL=%s)", err.status, self.endpoint)
-        reason = f"the node refused requests with HTTP {err.status}; reading has stopped"
+        self._mark_stale(f"the node refused requests with HTTP {err.status}; reading has stopped", REFUSED_FIX)
+
+    def _mark_stale(self, reason, fix):
+        """Rewrite the latest file once, its last content marked stale with this reason and fix, so that
+        the health check fails. With no readable latest file there is nothing to mark: one WARN line
+        (the health check fails on its absence)."""
         try:
             with open(self.latest, "rb") as f:
                 previous = f.read()
@@ -250,9 +277,9 @@ class Loop:
             log.warning("no readable %s to mark stale: the health check fails on its absence", self.latest)
             return
         since = shown + 1 if isinstance(shown, int) else None  # the first block the file does not show
-        data = document.stale_bytes(previous, reason=reason, fix=REFUSED_FIX, since=since, info=None,
+        data = document.stale_bytes(previous, reason=reason, fix=fix, since=since, info=None,
                                     version=VERSION, horizons=self.cfg.horizons, binary_sha12=self.bin_sha12,
-                                    meter_total=self.meter_total, counters=self.rpc.counters)
+                                    meter_total=self.meter_total, counters=self.rpc.counters, now=self.wall())
         try:
             document.replace_file(self.latest, data)
         except OSError as e:
@@ -568,7 +595,7 @@ class Loop:
         else:
             data = document.stale_bytes(previous, reason=reason, fix=STALE_FIX, since=H, info=info, version=VERSION,
                                         horizons=self.cfg.horizons, binary_sha12=self.bin_sha12,
-                                        meter_total=self.meter_total, counters=counters)
+                                        meter_total=self.meter_total, counters=counters, now=self.wall())
             document.replace_file(self.latest, data)
             flags.append("stale")
             log.warning("%s (block %d): output frozen, dtaostats.json marked stale; checking again every poll",

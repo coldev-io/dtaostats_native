@@ -853,8 +853,10 @@ class SpecChange(unittest.TestCase):
         seed = golden_seed("golden2")
         other = seed["spec_version"] + 1
         h = Harness(self, spec_chain(seed, [other])).start()
+        h.loop.wall = lambda: 1_800_000_000.5  # the file's time comes from the loop's clock
         self.assertIsNone(h.at(0))
         doc, _ = check_file(self, os.path.join(h.out, "dtaostats.json"))
+        self.assertEqual(doc["time"], 1_800_000_000.5)
         self.assertEqual([k for k in doc if k.startswith("sn")], [])
         self.assertEqual((doc["meta"]["stale"], doc["meta"]["stale_since"]), (True, seed["block"]))
         self.assertEqual(doc["meta"]["stale_fix"], STALE_FIX)
@@ -1048,28 +1050,128 @@ class Caps(unittest.TestCase):
 
 
 class BinVersion(unittest.TestCase):
-    def test_a_failed_version_stops_the_loop_at_start_with_one_line(self):
-        out = tempfile.mkdtemp(prefix="loop-test-")
-        self.addCleanup(shutil.rmtree, out, True)
-        old = os.environ.get("LOOP_TEST_SPEC")
-        self.addCleanup(lambda: os.environ.pop("LOOP_TEST_SPEC", None) if old is None
-                        else os.environ.__setitem__("LOOP_TEST_SPEC", old))
-        for name, binary, spec in (("exits 1", "/bin/false", None), ("missing", os.path.join(out, "none"), None),
+    """A binary that does not answer `version` never ends the process (a restart policy would turn that
+    into a loop of restarts): one ERROR line naming the fix, the latest file marked stale once, no node
+    call, and the binary asked again every poll."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="loop-test-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.out = os.path.join(self.dir, "out")
+        for name in ("LOOP_TEST_SPEC", "LOOP_TEST_CALLS"):
+            old = os.environ.get(name)
+            self.addCleanup(lambda n=name, o=old: os.environ.pop(n, None) if o is None
+                            else os.environ.__setitem__(n, o))
+        self.calls = os.path.join(self.dir, "bin-calls.txt")
+        os.environ["LOOP_TEST_CALLS"] = self.calls
+
+    def run_loop(self, binary, polls, on_poll=None):
+        """The loop on a fake node until `polls` waits; (loop, node, log capture, exit code, waits)."""
+        node = fake_node.FakeNode(fake_node.chain_from_seed(golden_seed("golden2"), 2))
+        cfg = config.load({"OUT_DIR": self.out, "BIN": binary, "SIM_CMD": "off"})
+        waits = []
+
+        def sleep(s):
+            waits.append(s)
+            if on_poll:
+                on_poll(len(waits))
+            if len(waits) >= polls:
+                lp.request_stop()
+
+        lp = loop.Loop(cfg, transport=fake_node.InProcessTransport(node), sleep=sleep)
+        capture = capture_log()
+        return lp, node, capture, lp.run(), waits
+
+    def version_calls(self):
+        try:
+            with open(self.calls) as f:
+                return sum(ln.split()[:1] == ["version"] for ln in f)
+        except FileNotFoundError:
+            return 0
+
+    def test_a_failed_version_keeps_the_process_up_with_one_error_line_and_no_node_call(self):
+        for name, binary, spec in (("exits 1", "/bin/false", None), ("missing", os.path.join(self.dir, "none"), None),
                                    ("not a number", WRAPPER, '"x"')):
             with self.subTest(name):
+                shutil.rmtree(self.out, True)
                 if spec is None:
                     os.environ.pop("LOOP_TEST_SPEC", None)
                 else:
                     os.environ["LOOP_TEST_SPEC"] = spec
-                node = fake_node.FakeNode([fake_node.block_from_seed(golden_seed("golden2"))])
-                cfg = config.load({"OUT_DIR": out, "BIN": binary, "SIM_CMD": "off"})
-                lp = loop.Loop(cfg, transport=fake_node.InProcessTransport(node), sleep=lambda s: None)
-                capture = capture_log()
-                self.assertEqual(lp.run(), loop.EXIT_SETUP)
-                self.assertEqual(len(capture.records), 1)
-                self.assertEqual(capture.records[0][0], "ERROR")
-                self.assertIn("STOP BIN_VERSION", capture.records[0][1])
+                lp, node, capture, code, waits = self.run_loop(binary, polls=5)
+                self.assertEqual(code, loop.EXIT_STOPPED)  # it ran on until the stop signal
+                self.assertEqual(waits, [3.0] * 5)
                 self.assertEqual(node.posts, [])
+                errors = capture.lines("ERROR")
+                self.assertEqual(len(errors), 1)
+                self.assertTrue(errors[0].startswith(loop.BIN_STALE + " ("), errors[0])
+                self.assertTrue(errors[0].endswith("; fix: " + loop.BIN_FIX), errors[0])
+                self.assertEqual(len(capture.lines("WARN", "no readable")), 1)
+                self.assertEqual(len(capture.lines("INFO", "stopped by a signal")), 1)
+                self.assertEqual(health.check(self.out)[0], 1)
+                self.assertEqual(h_files(self.out), [])
+                if binary == WRAPPER:
+                    self.assertEqual(self.version_calls(), 1 + 5)  # at start, then once a poll
+
+    def test_a_failed_version_marks_the_previous_latest_file_stale_once(self):
+        os.environ["LOOP_TEST_SPEC"] = '"x"'
+        os.makedirs(self.out)
+        latest = os.path.join(self.out, "dtaostats.json")
+        not_stale = {"stale_fix": "not stale", "stale_reason": "not stale", "stale_since": "not stale"}
+        with open(latest, "w") as f:
+            json.dump({"time": 1.0, "block": 7, "meta": {
+                "block": 7, "stale": False, "stale_fix": None, "stale_reason": None, "stale_since": None,
+                "native_null_reasons": {"meta": not_stale}}}, f)
+        writes, real = [], document.replace_file
+
+        def replace_file(path, data):
+            writes.append(path)
+            real(path, data)
+
+        document.replace_file = replace_file
+        self.addCleanup(setattr, document, "replace_file", real)
+        lp, node, capture, code, waits = self.run_loop(WRAPPER, polls=4)
+        self.assertEqual((code, node.posts, writes), (loop.EXIT_STOPPED, [], [latest]))
+        doc = read_json(latest)
+        self.assertEqual((doc["meta"]["stale"], doc["meta"]["stale_reason"], doc["meta"]["stale_fix"],
+                          doc["meta"]["stale_since"]), (True, loop.BIN_STALE, loop.BIN_FIX, 8))
+        self.assertEqual((doc["block"], doc["meta"]["native_null_reasons"]["meta"]), (7, {}))
+        code, line = health.check(self.out)
+        self.assertEqual(code, 1)
+        self.assertIn(loop.BIN_STALE, line)
+        self.assertEqual(len(capture.lines("ERROR")), 1)
+        self.assertEqual(capture.lines("WARN"), [])
+
+    @needs_bin
+    def test_reading_starts_once_the_binary_answers(self):
+        os.environ["LOOP_TEST_SPEC"] = '"x"'
+
+        def on_poll(n):
+            if n == 2:  # the binary is fixed after two polls
+                os.environ["LOOP_TEST_SPEC"] = "497"
+
+        lp, node, capture, code, waits = self.run_loop(WRAPPER, polls=4, on_poll=on_poll)
+        B = GOLDEN["golden2"]
+        self.assertEqual(code, loop.EXIT_STOPPED)
+        self.assertEqual(h_files(self.out), [f"dtaostats-{B}.json"])
+        # the block (head, info, storage), then the same head twice; nothing before the binary answered
+        self.assertEqual(len(node.posts), 5)
+        self.assertEqual(self.version_calls(), 4)
+        starts = capture.lines("INFO", "the binary answers `version` again")
+        self.assertEqual(len(starts), 1)
+        self.assertIn("runtime spec 497", starts[0])
+        self.assertEqual(len(capture.lines("ERROR")), 1)
+        meta = read_json(os.path.join(self.out, "dtaostats.json"))["meta"]
+        self.assertEqual((meta["stale"], meta["spec_version"]), (False, 497))
+        self.assertEqual(health.check(self.out)[0], 0)
+
+
+def h_files(out):
+    """The block files under an output folder; [] when it has none."""
+    try:
+        return sorted(os.listdir(os.path.join(out, "blocks")))
+    except FileNotFoundError:
+        return []
 
 
 def set_env(test, **values):

@@ -465,10 +465,12 @@ def render(doc):
     return json.dumps(doc, separators=(",", ":"), allow_nan=False).encode()
 
 
-def stale_bytes(previous, *, reason, fix, since, info, version, horizons, binary_sha12, meter_total, counters):
-    """The latest file marked stale (the node runs another runtime spec, or it refused requests): the
-    last good content with meta.stale true and the stale reason, fix and since; a file with meta only
-    when there is no good content (then info must be given)."""
+def stale_bytes(previous, *, reason, fix, since, info, version, horizons, binary_sha12, meter_total, counters,
+                now):
+    """The latest file marked stale (the node runs another runtime spec, it refused requests, or the
+    binary does not answer `version`): the last good content with meta.stale true and the stale
+    reason, fix and since; a file with meta only when there is no good content (then info must be
+    given, and `now`, the loop's wall clock in seconds since 1970, is its time)."""
     doc = None
     if previous:
         try:
@@ -480,7 +482,7 @@ def stale_bytes(previous, *, reason, fix, since, info, version, horizons, binary
                           sim=None, carried=False, has_rows=False, not_started_list=None, step_s=None,
                           binary_sha12=binary_sha12, seed_sha12=None, drained=None, meter_now=None,
                           meter_total=meter_total)
-        doc = {"time": time.time(), "block": info["block"], "meta": meta}
+        doc = {"time": now, "block": info["block"], "meta": meta}
     meta = doc["meta"]
     meta.update(stale=True, stale_fix=fix, stale_reason=reason, stale_since=since)
     reasons = meta.get("native_null_reasons")
