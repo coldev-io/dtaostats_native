@@ -92,14 +92,29 @@ async fn spec_version_at(client: &WsClient, hash: H256) -> Result<u64, String> {
     Ok(v["specVersion"].as_u64().unwrap_or_default())
 }
 
+/// Why following failed: the node did not answer (retry), or the state or runtime no
+/// longer matches the chain (stop).
+enum Failure {
+    Rpc(String),
+    Fatal(String),
+}
+
+impl From<Failure> for String {
+    fn from(f: Failure) -> String {
+        match f {
+            Failure::Rpc(e) | Failure::Fatal(e) => e,
+        }
+    }
+}
+
 /// Import blocks `ext.header.number + 1 ..= to`. Returns the hash of the last one.
-async fn import_range(client: &WsClient, ext: &mut Ext, to: u32) -> Result<H256, String> {
+async fn import_range(client: &WsClient, ext: &mut Ext, to: u32) -> Result<H256, Failure> {
     let mut last = H256::zero();
     for number in ext.header.number + 1..=to {
-        let hash = block_hash(client, number).await?;
-        let block = fetch_block(client, hash).await?;
+        let hash = block_hash(client, number).await.map_err(Failure::Rpc)?;
+        let block = fetch_block(client, hash).await.map_err(Failure::Rpc)?;
         let (txs, t) = (block.extrinsics.len(), Instant::now());
-        import(ext, block)?;
+        import(ext, block).map_err(Failure::Fatal)?;
         log::info!("imported #{number} ({txs} extrinsics) in {:.0?}, state root matches", t.elapsed());
         last = hash;
     }
@@ -112,36 +127,101 @@ pub async fn verify(state: StateArgs, blocks: u32) -> Result<(), String> {
     let client = ws_client(&state.rpc).await?;
     let to = ext.header.number + blocks;
     let t = Instant::now();
-    import_range(&client, &mut ext, to).await?;
+    import_range(&client, &mut ext, to).await.map_err(String::from)?;
     log::info!("{blocks} blocks reproduced bit for bit in {:.1?}", t.elapsed());
     Ok(())
 }
 
-/// Run the scenarios on a flat copy of the current state in a background thread.
+/// The forecast being published: the newest value of every checkpoint, plus the block
+/// the running simulation started from.
+#[derive(Default)]
+pub struct ForecastSlot {
+    pub forecast: Option<Forecast>,
+    pub running_from: Option<u64>,
+}
+
+/// Run the scenarios on a flat copy of the current state in a background thread. Every
+/// checkpoint is published (and saved to `saved`) as soon as all scenarios reach it.
 fn start_forecast(
     ext: &mut Ext,
     days: u32,
-    slot: Arc<Mutex<Option<Forecast>>>,
+    slot: Arc<Mutex<ForecastSlot>>,
+    saved: PathBuf,
 ) -> Result<JoinHandle<()>, String> {
     let t = Instant::now();
     let base = flat::base_from(ext)?;
     let header = ext.header.clone();
     let from = u64::from(header.number);
     log::info!("forecast from #{from} started ({} keys copied in {:.1?})", base.len(), t.elapsed());
+    slot.lock().expect("not poisoned").running_from = Some(from);
     Ok(std::thread::spawn(move || {
         let t = Instant::now();
-        let runs = run_scenarios(&base, &header, days);
-        *slot.lock().expect("not poisoned") = Some(sim::forecast(from, days, &runs));
+        let publish = |runs: &[sim::Trajectory]| {
+            let newer = sim::forecast(from, days, runs);
+            let mut slot = slot.lock().expect("not poisoned");
+            let merged = slot.forecast.get_or_insert_with(Default::default);
+            merged.update(&newer);
+            if let Err(e) = save_forecast(&saved, merged) {
+                log::warn!("{e}");
+            }
+            let day = runs.iter().filter_map(|r| r.samples.keys().max()).min().copied().unwrap_or(0);
+            log::info!("forecast from #{from}: {day}-day horizon published after {:.0?}", t.elapsed());
+        };
+        run_scenarios(&base, &header, days, &publish);
+        slot.lock().expect("not poisoned").running_from = None;
         log::info!("forecast from #{from} done in {:.0?}", t.elapsed());
     }))
 }
 
+fn save_forecast(path: &std::path::Path, f: &Forecast) -> Result<(), String> {
+    let text = serde_json::to_string(f).map_err(|e| e.to_string())?;
+    report::write_text(path, &text)
+}
+
+/// A saved forecast, if its newest checkpoint started at most a day before `head`.
+fn load_forecast(path: &std::path::Path, head: u32) -> Option<Forecast> {
+    let f: Forecast = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let newest = f.from_block.iter().flatten().max().copied()?;
+    let fresh = newest + u64::from(sim::BLOCKS_PER_DAY) >= u64::from(head);
+    log::info!(
+        "saved forecast from #{newest} {}",
+        if fresh { "loaded" } else { "is more than a day old, ignored" }
+    );
+    fresh.then_some(f)
+}
+
 /// All scenarios in parallel, each on its own view of the shared base state.
-pub fn run_scenarios(base: &flat::Base, header: &Header, days: u32) -> Vec<sim::Trajectory> {
+/// `publish` gets the trajectories so far whenever all scenarios have passed a new
+/// checkpoint.
+pub fn run_scenarios(
+    base: &flat::Base,
+    header: &Header,
+    days: u32,
+    publish: &(dyn Fn(&[sim::Trajectory]) + Sync),
+) -> Vec<sim::Trajectory> {
+    let latest: Mutex<std::collections::BTreeMap<Scenario, sim::Trajectory>> = Default::default();
+    let published = Mutex::new(0u32);
+    let on_checkpoint = |t: &sim::Trajectory| {
+        let mut latest = latest.lock().expect("not poisoned");
+        latest.insert(t.scenario.expect("set by simulate"), t.clone());
+        if latest.len() < Scenario::ALL.len() {
+            return;
+        }
+        let reached =
+            latest.values().map(|t| t.samples.keys().max().copied().unwrap_or(0)).min().unwrap_or(0);
+        let mut published = published.lock().expect("not poisoned");
+        if reached > *published {
+            *published = reached;
+            publish(&latest.values().cloned().collect::<Vec<_>>());
+        }
+    };
     std::thread::scope(|s| {
         let jobs: Vec<_> = Scenario::ALL
             .iter()
-            .map(|&sc| s.spawn(move || sim::simulate(FlatExt::new(base.clone()), header, days, sc)))
+            .map(|&sc| {
+                let on_checkpoint = &on_checkpoint;
+                s.spawn(move || sim::simulate(FlatExt::new(base.clone()), header, days, sc, on_checkpoint))
+            })
             .collect();
         jobs.into_iter().filter_map(|j| j.join().ok()).collect()
     })
@@ -197,51 +277,105 @@ async fn initial_state(state: &StateArgs, head: u32) -> Result<Ext, String> {
     Ok(chain::load(&full).await?.0)
 }
 
-/// Connect to the node, retrying while it starts up.
-async fn connect(rpc: &str) -> Result<WsClient, String> {
-    let started = Instant::now();
+/// Connect to the node, retrying (with backoff) until it answers.
+async fn connect(rpc: &str) -> WsClient {
+    let mut wait = Duration::from_secs(2);
     loop {
         match ws_client(rpc).await {
-            Ok(client) => return Ok(client),
-            Err(e) if started.elapsed() < Duration::from_secs(600) => {
-                log::info!("node at {rpc} not reachable yet ({e}), retrying");
-                tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(client) => return client,
+            Err(e) => {
+                log::warn!("node at {rpc} not reachable ({e}), retrying in {wait:?}");
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(60));
             }
-            Err(e) => return Err(format!("node at {rpc}: {e}")),
         }
     }
 }
 
-/// `serve`: follow the finalized chain and rewrite the output after every block.
-pub async fn serve(state: StateArgs, out: PathBuf, days: u32) -> Result<(), String> {
-    let client = connect(&state.rpc).await?;
+/// Wait for a synced node and load the state to follow from.
+async fn start(state: &StateArgs) -> Result<(WsClient, Ext), String> {
+    let client = connect(&state.rpc).await;
     wait_synced(&client).await?;
     let (_, head) = chain::resolve_block(&client, None).await?;
-    let mut ext = initial_state(&state, head).await?;
-    let mut head_hash;
-    let forecast: Arc<Mutex<Option<Forecast>>> = Default::default();
-    let mut job: Option<JoinHandle<()>> = None;
-    loop {
-        // Import every block finalized since the last round.
-        let (hash, head) = chain::resolve_block(&client, None).await?;
-        if head <= ext.header.number {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
-        }
-        chain::check_spec_version(spec_version_at(&client, hash).await?)?;
-        head_hash = import_range(&client, &mut ext, head).await?;
+    let ext = initial_state(state, head).await?;
+    Ok((client, ext))
+}
 
-        if days > 0 && job.as_ref().is_none_or(|j| j.is_finished()) {
-            job = Some(start_forecast(&mut ext, days, forecast.clone())?);
+/// Import what was finalized since the last round. `None`: nothing new.
+async fn follow_round(client: &WsClient, ext: &mut Ext) -> Result<Option<H256>, Failure> {
+    let (hash, head) = chain::resolve_block(client, None).await.map_err(Failure::Rpc)?;
+    if head <= ext.header.number {
+        return Ok(None);
+    }
+    let spec = spec_version_at(client, hash).await.map_err(Failure::Rpc)?;
+    chain::check_spec_version(spec).map_err(Failure::Fatal)?;
+    import_range(client, ext, head).await.map(Some)
+}
+
+/// Compute the metrics on the current state and write the output files.
+fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, out: &std::path::Path) {
+    let t = Instant::now();
+    let snapshot = ext.execute_with(metrics::collect);
+    let slot = slot.lock().expect("not poisoned");
+    let meta = report::Meta {
+        block_hash: format!("{block_hash:?}"),
+        spec_version: VERSION.spec_version,
+        forecast_running_from: slot.running_from,
+    };
+    let doc = report::dtaostats_json(&snapshot, slot.forecast.as_ref(), &meta);
+    drop(slot);
+    match report::write(out, &doc) {
+        Ok(()) => log::info!("#{}: metrics in {:.0?}", snapshot.block, t.elapsed()),
+        Err(e) => log::error!("#{}: {e}", snapshot.block),
+    }
+}
+
+/// `serve`: follow the finalized chain and rewrite the output after every block.
+///
+/// Node errors are retried with backoff; the state and a running forecast are kept.
+/// Only a block that does not reproduce or a runtime upgrade stops the process.
+pub async fn serve(state: StateArgs, out: PathBuf, days: u32) -> Result<(), String> {
+    let mut wait = Duration::from_secs(2);
+    let (mut client, mut ext) = loop {
+        match start(&state).await {
+            Ok(started) => break started,
+            Err(e) => {
+                log::warn!("startup failed ({e}), retrying in {wait:?}");
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(60));
+            }
         }
-        let t = Instant::now();
-        let snapshot = ext.execute_with(metrics::collect);
-        let meta = report::Meta {
-            block_hash: format!("{head_hash:?}"),
-            spec_version: VERSION.spec_version,
-        };
-        let doc = report::dtaostats_json(&snapshot, forecast.lock().expect("ok").as_ref(), &meta);
-        report::write(&out, &doc)?;
-        log::info!("#{}: metrics in {:.0?}", snapshot.block, t.elapsed());
+    };
+    let saved = state.cache_dir.join("forecast.json");
+    let slot: Arc<Mutex<ForecastSlot>> = Default::default();
+    if days > 0 {
+        slot.lock().expect("not poisoned").forecast = load_forecast(&saved, ext.header.number);
+    }
+    // Publish the loaded state at once; catching up follows.
+    let loaded_hash = sp_runtime::traits::Header::hash(&ext.header);
+    publish(&mut ext, loaded_hash, &slot, &out);
+
+    let mut job: Option<JoinHandle<()>> = None;
+    let mut wait = Duration::from_secs(2);
+    loop {
+        match follow_round(&client, &mut ext).await {
+            Ok(None) => tokio::time::sleep(Duration::from_secs(2)).await,
+            Ok(Some(hash)) => {
+                wait = Duration::from_secs(2);
+                if days > 0 && job.as_ref().is_none_or(|j| j.is_finished()) {
+                    job = Some(start_forecast(&mut ext, days, slot.clone(), saved.clone())?);
+                }
+                publish(&mut ext, hash, &slot, &out);
+            }
+            Err(Failure::Fatal(e)) => return Err(e),
+            Err(Failure::Rpc(e)) => {
+                log::warn!("node: {e}; retrying in {wait:?}");
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(60));
+                if !client.is_connected() {
+                    client = connect(&state.rpc).await;
+                }
+            }
+        }
     }
 }

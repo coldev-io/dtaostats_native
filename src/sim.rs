@@ -298,8 +298,17 @@ pub struct Trajectory {
     pub seconds: f64,
 }
 
+/// Called with the trajectory so far after each checkpoint (1, 7, 28 days).
+pub type OnCheckpoint<'a> = &'a (dyn Fn(&Trajectory) + Sync);
+
 /// Simulate `days` days on `ext`, starting after block `header`.
-pub fn simulate(mut ext: impl State, header: &Header, days: u32, scenario: Scenario) -> Trajectory {
+pub fn simulate(
+    mut ext: impl State,
+    header: &Header,
+    days: u32,
+    scenario: Scenario,
+    on_checkpoint: OnCheckpoint,
+) -> Trajectory {
     let started = Instant::now();
     let netuids: Vec<NetUid> = ext.execute_with(|| {
         SubtensorModule::get_all_subnet_netuids().into_iter().filter(|n| !n.is_root()).collect()
@@ -349,6 +358,9 @@ pub fn simulate(mut ext: impl State, header: &Header, days: u32, scenario: Scena
             if CHECKPOINT_DAYS.contains(&day) || day == days {
                 traj.samples.insert(day, ext.execute_with(|| sample(&probe)));
                 traj.tao_locked.insert(day, ext.execute_with(metrics::total_tao_locked));
+                traj.blocks = done;
+                traj.seconds = started.elapsed().as_secs_f64();
+                on_checkpoint(&traj);
             }
             log::info!(
                 "sim [{}]: day {day}/{days} (block #{}), {:.0?} elapsed",
@@ -370,7 +382,7 @@ pub fn simulate(mut ext: impl State, header: &Header, days: u32, scenario: Scena
 }
 
 /// Per-subnet forecast columns (fractions, not percent), `None` past the simulated days.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct SubnetForecast {
     /// Alpha yield of a dividend-earning stake after 1/7/28 days (root sells).
     pub yield_d: [Option<f64>; 3],
@@ -385,22 +397,63 @@ pub struct SubnetForecast {
     pub net_yield_4w_hold: Option<f64>,
 }
 
-#[derive(Clone, Debug, Default)]
+/// Forecast columns, possibly from different runs: each checkpoint (1, 7, 28 days) is
+/// taken from the newest run that reached it.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Forecast {
-    /// Block the simulation started from.
-    pub from_block: u64,
+    /// Per checkpoint: the block its run started from (`None`: not available yet).
+    pub from_block: [Option<u64>; 3],
     pub days: u32,
     pub subnets: BTreeMap<u16, SubnetForecast>,
     /// Change of the total TAO locked over the first day, per block (root sells).
     pub locked_increase_per_block: Option<f64>,
 }
 
-/// Combine the trajectories of the three scenarios.
+impl Forecast {
+    /// Take over the checkpoints `newer` has; keep the others.
+    pub fn update(&mut self, newer: &Forecast) {
+        self.days = newer.days;
+        let fresh: Vec<usize> = (0..3).filter(|&i| newer.from_block[i].is_some()).collect();
+        if fresh.is_empty() {
+            return;
+        }
+        // Subnets come and go: the newer run has the current set.
+        self.subnets.retain(|n, _| newer.subnets.contains_key(n));
+        for (&netuid, new) in &newer.subnets {
+            let old = self.subnets.entry(netuid).or_default();
+            for &i in &fresh {
+                old.yield_d[i] = new.yield_d[i];
+                old.price_drop_d[i] = new.price_drop_d[i];
+            }
+            if fresh.contains(&2) {
+                old.net_yield_4w = new.net_yield_4w;
+                old.est_yield_4w = new.est_yield_4w;
+                old.price_drop_4w_hold = new.price_drop_4w_hold;
+                old.net_yield_4w_hold = new.net_yield_4w_hold;
+            }
+        }
+        for &i in &fresh {
+            self.from_block[i] = newer.from_block[i];
+        }
+        if fresh.contains(&0) {
+            self.locked_increase_per_block = newer.locked_increase_per_block;
+        }
+    }
+}
+
+/// Combine the trajectories of the three scenarios. A checkpoint counts as available
+/// once every scenario has reached it.
 pub fn forecast(from_block: u64, days: u32, runs: &[Trajectory]) -> Forecast {
     let run = |s: Scenario| runs.iter().find(|t| t.scenario == Some(s));
     let (base, miners, hold) =
         (run(Scenario::RootSell), run(Scenario::RootAndMinersSell), run(Scenario::Hold));
-    let mut out = Forecast { from_block, days, ..Default::default() };
+    let mut out = Forecast { days, ..Default::default() };
+    for (i, day) in CHECKPOINT_DAYS.iter().enumerate() {
+        let reached = |t: Option<&Trajectory>| t.is_some_and(|t| t.samples.contains_key(day));
+        if reached(base) && reached(miners) && reached(hold) {
+            out.from_block[i] = Some(from_block);
+        }
+    }
     let Some(start) = base.and_then(|t| t.samples.get(&0)) else { return out };
     let at = |t: Option<&Trajectory>, day: u32, netuid: u16| {
         t.and_then(|t| t.samples.get(&day)).and_then(|s| s.get(&netuid)).copied()

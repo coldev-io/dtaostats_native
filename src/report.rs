@@ -17,9 +17,12 @@ const DAYS_PER_YEAR: f64 = 365.25;
 const ONE_YEAR: u64 = pallet_subtensor::staking::lock::ONE_YEAR;
 
 /// Run details for the "meta" object.
+#[derive(Clone)]
 pub struct Meta {
     pub block_hash: String,
     pub spec_version: u32,
+    /// Start block of the forecast still running, if any.
+    pub forecast_running_from: Option<u64>,
 }
 
 /// JSON number, or null for NaN/inf (JSON has no representation for those).
@@ -166,7 +169,14 @@ pub fn dtaostats_json(s: &Snapshot, forecast: Option<&Forecast>, meta: &Meta) ->
             "spec_version": meta.spec_version,
             "simulation_step_blocks": 1,
             "simulation_days": forecast.map(|f| f.days),
-            "simulation_from_block": forecast.map(|f| f.from_block),
+            "simulation_from_block": forecast.and_then(|f| f.from_block[2]),
+            // per horizon: the block its columns were simulated from; null = pending
+            "forecast_from_block": {
+                "1d": forecast.and_then(|f| f.from_block[0]),
+                "7d": forecast.and_then(|f| f.from_block[1]),
+                "28d": forecast.and_then(|f| f.from_block[2]),
+            },
+            "forecast_running_from_block": meta.forecast_running_from,
             "subnets": s.subnets.len(),
             "emission_gate_bar": num(s.emission_gate_bar),
             "root_tao": num(s.root_tao),

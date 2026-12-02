@@ -108,7 +108,11 @@ fn metrics_on_a_fresh_subnet() {
 fn simulation_runs_all_scenarios() {
     let (mut ext, header, netuid) = small_chain();
     let base = flat::base_from(&mut ext).expect("flat copy");
-    let runs = crate::follow::run_scenarios(&base, &header, 1);
+    let published = std::sync::Mutex::new(vec![]);
+    let runs = crate::follow::run_scenarios(&base, &header, 1, &|runs: &[sim::Trajectory]| {
+        published.lock().unwrap().push(sim::forecast(0, 1, runs).from_block)
+    });
+    assert_eq!(*published.lock().unwrap(), vec![[Some(0), None, None]], "day 1 published once");
     assert_eq!(runs.len(), 3);
     for run in &runs {
         assert_eq!(run.blocks, sim::BLOCKS_PER_DAY);
@@ -121,6 +125,15 @@ fn simulation_runs_all_scenarios() {
     let f = &forecast.subnets[&u16::from(netuid)];
     assert!(f.price_drop_d[0].is_some());
     assert!(f.net_yield_4w.is_none(), "no 4-week values from a 1-day run");
+    assert_eq!(forecast.from_block, [Some(u64::from(header.number)), None, None]);
+
+    // A later run that reached only day 1 replaces day 1 and keeps the older 4-week values.
+    let mut merged = sim::Forecast { from_block: [Some(1), Some(1), Some(1)], ..forecast.clone() };
+    merged.subnets.get_mut(&u16::from(netuid)).unwrap().net_yield_4w = Some(0.5);
+    let newer = sim::Forecast { from_block: [Some(9), None, None], ..forecast.clone() };
+    merged.update(&newer);
+    assert_eq!(merged.from_block, [Some(9), Some(1), Some(1)]);
+    assert_eq!(merged.subnets[&u16::from(netuid)].net_yield_4w, Some(0.5));
 }
 
 #[test]
@@ -216,7 +229,11 @@ fn compiled_metadata_hash_matches_runtime() {
 fn json_has_the_python_backend_layout() {
     let (mut ext, header, _) = small_chain();
     let snap = ext.execute_with(metrics::collect);
-    let meta = report::Meta { block_hash: format!("{:?}", header.hash()), spec_version: 1 };
+    let meta = report::Meta {
+        block_hash: format!("{:?}", header.hash()),
+        spec_version: 1,
+        forecast_running_from: None,
+    };
     let doc = report::dtaostats_json(&snap, None, &meta);
     let top: Vec<&str> = doc.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(&top[..2], ["time", "block"]);

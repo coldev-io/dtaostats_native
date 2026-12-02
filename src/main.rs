@@ -130,13 +130,23 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             let meta = report::Meta {
                 block_hash: format!("{:?}", sp_runtime::traits::Header::hash(&ext.header)),
                 spec_version: node_subtensor_runtime::VERSION.spec_version,
+                forecast_running_from: None,
             };
+            report::write(&out, &report::dtaostats_json(&snapshot, None, &meta))?;
             let forecast = if days > 0 {
                 let header = ext.header.clone();
                 let base = flat::base_from(&mut ext)?;
                 drop(ext);
                 let t = Instant::now();
-                let runs = follow::run_scenarios(&base, &header, days);
+                let from = u64::from(header.number);
+                let partial = |runs: &[sim::Trajectory]| {
+                    let f = sim::forecast(from, days, runs);
+                    let meta = report::Meta { forecast_running_from: Some(from), ..meta.clone() };
+                    if let Err(e) = report::write(&out, &report::dtaostats_json(&snapshot, Some(&f), &meta)) {
+                        log::warn!("{e}");
+                    }
+                };
+                let runs = follow::run_scenarios(&base, &header, days, &partial);
                 log::info!("simulated {} days x {} scenarios in {:.0?}", days, runs.len(), t.elapsed());
                 Some(sim::forecast(u64::from(header.number), days, &runs))
             } else {
