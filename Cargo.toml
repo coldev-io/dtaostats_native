@@ -1,0 +1,39 @@
+# Builds inside a subtensor checkout, as support/dtaostats-native (see
+# scripts/build.sh): `support/*` is already a subtensor workspace member, so
+# every dependency below resolves to exactly what that subtensor release uses.
+[package]
+name = "dtaostats-native"
+version = "0.1.0"
+description = "dTAO subnet statistics computed by the subtensor runtime, run natively on chain state"
+edition.workspace = true
+license = "MIT-0"
+publish = false
+
+[dependencies]
+# The runtime and the pallets whose code is executed.
+node-subtensor-runtime = { workspace = true, features = ["std"] }
+pallet-subtensor = { workspace = true, features = ["std"] }
+pallet-alpha-assets = { workspace = true, features = ["std"] }
+subtensor-runtime-common = { workspace = true, features = ["std"] }
+subtensor-swap-interface = { workspace = true, features = ["std"] }
+frame-support = { workspace = true, features = ["std"] }
+frame-system = { workspace = true, features = ["std"] }
+sp-core = { workspace = true, features = ["std"] }
+sp-externalities = { workspace = true, features = ["std"] }
+sp-runtime = { workspace = true, features = ["std"] }
+codec = { workspace = true, features = ["std"] }
+substrate-fixed = { workspace = true }
+
+# The tool itself.
+anyhow = { workspace = true, features = ["std"] }
+clap = { workspace = true, features = ["derive", "env"] }
+env_logger = "0.10"
+hex = { workspace = true, features = ["std"] }
+log = { workspace = true, features = ["std"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde_json = { workspace = true, features = ["std"] }
+# Only to switch off the tracing spans sp_io opens around every storage call.
+tracing = { workspace = true }
+# The allocator the subtensor node also offers (feature jemalloc-allocator):
+# the runtime code allocates heavily (SCALE decoding, big-integer math).
+tikv-jemallocator = { version = "0.5", default-features = false }
