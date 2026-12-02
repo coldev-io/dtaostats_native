@@ -646,6 +646,20 @@ class BumpRun(unittest.TestCase):
                 self.assertIn("BUMP NOTE Cargo.toml and Cargo.lock are restored, byte-equal to before the bump", out)
                 self.assert_unchanged()
 
+    def test_a_closed_output_stops_before_anything_changes(self):
+        """Started with its standard output closed, the bump has no copy of it for a stop line, so it
+        stops at once with exit 2 and changes nothing (a run that went on would fail at step e)."""
+        self.make()
+        r, out = self.bump(prefix=("bash", "-c", 'exec "$@" >&-', "_"), FAKE_BUILD_FAIL="1")
+        self.assertEqual(r.returncode, 2, out)
+        stops = [ln for ln in r.stderr.splitlines() if "BUMP STOP" in ln]
+        self.assertEqual(stops, ["BUMP STOP at step a: the bump's standard output or standard error is closed; "
+                                 "nothing was changed"], r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "target/bump")), out)
+        for f, h in self.before.items():
+            self.assertEqual(sha(os.path.join(self.repo, f)), h, f)
+
     def test_a_later_run_never_overwrites_the_copies_from_before(self):
         self.make()
         r, out = self.bump(FAKE_BUILD_FAIL="1")

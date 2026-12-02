@@ -59,8 +59,12 @@
 # from there, or remove that directory, then run again).
 set -u -o pipefail
 # Where this run's own output goes (the terminal, or whatever ran us), kept on two spare
-# descriptors: a stop can come while a step's output is sent to its log.
-exec {OUT_FD}>&1 {ERR_FD}>&2
+# descriptors: a stop can come while a step's output is sent to its log. With either one closed
+# there is nothing to keep, and a later stop could not report or restore: stop now, before any change.
+exec {OUT_FD}>&1 {ERR_FD}>&2 || {
+  echo "BUMP STOP at step a: the bump's standard output or standard error is closed; nothing was changed" >&2
+  exit 2
+}
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HERE=$ROOT/tools/bump
