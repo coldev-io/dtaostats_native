@@ -1200,6 +1200,31 @@ class SpecChange(unittest.TestCase):
         with open(latest, "rb") as f:
             self.assertEqual(f.read(), before)
 
+    def test_a_restart_while_frozen_logs_the_freeze_line_again_and_keeps_the_file(self):
+        seed = golden_seed("golden2")
+        B, ours = seed["block"], seed["spec_version"]
+        other = ours + 1
+        chain = spec_chain(seed, [ours, other, other])
+        h = Harness(self, chain).start()
+        h.at(0)
+        self.assertIsNone(h.at(1))  # frozen at B + 1
+        latest = os.path.join(h.out, "dtaostats.json")
+        with open(latest, "rb") as f:
+            frozen = f.read()
+        h2 = Harness(self, chain, out=h.out).start()  # a new process on the same output folder
+        self.assertIsNone(h2.at(2))  # the node still runs the other spec
+        reason = f"the node runs runtime spec {other}; this build is spec {ours}"
+        self.assertEqual(h2.capture.lines("ERROR"), [
+            f"{reason} (block {B + 2}): output frozen, dtaostats.json already marked stale since block {B + 1}; "
+            f"fix: {STALE_FIX}; checking again at each new finalized head"])
+        self.assertEqual(h2.capture.lines("WARN"), [])
+        with open(latest, "rb") as f:
+            self.assertEqual(f.read(), frozen)  # not rewritten: still stale since B + 1
+        self.assertEqual(h2.loop.stale, {"reason": reason, "since": B + 1})
+        self.assertEqual(health.check(h2.out)[0], 1)
+        self.assertIsNone(h2.at(2))  # the same head again: no second line
+        self.assertEqual(len(h2.capture.lines("ERROR")), 1)
+
     def test_a_catch_up_stops_at_a_spec_change_with_no_further_post(self):
         seed = golden_seed("golden2")
         B, ours = seed["block"], seed["spec_version"]

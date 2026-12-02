@@ -596,8 +596,9 @@ class Loop:
     def _freeze(self, info, counters, t0, flags):
         """The node runs another runtime spec: no step, no new block file; one ERROR line naming the
         fix, and dtaostats.json rewritten once, the last good content marked stale (the line says
-        when that rewrite failed). The loop stays up and checks the runtime version again at each
-        new finalized head."""
+        when that rewrite failed). After a restart while frozen for the same reason, the file is not
+        rewritten and the same ERROR line says it has been stale since block N. The loop stays up and
+        checks the runtime version again at each new finalized head."""
         H, theirs = info["block"], info["spec_version"]
         reason = f"the node runs runtime spec {theirs}; this build is spec {self.spec}"
         if self.stale is not None and self.stale["reason"] == reason:
@@ -616,7 +617,8 @@ class Loop:
         except (ValueError, AttributeError):
             old = {}
         if old.get("stale") is True and old.get("stale_reason") == reason and isinstance(old.get("stale_since"), int):
-            since = old["stale_since"]  # a restart while frozen: the file already says so
+            since = old["stale_since"]  # a restart while frozen: the file already says so; not rewritten
+            done = f"dtaostats.json already marked stale since block {since}"
         else:
             data = document.stale_bytes(previous, reason=reason, fix=STALE_FIX, since=H, info=info, version=VERSION,
                                         horizons=self.cfg.horizons, binary_sha12=self.bin_sha12,
@@ -629,10 +631,10 @@ class Loop:
                 log.warning("%s could not be marked stale: %s", self.latest, e)
                 done = "dtaostats.json not rewritten (see the WARN line)"
             flags.append("stale")
-            api = info.get("api_errors")
-            log.error("%s (block %d): output frozen, %s%s; fix: %s; checking again at each new finalized head",
-                      reason, H, done, "" if not api else "; that runtime's API answers: " +
-                      "; ".join(f"{k}: {v}" for k, v in sorted(api.items())), STALE_FIX)
+        api = info.get("api_errors")
+        log.error("%s (block %d): output frozen, %s%s; fix: %s; checking again at each new finalized head",
+                  reason, H, done, "" if not api else "; that runtime's API answers: " +
+                  "; ".join(f"{k}: {v}" for k, v in sorted(api.items())), STALE_FIX)
         self.stale = {"reason": reason, "since": since}
         total = self.clock() - t0
         log.info("block=%d rows=0 calls=%d MB=%.3f s=%.3f read_s=%.3f compute_s=0.000 sim_age=- meter=- flags=%s",
