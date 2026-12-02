@@ -204,18 +204,19 @@ class Settings(unittest.TestCase):
         changes = {"NODE_URL": local_url(9955), "REQUEST_SPACING": "0.5", "RETENTION_BLOCKS": "5", "HORIZONS": "10,20",
                    "OUT_DIR": "/elsewhere", "BIN": "/other/bin", "SIM_CMD": "sim --x", "POLL_SECONDS": "1.5",
                    "MAX_CALLS_PER_BLOCK": "7", "BATCH_REQUESTS": "4", "LOG_LEVEL": "debug", "MAX_BLOCKS": "3",
-                   "MAX_CALLS": "9", "CATCHUP_MAX_BLOCKS": "5"}
+                   "MAX_CALLS": "9", "CATCHUP_MAX_BLOCKS": "5", "SIM_MAX_SECONDS": "60"}
         self.assertEqual(set(changes), set(config.DEFAULTS))
         default = config.load({})
         self.assertEqual((default.request_spacing, default.retention_blocks, default.horizons, default.out_dir,
                           default.sim_cmd, default.max_blocks, default.max_calls, default.log_level),
                          (0.0, 7200, (7200, 50400, 201600), "/data", (default.bin, "simulate"), 0, 0, "INFO"))
-        self.assertEqual(default.catchup_max_blocks, 100)
+        self.assertEqual((default.catchup_max_blocks, default.sim_max_seconds), (100, 21600))
         fields = {"NODE_URL": "node_url", "REQUEST_SPACING": "request_spacing", "RETENTION_BLOCKS": "retention_blocks",
                   "HORIZONS": "horizons", "OUT_DIR": "out_dir", "BIN": "bin", "SIM_CMD": "sim_cmd",
                   "POLL_SECONDS": "poll_seconds", "MAX_CALLS_PER_BLOCK": "max_calls_per_block",
                   "BATCH_REQUESTS": "batch_requests", "LOG_LEVEL": "log_level", "MAX_BLOCKS": "max_blocks",
-                  "MAX_CALLS": "max_calls", "CATCHUP_MAX_BLOCKS": "catchup_max_blocks"}
+                  "MAX_CALLS": "max_calls", "CATCHUP_MAX_BLOCKS": "catchup_max_blocks",
+                  "SIM_MAX_SECONDS": "sim_max_seconds"}
         for name, value in changes.items():
             with self.subTest(name=name):
                 self.assertNotEqual(getattr(config.load({name: value}), fields[name]), getattr(default, fields[name]))
@@ -225,7 +226,7 @@ class Settings(unittest.TestCase):
         for name, value in (("HORIZONS", "7200,7200"), ("HORIZONS", "50400,7200"), ("HORIZONS", "x"),
                             ("RETENTION_BLOCKS", "0"), ("REQUEST_SPACING", "-1"), ("POLL_SECONDS", "0"),
                             ("NODE_URL", "no scheme"), ("LOG_LEVEL", "loud"), ("MAX_CALLS", "-2"),
-                            ("CATCHUP_MAX_BLOCKS", "-1"), ("CATCHUP_MAX_BLOCKS", "x")):
+                            ("CATCHUP_MAX_BLOCKS", "-1"), ("CATCHUP_MAX_BLOCKS", "x"), ("SIM_MAX_SECONDS", "0")):
             with self.subTest(name=name, value=value), self.assertRaises(config.ConfigError):
                 config.load({name: value})
 
@@ -907,6 +908,36 @@ class Health(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout)
 
 
+class SimResultFile(unittest.TestCase):
+    """The running simulation's result file, read as it is rewritten."""
+
+    def runner(self):
+        out = tempfile.mkdtemp(prefix="sim-test-")
+        self.addCleanup(shutil.rmtree, out, True)
+        cfg = config.load({"OUT_DIR": out, "SIM_CMD": "simulate", "HORIZONS": "10,20"})
+        runner = simrunner.SimRunner(cfg, [], seeder.DECLS, loop.log)
+        os.makedirs(runner.dir)
+        path = os.path.join(out, "sim-b5.json")
+        runner.run = {"result": path, "t0": runner.clock(), "label": "b5", "seen": None}
+        return runner, path
+
+    def test_a_result_read_while_it_is_written_is_read_again_once_whole(self):
+        runner, path = self.runner()
+        whole = json.dumps({"meta": {"sim_block": 5, "horizons_reached": [10, 20]}, "subnets": {"1": {"none": {
+            h: {"alpha_yield_pct": 1.0, "price_drop_pct": 0.5} for h in ("10", "20")}}}}).encode()
+        with open(path, "wb") as f:
+            f.write(whole[:40])  # half written
+        stamp = os.stat(path).st_mtime_ns
+        self.assertIsNone(runner._partial())
+        self.assertIsNone(runner.current)
+        with open(path, "ab") as f:
+            f.write(whole[40:])
+        os.utime(path, ns=(stamp, stamp))  # the rest written within the same clock tick: the same time
+        self.assertEqual(runner._partial(), "updated")
+        self.assertEqual((runner.current["sim_block"], runner.current["horizons_reached"]), (5, [10, 20]))
+        self.assertIsNone(runner._partial())  # unchanged: not carried again
+
+
 @needs_bin
 class NodeErrors(unittest.TestCase):
     def test_a_refusal_stops_reading_for_good_and_marks_the_latest_file_stale_without_exiting(self):
@@ -1259,18 +1290,77 @@ class Simulation(unittest.TestCase):
         for name in files_under(h.out):  # every file the loop and the simulation wrote is under OUT_DIR
             self.assertFalse(name.startswith(".."), name)
 
-    def test_a_failed_simulation_gives_one_warning_and_blocks_nothing(self):
+    def test_a_failed_simulation_gives_one_warning_blocks_nothing_and_waits_before_the_next_start(self):
         set_env(self, FAKE_SIM_EXIT="3", FAKE_SIM_SLEEP="0.05")
-        h = self.harness()
-        h.at(0)
+        h = self.harness(blocks=fake_node.chain_from_seed(golden_seed("golden2"), 10))
+        now = [1000.0]
+        h.loop.sims.clock = lambda: now[0]
+
+        def calls_and_starts(i):
+            self.assertIsNotNone(h.at(i))
+            return h.latest()["meta"]["calls"], len(h.capture.lines("INFO", "flags=sim_started"))
+
+        self.assertEqual(calls_and_starts(0), (4, 1))  # with the gamma add-on read
         self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "failed"))
         warns = h.capture.lines("WARN", "the simulation from block")
         self.assertEqual(len(warns), 1)
         self.assertIn("exit 3", warns[0])
         self.assertIn("giving up", warns[0])
+        self.assertTrue(warns[0].endswith("; the next start in 60 s"), warns[0])
+        for i in (1, 2, 3):  # inside the wait: the block files go on, with no start and no add-on read
+            now[0] += 19.0
+            self.assertEqual(calls_and_starts(i), (3, 1))
+            self.assertIn("sim", h.latest()["meta"]["model_pending"])
+        now[0] += 3.0  # 60 s after the failure
+        self.assertEqual(calls_and_starts(4), (4, 2))
+        self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "failed"))
+        self.assertTrue(h.capture.lines("WARN", "the simulation from block")[-1].endswith("the next start in 120 s"))
+        now[0] += 119.0  # the wait doubles after each failure
+        self.assertEqual(calls_and_starts(5), (3, 2))
+        now[0] += 1.0
+        self.assertEqual(calls_and_starts(6), (4, 3))
+        self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "failed"))
+        self.assertTrue(h.capture.lines("WARN", "the simulation from block")[-1].endswith("the next start in 240 s"))
+        os.environ["FAKE_SIM_EXIT"] = "0"
+        now[0] += 240.0
+        self.assertEqual(calls_and_starts(7), (4, 4))
+        self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "finished"))
+        os.environ["FAKE_SIM_EXIT"] = "3"
+        self.assertEqual(calls_and_starts(8), (4, 5))  # a finished run ends the wait at once
+        self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "failed"))
+        self.assertTrue(h.capture.lines("WARN", "the simulation from block")[-1].endswith("the next start in 60 s"))
+
+    def test_a_simulation_past_its_time_limit_is_stopped_and_counts_as_failed(self):
+        log_path = os.path.join(tempfile.mkdtemp(prefix="sim-log-"), "sim.log")
+        self.addCleanup(shutil.rmtree, os.path.dirname(log_path), True)
+        set_env(self, FAKE_SIM_LOG=log_path, FAKE_SIM_SLEEP="60")
+        h = self.harness(SIM_MAX_SECONDS="100")
+        now = [1000.0]
+        h.loop.sims.clock = lambda: now[0]
+        B = GOLDEN["golden2"]
+        h.at(0)
+        proc = h.loop.sims.proc
+        self.assertIsNotNone(proc)
+        self.assertTrue(wait_for(lambda: os.path.exists(log_path)))  # the simulation process is up
+        now[0] += 100.0
+        self.assertIsNone(h.loop.sims.poll())  # at the limit: still running
+        self.assertIsNone(proc.poll())
+        now[0] += 1.0
+        t = time.monotonic()
+        self.assertEqual(h.loop.sims.poll(), "failed")
+        self.assertLess(time.monotonic() - t, 10)
+        self.assertIsNotNone(proc.poll())  # ended by the stop signal
+        self.assertLess(proc.returncode, 0)
+        warns = h.capture.lines("WARN", "was stopped after")
+        self.assertEqual(len(warns), 1)
+        self.assertIn(f"the simulation from block {B} was stopped after 101 s (SIM_MAX_SECONDS=100)", warns[0])
+        self.assertTrue(warns[0].endswith("the next start in 60 s"), warns[0])
+        self.assertFalse(os.path.exists(os.path.join(h.out, "sim", f"run-{B}")))
+        self.assertIsNone(h.loop.sims.proc)
+        with open(log_path) as f:
+            self.assertEqual([ln.split()[0] for ln in f], ["start"])
         self.assertIsNotNone(h.at(1))
-        self.assertIn("sim", h.latest()["meta"]["model_pending"])
-        self.assertEqual(len(h.capture.lines("INFO", "flags=sim_started")), 2)  # a new one starts
+        self.assertEqual(h.latest()["meta"]["calls"], 3)  # inside the wait: no new start
 
     def test_a_result_rewritten_as_horizons_are_reached_is_carried_each_time(self):
         set_env(self, FAKE_SIM_PARTIAL="1", FAKE_SIM_SLEEP="1.0")

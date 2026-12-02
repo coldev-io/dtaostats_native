@@ -23,7 +23,8 @@ reading starts with one INFO line once it answers. Then, again and again:
   f. the pool values at H from the seed go to each row's `observed` group;
   g. write blocks/dtaostats-<block>.json and dtaostats.json (the same bytes, each renamed into
      place), then delete block files beyond RETENTION_BLOCKS, oldest first;
-  h. start a simulation on this seed when none is running (simrunner.py);
+  h. start a simulation on this seed when none is running and no wait after a failed one is on
+     (simrunner.py: a time limit per run, and a doubling wait after each failure);
   i. when block H-1 was processed just before, compare the next values predicted at H-1 with the
      chain's own counters in the seed of H (meta.native_meter), with running totals.
 A block that takes longer than the next one to come just leads to a jump at (b): nothing queues.
@@ -539,7 +540,9 @@ class Loop:
         return cand, drained, step_s
 
     def _sim_will_start(self):
-        return self.sims is not None and self.sims.enabled and not self.sims.running
+        """True when this block would start a simulation (and so read its gamma add-on): one is on,
+        none is running, and no wait after a failed run is on."""
+        return self.sims is not None and self.sims.ready
 
     def _sim_seed(self, seed, tmpdir, H):
         """The simulation copy of the seed, merged with its gamma add-on (one post at the seed block

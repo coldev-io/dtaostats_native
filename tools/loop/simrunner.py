@@ -11,16 +11,22 @@ and it writes <out_dir>/sim-b<block>.json:
                                                    "reason": text, only when a value is null}}}}}
 The process may rewrite that file as each horizon is reached: a horizon not reached yet has both
 values null with the reason "not reached yet", and meta.horizons_reached lists the reached ones.
-Whenever the file changes (its mtime) and holds every configured horizon in this shape, the loop
-carries it; when the process exits 0, its final file is carried. The carried result is saved as
-OUT_DIR/sim/latest.json and loaded again at start, so a restart keeps publishing it. A failed run
-logs one WARN line with its exit code and the end of its error output; the block files never wait
-for a simulation.
+Whenever the file changes (its modification time, size or inode, read after its bytes) and holds
+every configured horizon in this shape, the loop carries it; when the process exits 0, its final
+file is carried. The carried result is saved as OUT_DIR/sim/latest.json and loaded again at start,
+so a restart keeps publishing it. A failed run logs one WARN line with its exit code and the end of
+its error output; the block files never wait for a simulation.
+A run still going after SIM_MAX_SECONDS is stopped (its whole process group) and counts as failed.
+After a failed run (an exit code not 0, an unusable result, a start that failed, the time limit)
+the next start waits FIRST_RETRY_SECONDS, doubled after each further failure up to
+MAX_RETRY_SECONDS, so a simulate command that keeps failing cannot start a run, nor its node read,
+on every block; a finished run ends the wait.
 """
 import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -28,17 +34,24 @@ import time
 SCENARIOS = ("none", "root", "root_miner")
 LATEST = "latest.json"
 NOT_REACHED = "not reached yet"
+FIRST_RETRY_SECONDS = 60.0  # the wait before the next start after a failed run; doubles per failure
+MAX_RETRY_SECONDS = 3600.0
+STOP_GRACE_SECONDS = 5  # between SIGTERM and SIGKILL when a run is stopped
 
 
 class BadResult(Exception):
     pass
 
 
-def _strict_json(path):
+def _strict_bytes(data):
     def no_constant(name):
         raise BadResult(f"{name} is not a JSON number")
+    return json.loads(data.decode("utf-8"), parse_constant=no_constant)
+
+
+def _strict_json(path):
     with open(path, "rb") as f:
-        return json.loads(f.read().decode("utf-8"), parse_constant=no_constant)
+        return _strict_bytes(f.read())
 
 
 def _number_or_null(x):
@@ -94,8 +107,11 @@ class SimRunner:
         self.dir = os.path.join(cfg.out_dir, "sim")
         self.tmp = os.path.join(cfg.out_dir, "tmp")
         self.log, self.clock = log, clock
+        self.max_seconds = cfg.sim_max_seconds
         self.proc = self.run = None
         self.current = None  # the newest finished simulation
+        self.failures = 0  # failed runs since the last finished one
+        self.retry_at = None  # clock time before which no run starts (after a failure)
 
     @property
     def enabled(self):
@@ -104,6 +120,19 @@ class SimRunner:
     @property
     def running(self):
         return self.proc is not None
+
+    @property
+    def ready(self):
+        """True when a run may start now: on, none running, and not in the wait after a failure."""
+        return (self.enabled and not self.running
+                and (self.retry_at is None or self.clock() >= self.retry_at))
+
+    def _failed(self):
+        """Count a failed run and set the wait before the next start; the wait in seconds."""
+        self.failures += 1
+        wait = min(MAX_RETRY_SECONDS, FIRST_RETRY_SECONDS * 2 ** (self.failures - 1))
+        self.retry_at = self.clock() + wait
+        return wait
 
     def load(self):
         """Load OUT_DIR/sim/latest.json, if any; clear run dirs a stopped process left behind."""
@@ -128,8 +157,9 @@ class SimRunner:
         return sim
 
     def start(self, seed_path, block):
-        """Start a simulation on a copy of this seed, unless one is running; True when started."""
-        if not self.enabled or self.running:
+        """Start a simulation on a copy of this seed, unless one is running or a failure's wait is on;
+        True when started."""
+        if not self.ready:
             return False
         label = f"b{block}"
         run_dir = os.path.join(self.dir, f"run-{block}")
@@ -152,13 +182,14 @@ class SimRunner:
                                     cwd=run_dir, start_new_session=True)
         except OSError as e:
             shutil.rmtree(run_dir, ignore_errors=True)
-            self.log.warning("the simulation from block %d did not start: %s", block, e)
+            self.log.warning("the simulation from block %d did not start: %s; the next start in %g s",
+                             block, e, self._failed())
             return False
         finally:
             out.close()
             err.close()
         run = {"dir": run_dir, "label": label, "block": block, "t0": self.clock(), "t1": None, "out": out_dir,
-               "result": os.path.join(out_dir, f"sim-{label}.json"), "mtime": None}
+               "result": os.path.join(out_dir, f"sim-{label}.json"), "seen": None}
 
         def wait():
             proc.wait()
@@ -174,25 +205,34 @@ class SimRunner:
         if self.proc is None:
             return None
         if self.proc.poll() is None or self.run["t1"] is None:
-            return self._partial()
+            seconds = self.clock() - self.run["t0"]
+            if seconds <= self.max_seconds:
+                return self._partial()
+            block = self.run["block"]
+            self.stop()
+            self.log.warning("the simulation from block %d was stopped after %.0f s (SIM_MAX_SECONDS=%d); "
+                             "the next start in %g s", block, seconds, self.max_seconds, self._failed())
+            return "failed"
         proc, run = self.proc, self.run
         self.proc = self.run = None
         seconds = run["t1"] - run["t0"]
         try:
             if proc.returncode != 0:
-                self.log.warning("the simulation from block %d failed: exit %d; error output ends: %s",
-                                 run["block"], proc.returncode, self._tail(run))
+                self.log.warning("the simulation from block %d failed: exit %d; error output ends: %s; "
+                                 "the next start in %g s", run["block"], proc.returncode, self._tail(run),
+                                 self._failed())
                 return "failed"
             try:
                 sim = parse_result(_strict_json(run["result"]), self.horizons)
             except (OSError, ValueError, BadResult) as e:
-                self.log.warning("the simulation from block %d exited 0 but its result is not used: %s",
-                                 run["block"], e)
+                self.log.warning("the simulation from block %d exited 0 but its result is not used: %s; "
+                                 "the next start in %g s", run["block"], e, self._failed())
                 return "failed"
             sim["sim_s"] = round(seconds, 3)
             sim["label"] = run["label"]
             self._save(sim)
             self.current = sim
+            self.failures, self.retry_at = 0, None
             self.log.debug("simulation from block %d finished in %.1f s (sim_block %d)",
                            run["block"], seconds, sim["sim_block"])
             return "finished"
@@ -200,18 +240,27 @@ class SimRunner:
             shutil.rmtree(run["dir"], ignore_errors=True)
 
     def _partial(self):
-        """Carry the running process's result file when its mtime changed and it parses."""
+        """Carry the running process's result file when it changed since it was last read and it
+        parses. The file's bytes are read first and their signature (modification time, size and
+        inode, of the open file once read) is kept, parsed or not: a file being written is read again
+        as soon as it changes, and a file read whole is not parsed twice."""
         run = self.run
         try:
-            mtime = os.stat(run["result"]).st_mtime_ns
+            st = os.stat(run["result"])
         except OSError:
             return None
-        if mtime == run["mtime"]:
+        if (st.st_mtime_ns, st.st_size, st.st_ino) == run["seen"]:
             return None
-        run["mtime"] = mtime
         try:
-            sim = parse_result(_strict_json(run["result"]), self.horizons)
-        except (OSError, ValueError, BadResult) as e:
+            with open(run["result"], "rb") as f:
+                data = f.read()
+                after = os.fstat(f.fileno())
+        except OSError:
+            return None
+        run["seen"] = (after.st_mtime_ns, len(data), after.st_ino)
+        try:
+            sim = parse_result(_strict_bytes(data), self.horizons)
+        except (ValueError, BadResult) as e:
             self.log.debug("the running simulation's result is not used yet: %s", e)
             return None
         sim["sim_s"] = round(self.clock() - run["t0"], 3)
@@ -221,17 +270,21 @@ class SimRunner:
         return "updated"
 
     def stop(self):
-        """End a running simulation (at loop exit) and remove its seed copy."""
+        """End a running simulation (at loop exit, or past its time limit) and remove its seed copy:
+        SIGTERM to its whole process group, SIGKILL after STOP_GRACE_SECONDS."""
         if self.proc is None:
             return
-        try:
-            self.proc.terminate()
-            self.proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-        except OSError:
-            pass
+        proc = self.proc
+        for sig, grace in ((signal.SIGTERM, STOP_GRACE_SECONDS), (signal.SIGKILL, None)):
+            try:
+                os.killpg(proc.pid, sig)  # the run has its own session, so its group id is its pid
+            except OSError:
+                break  # already gone
+            try:
+                proc.wait(timeout=grace)
+                break
+            except subprocess.TimeoutExpired:
+                continue
         shutil.rmtree(self.run["dir"], ignore_errors=True)
         self.proc = self.run = None
 

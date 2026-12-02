@@ -16,6 +16,8 @@ Every setting has a default below and can be changed by an environment variable 
   BIN                  the native replay binary.
   SIM_CMD              the command prefix of the simulation. Empty (the default) = "<BIN> simulate";
                        "off" = never start a simulation.
+  SIM_MAX_SECONDS      the wall-clock limit of one simulation run: a run still going after this many
+                       seconds is stopped and counts as failed. Default 21600 (6 hours).
   POLL_SECONDS         seconds between two reads of the finalized head. Default 3.
   MAX_CALLS_PER_BLOCK  HTTP posts allowed for one block; reaching it skips that block. Default 10.
   CATCHUP_MAX_BLOCKS   when the new finalized head is at most this many blocks past the last block
@@ -52,6 +54,7 @@ DEFAULTS = {
     "OUT_DIR": "/data",
     "BIN": "/usr/local/bin/dtaostats-native-s3",
     "SIM_CMD": "",
+    "SIM_MAX_SECONDS": "21600",
     "POLL_SECONDS": "3",
     "MAX_CALLS_PER_BLOCK": "10",
     "CATCHUP_MAX_BLOCKS": "100",
@@ -83,6 +86,7 @@ class Config:
     max_blocks: int = 0
     max_calls: int = 0
     catchup_max_blocks: int = 100
+    sim_max_seconds: int = 21600
     warnings: tuple = ()  # WARN lines the loop prints once at start
 
 
@@ -177,5 +181,6 @@ def load(env):
         max_blocks=_number(env, "MAX_BLOCKS", int, 0),
         max_calls=_number(env, "MAX_CALLS", int, 0),
         catchup_max_blocks=_number(env, "CATCHUP_MAX_BLOCKS", int, 0),
+        sim_max_seconds=_number(env, "SIM_MAX_SECONDS", int, 1),
         warnings=(warning,) if warning else (),
     )
