@@ -7,7 +7,9 @@
 #   3. run tools/verify/verify.py <seed> <candidate> <child> and require exit 0 and the
 #      expected PAIR line as its last line. When the binary has a `version` subcommand, its
 #      runtime spec_version is passed as --spec, and verify.py requires each seed to be of that
-#      spec; without it, verify.py takes the spec from the seed.
+#      spec; without it, verify.py takes the spec from the seed;
+#   4. when the fixture has a STEP_PINS line, require the sha12 of the step's s3-terms file and of
+#      its s3-runtime log to equal that line's pins.
 # Steps 1 and 3 run under unshare -rn (a new network namespace with no route). Where the kernel
 # does not permit unshare (as inside a container), they run only if this network namespace
 # already has no interface but loopback (as under docker --network none). Anywhere else nothing
@@ -42,6 +44,12 @@ else
   SPEC_ARGS=""; SPEC_NOTE="spec from each seed: the binary has no version subcommand"
 fi
 
+# fixture | s3-terms file pin | s3-runtime log pin (sha12s): the terms pin checks the emission terms'
+# values with no outside file; the log pin checks that the terms leave the runtime log as it was
+# (they run with the log off). A fixture with no line here is checked without them.
+STEP_PINS="golden1|1383b7a6933f|b3f44125af2b
+golden2|58cffabfb73f|d512f5ef15cf"
+
 # fixture | seed block B | candidate pin (sha12) | expected last line of verify.py
 FIXTURES="golden1|9632036|6a52e26f4cc1|PAIR B=9632036 128 of 128 subnets bit-equal on the 13 counters (emit set 128, drained 0)
 golden2|9631888|028e3f96d663|PAIR B=9631888 128 of 128 subnets bit-equal on the 13 counters (emit set 128, drained 0)"
@@ -49,6 +57,11 @@ golden2|9631888|028e3f96d663|PAIR B=9631888 128 of 128 subnets bit-equal on the 
 total=0; passed=0
 while IFS='|' read -r name b pin want; do
   total=$((total + 1))
+  tpin=-; lpin=-
+  pins=$(printf '%s\n' "$STEP_PINS" | awk -F'|' -v n="$name" '$1 == n { print; exit }')
+  if [ -n "$pins" ]; then
+    tpin=$(printf '%s' "$pins" | cut -d'|' -f2); lpin=$(printf '%s' "$pins" | cut -d'|' -f3)
+  fi
   seed=$FIX/$name/seed-$b.json
   child=$FIX/$name/child-$((b + 1)).json
   out=$(mktemp -d "${TMPDIR:-/tmp}/golden-$name.XXXXXX")
@@ -57,6 +70,11 @@ while IFS='|' read -r name b pin want; do
   cand=$out/candidate-$name.json
   sha=missing
   [ -f "$cand" ] && sha=$(sha12 "$cand")
+  tsha=missing; lsha=missing
+  [ -f "$out/s3-terms-$name.json" ] && tsha=$(sha12 "$out/s3-terms-$name.json")
+  [ -f "$out/s3-runtime-$name.log" ] && lsha=$(sha12 "$out/s3-runtime-$name.log")
+  step_pins=yes
+  if [ "$tpin" != - ] && { [ "$tsha" != "$tpin" ] || [ "$lsha" != "$lpin" ]; }; then step_pins=no; fi
   verify_rc=-; last=-
   if [ "$step_rc" -eq 0 ] && [ "$sha" = "$pin" ]; then
     # shellcheck disable=SC2086
@@ -64,14 +82,15 @@ while IFS='|' read -r name b pin want; do
     verify_rc=$?
     last=$(tail -n 1 "$out/verify.log")
   fi
-  if [ "$step_rc" -eq 0 ] && [ "$sha" = "$pin" ] && [ "$verify_rc" = 0 ] && [ "$last" = "$want" ]; then
+  if [ "$step_rc" -eq 0 ] && [ "$sha" = "$pin" ] && [ "$verify_rc" = 0 ] && [ "$last" = "$want" ] \
+     && [ "$step_pins" = yes ]; then
     verdict=PASS; passed=$((passed + 1))
     sed 's/^/  | /' "$out/verify.log"
     rm -rf "$out"
   else
     verdict="FAIL (outputs kept in $out)"
   fi
-  echo "GOLDEN $name B=$b step_rc=$step_rc candidate_sha12=$sha pin=$pin verify_rc=$verify_rc last_line_expected=$([ "$last" = "$want" ] && echo yes || echo no) -> $verdict"
+  echo "GOLDEN $name B=$b step_rc=$step_rc candidate_sha12=$sha pin=$pin verify_rc=$verify_rc last_line_expected=$([ "$last" = "$want" ] && echo yes || echo no) terms_sha12=$tsha terms_pin=$tpin runtime_log_sha12=$lsha log_pin=$lpin -> $verdict"
 done <<EOF
 $FIXTURES
 EOF
