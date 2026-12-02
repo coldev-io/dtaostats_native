@@ -8,6 +8,7 @@ the spec the fixtures were recorded at.
 """
 import fcntl
 import hashlib
+import http.server
 import json
 import logging
 import os
@@ -20,7 +21,9 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.parse
+import urllib.request
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(TESTS)
@@ -317,6 +320,13 @@ class Seeder(unittest.TestCase):
         for post in node.posts[1:]:  # every read after the head read names the head hash
             for method, params in post:
                 self.assertIn(head, params, method)
+
+    def test_the_transport_opener_has_no_proxy_and_no_redirect_handler(self):
+        opener = seeder.HttpTransport(config.DEFAULT_NODE_URL).opener
+        self.assertEqual([type(h) for h in opener.handle_open["http"]], [urllib.request.HTTPHandler])
+        self.assertEqual(set(opener.handle_error["http"]), {"default"})  # no handler for a 3xx code
+        self.assertFalse(any(isinstance(h, (urllib.request.HTTPRedirectHandler, urllib.request.ProxyHandler))
+                             for h in opener.handlers))
 
 
 SITE_ROW = dict(tao_in=3.0, alpha_in=10.0, alpha_out=6.0, alpha_held=5.0, alpha_burned=1.0, alpha_protocol=0.0,
@@ -1408,6 +1418,39 @@ def loopback_up():
         s.close()
 
 
+class Trap:
+    """An HTTP server on 127.0.0.1 (in the test's own network namespace) that records every request and
+    answers it with one status, plus a Location header when one is given."""
+
+    def __init__(self, test, status=200, location=None):
+        self.requests = []
+        trap = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    self.rfile.read(n)
+                trap.requests.append((self.command, self.path))
+                self.send_response(status)
+                if location:
+                    self.send_header("Location", location)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            do_GET = do_POST = do_HEAD = do_CONNECT = answer
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer((fake_node.BIND, 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        test.addCleanup(self.server.server_close)
+        test.addCleanup(self.server.shutdown)
+
+
 @unittest.skipUnless(loopback_only(), "needs a network namespace of its own with loopback only (unshare -rn)")
 class CommandLine(unittest.TestCase):
     @classmethod
@@ -1447,6 +1490,47 @@ class CommandLine(unittest.TestCase):
         rpc = seeder.Rpc(seeder.HttpTransport(local_url(port)), 0, 10, 32)
         self.assertEqual(seeder.read_head(rpc), golden_seed("golden2")["hash"])
         self.assertEqual(rpc.counters.calls, 1)
+
+    def test_posts_ignore_the_proxy_variables(self):
+        port = self.start_node(GOLDEN2_SEED)
+        proxy = Trap(self)
+        names = ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy",
+                 "NO_PROXY")
+        for name in names:
+            old = os.environ.pop(name, None)
+            self.addCleanup(lambda n=name, o=old: os.environ.pop(n, None) if o is None else os.environ.__setitem__(n, o))
+        for name in names[:6]:
+            os.environ[name] = local_url(proxy.port)
+        rpc = seeder.Rpc(seeder.HttpTransport(local_url(port)), 0, 10, 32)
+        self.assertEqual(seeder.read_head(rpc), golden_seed("golden2")["hash"])
+        self.assertEqual(proxy.requests, [])
+        # the control: a default urllib opener, made now, sends the same post to the proxy
+        try:
+            urllib.request.build_opener().open(urllib.request.Request(local_url(port), data=b"{}", method="POST"),
+                                               timeout=10).read()
+        except urllib.error.HTTPError:
+            pass
+        self.assertEqual(len(proxy.requests), 1)
+
+    def test_a_redirect_is_an_error_and_is_not_followed(self):
+        target = Trap(self)
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status=status):
+                node = Trap(self, status=status, location=local_url(target.port))
+                rpc = seeder.Rpc(seeder.HttpTransport(local_url(node.port)), 0, 10, 32)
+                with self.assertRaises(seeder.NodeError) as caught:
+                    seeder.read_head(rpc)
+                self.assertNotIsInstance(caught.exception, seeder.NodeUnreachable)
+                self.assertIn(f"HTTP {status} on chain_getFinalizedHead", str(caught.exception))
+                self.assertEqual((len(node.requests), target.requests), (1, []))
+        # the control: a default urllib opener follows a 302 to the target
+        node = Trap(self, status=302, location=local_url(target.port))
+        try:
+            urllib.request.build_opener().open(urllib.request.Request(local_url(node.port), data=b"{}", method="POST"),
+                                               timeout=10).read()
+        except urllib.error.HTTPError:
+            pass
+        self.assertEqual(len(target.requests), 1)
 
     def test_the_fake_node_refuses_any_other_address(self):
         for bind in ("0.0.0.0", "::", "10.0.0.2", "localhost"):

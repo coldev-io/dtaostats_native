@@ -8,7 +8,8 @@ items (decls.txt), the same keys and the same seed file layout. What differs:
   - every post is counted: calls (HTTP posts), requests, bytes up, bytes down, seconds in HTTP; a
     block stops at its call cap;
   - HTTP 403 or 429 raises NodeRefused (reading stops until a restart; no retry); no answer at all raises
-    NodeUnreachable; anything else wrong raises NodeError (the loop retries the block a few times).
+    NodeUnreachable; anything else wrong raises NodeError (the loop retries the block a few times);
+  - posts go straight to the node URL: no proxy from the environment, no redirect followed.
 
 Every key is built from the item's declared hasher, so the node is only paged for NetworksAdded
 (the netuid list) and for double maps. A key the node does not hold is recorded as null.
@@ -67,17 +68,34 @@ class RunCap(Exception):
 
 # ---- transport ---------------------------------------------------------------------------------
 
+def direct_opener():
+    """A URL opener that goes to the node URL itself and nowhere else: no proxy (the proxy variables
+    of the environment are ignored) and no redirect handler (a 3xx answer is an HTTP error of its
+    own, never followed)."""
+    opener = urllib.request.OpenerDirector()
+    # ProxyHandler({}) names no proxy, so it adds no handler; with no other ProxyHandler, none comes
+    # from the environment either.
+    handlers = [urllib.request.ProxyHandler({}), urllib.request.UnknownHandler(), urllib.request.HTTPHandler(),
+                urllib.request.HTTPDefaultErrorHandler(), urllib.request.HTTPErrorProcessor()]
+    if hasattr(urllib.request, "HTTPSHandler"):
+        handlers.append(urllib.request.HTTPSHandler())
+    for handler in handlers:
+        opener.add_handler(handler)
+    return opener
+
+
 class HttpTransport:
-    """POST one body to the node URL; returns (HTTP status, response bytes)."""
+    """POST one body to the node URL; returns (HTTP status, response bytes). Direct only (direct_opener)."""
 
     def __init__(self, url, timeout=HTTP_TIMEOUT):
         self.url, self.timeout = url, timeout
+        self.opener = direct_opener()
 
     def post(self, body):
         req = urllib.request.Request(self.url, data=body, method="POST", headers={
             "Content-Type": "application/json", "User-Agent": AGENT})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with self.opener.open(req, timeout=self.timeout) as resp:
                 return resp.status, resp.read()
         except urllib.error.HTTPError as e:
             return e.code, e.read() if e.fp else b""
