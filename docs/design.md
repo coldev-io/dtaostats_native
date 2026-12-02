@@ -1,0 +1,178 @@
+# Design
+
+## Goal
+
+Compute the dtaostats numbers with the chain's own code instead of a model
+of it: whatever the runtime does when nobody trades - emission shares, the
+emission gate, injection, chain buys, epochs, gamma conversions, burns,
+moving prices - is done here by the same Rust code, compiled natively.
+
+## How
+
+```
+            ┌───────────── subtensor node (RPC) ─────────────┐
+            │ state_getKeysPaged / state_queryStorageAt       │
+            └───────────────────────▲─────────────────────────┘
+                                    │ only the keys the runtime reads
+┌──────────────┐  gaps  ┌───────────┴──────────┐  snapshot  ┌─────────────────────────┐
+│ MemExt       │──────▶ │ state::discover      │──────────▶ │ every new block:        │
+│ (externali-  │        │ plan of keys/prefixes│            │ current state + 1 block │
+│  ties, trace)│◀────── │ saved between runs   │            └────────────┬────────────┘
+└──────────────┘        └──────────────────────┘                         │ newest snapshot
+                                                          ┌──────────────▼──────────────┐
+                                                          │ project::work, 2 threads:    │
+                                                          │ Pallet::block_step() per     │
+                                                          │ block; day, week, 4 weeks    │
+                                                          └──────────────┬──────────────┘
+                                                                         │ each horizon
+                                                          ┌──────────────▼──────────────┐
+                                                          │ report: schema 2 JSON        │
+                                                          └─────────────────────────────┘
+```
+
+1. **Externalities.** Runtime code reads storage through `sp_io`, which calls
+   the `Externalities` set for the thread. `MemExt` (src/ext.rs) is a hash
+   map (with an ordered key index for iteration) under nested transaction
+   layers (the pallets use storage layers)
+   and SCALE `append`. It records two kinds of gaps: a read of a key that is
+   neither loaded nor known to be absent, and the start of an iteration over
+   a prefix that is not fully loaded (frame iterators call
+   `next_storage_key(prefix)` first, so a `next_storage_key` call on a key
+   that does not exist is an iteration start).
+
+2. **Discovery.** `state::discover` loads the saved plan, runs `sim::probe`,
+   fetches the gaps and repeats until there are none (at most 12 rounds,
+   each well under a second once the bulk is loaded). The probe forces every
+   subnet's epoch in the same block (normally they are spread over their
+   tempos) and crosses an emission-gate update, so a few blocks touch nearly
+   everything a four-week run will. The plan (keys and prefixes) is saved
+   after every round, so the next run starts complete.
+
+   Loading is shaped for public nodes, which budget storage scans (JSON-RPC
+   error -32004 "RPC work limit exceeded") and rate-limit requests (HTTP
+   429): values are read 1000 keys per call, eight calls per request; when a
+   storage item is iterated under many prefixes (`Weights`, `Keys`, `Bonds`
+   of every subnet) the whole item is listed instead, which takes ~70 calls
+   for what would otherwise be ~800 scans; refused calls are queued again
+   after the delay the node asks for, with fewer calls per request.
+
+   On mainnet (block 9.63M) the plan holds ~39k keys and ~970 prefixes,
+   ~110k values in all, loaded in about 5 s from the public endpoint.
+
+   Two refinements keep it small and exact:
+
+   - *Skipped walks.* `block_step` pages through all of `AlphaV2`
+     (~350k entries) to maintain the root claimant index, an index for
+     extrinsics that touches no pool, price or emission. Walks of that map
+     (from its bare prefix or from its saved cursor) are answered with "no
+     further key" instead of loading it; reads and partial iterations of
+     `AlphaV2` are loaded normally. The list is `sim::skipped_walks`.
+   - *A second plan for long runs.* A four-week run reaches state that one
+     block does not: the root-dividend basket flush visits one queued hotkey
+     per block (~5.5k of them) and values its basket, ~300k entries over a
+     day. Loading those on every block would triple each update, so long
+     runs keep their own plan (`projection-plan.json`), loaded once at the
+     start of each run. Each run's first day goes without the node; if it
+     read anything not loaded, all of it is loaded in one batch, learned,
+     and the day starts over (in practice only on the very first run). After
+     a clean first day the node is attached: the few reads still missing are
+     fetched on the spot, at the snapshot's block, so the run stays exact.
+
+3. **Current state, every block.** For each new finalized block the
+   snapshot is loaded, the runtime runs one block (the next block's
+   emissions: τ/day, chain buys) and the report's own reads run through the
+   runtime too: prices from the swap pallet, τ locked and the low price by
+   executing the sale in a storage transaction that is rolled back, the next
+   subnet to prune from `get_network_to_prune`. This takes seconds (most of
+   it loading state), so the current columns are always fresh.
+
+4. **Projections, as fast as the runtime allows.** Two worker threads
+   (`no_trade`, and `sell_pressure`, which after every block sells the
+   miners' liquid incentive and root's dividends through the runtime's own
+   `swap_alpha_for_tao`) call `pallet_subtensor::Pallet::block_step()` - the
+   body of the pallet's `on_initialize` - for every block, with the block
+   number set and events reset each block. Each horizon (day, week, four
+   weeks) is published the moment it is reached, labelled with the block
+   the run started from (`simulation.projections` in the JSON); then the
+   worker starts over from the newest snapshot.
+
+5. **Report.** The current state, the next block's emissions and the newest
+   projections become the same schema 2 document the Python backend writes,
+   so the frontend shows either. It is rewritten on every new block and
+   whenever a projection lands.
+
+## Cost, and why the projections lag
+
+Running the real `block_step` is exact but not free. Measured on mainnet
+(block 9.63M, 131 subnets, one core of a busy machine):
+
+| part of `block_step` | per block |
+|---|---|
+| coinbase without epochs (shares, gate, injection, chain buys) | ~20 ms |
+| epochs (~0.36 per block, 120-220 ms each, Yuma on up to 256 UIDs) | ~55 ms |
+| root-dividend basket flush (one hotkey per block, NAV of its basket) | 5-45 ms |
+| moving prices, CRV3 reveals, registration prices, root proportion | ~10 ms |
+
+Most of it is the runtime's own arithmetic: the swap pallet's balancer
+prices with arbitrary-precision `exp`/`ln` (`safe_bigmath`), fixed-point
+epochs, SCALE decoding. A simulated day takes minutes and four weeks take
+hours, so the projections trail the current state; the current columns do
+not wait for them. What this tool does to keep its own share small:
+
+- `MemExt` answers point reads from a hash map with a cheap hash (storage
+  keys are hashes already), and keeps one set of known-absent keys and one
+  of complete prefixes, so a read of an absent key is one or two lookups;
+- jemalloc instead of the system allocator (the runtime allocates heavily;
+  the subtensor node offers jemalloc for the same reason);
+- a no-op `tracing` subscriber: without one, every `sp_io` storage call's
+  span is forwarded to `log`;
+- nothing that does not touch the numbers is loaded or walked (*Skipped
+  walks*).
+
+Nothing in the projected numbers is approximated to make it faster: no
+skipped epochs (epochs recycle owner incentive, which changes alpha
+issuance, root proportion and so chain buys) and no skipped basket flush
+(it recycles alpha too).
+
+## Cross-check with the Python backend
+
+The Python backend models the same runtime with its own formulas. At the
+same block both report identical current state: prices, pools, held and
+protocol alpha, τ locked, low and liquidation prices, root proportion and
+miner burn agree to ~1e-11 (float formatting), chain buys to within 1 rao,
+dereg markers and the next subnet to prune exactly. Two independent
+implementations agreeing is a good sign for both.
+
+## Why this shape
+
+- **Exact by construction.** There is no formula to keep in sync: a runtime
+  change is picked up by building against the new release. `--verify`
+  checks it: the per-block emission views of the next block (TAO and alpha
+  injected, chain buys, alpha emitted, moving prices, the gate bar) must
+  equal the chain's, value for value.
+- **Easy to keep up with subtensor.** Nothing in subtensor is modified: the
+  crate is dropped into `support/` of a checkout, where the workspace already
+  picks it up, and `subtensor.version` names the release. Upgrading is
+  changing that line; the code only uses public pallet functions and storage
+  items (`block_step`, `swap_alpha_for_tao`, `get_network_to_prune`, ...).
+- **Light on the node.** Only what the runtime reads is fetched, in batched
+  calls: ~110k of the chain's millions of entries, a few seconds per update.
+  There is no full-state snapshot to scrape (30-40 minutes for mainnet
+  according to subtensor's own CI).
+- **Fresh where it can be.** The current state is reported on every block;
+  projections are published horizon by horizon as the runtime reaches them,
+  each labelled with its starting block.
+
+## What `block_step` covers and what it does not
+
+Covered (runtime code): TAO block emission, emission shares and the gate,
+alpha emission and halving, injection and balancer weights, chain buys,
+the alpha-out split by emission weights, epochs (Yuma or Null) with all
+their recycling and burning, owner cut, root dividends to baskets,
+gamma conversions, moving prices, root proportion.
+
+Not run: other pallets' hooks (no effect on pools), extrinsics (no trading
+is the premise; the sell-pressure scenario is the only exception),
+`on_idle` subnet dissolution, new subnet registrations, the drand pulses
+for commit-reveal weights (not fetched: weights stay as they are) and the
+root claimant index walk (see *Skipped walks*).
