@@ -2,13 +2,15 @@
 
 ## What the step gives
 
-The step mode writes `s3-terms-<label>.json` (write-once) beside its candidate. The loop's reader, `tools/loop/terms.py`, puts seven keys into each row's `observed` group, in the Python program's form:
+The step mode writes `s3-terms-<label>.json` (write-once) beside its candidate. The loop's reader, `tools/loop/terms.py`, puts eleven keys into each row's `observed` group, in the Python program's form:
 
 - `tao_emission` and `tao_emission_rao`: the subnet's TAO emission in the block-start hook of H+1.
 - `etao`: the split of the subnet's alpha_out in that hook. The parts are `burn`, `recycle`, `owner`, `validator` (the whole slot, before root's part), `miner` and `gamma`. Each is in alpha, then again in rao as `<part>_rao`.
 - `yield_per_day`, `yield_per_week`, `yield_per_4week` and `yield_per_year`: the observed yields, in percent. They go after `alpha_burned_pct`, where the Python program puts them.
+- `emission_share` and `emission_share_bits`: the subnet's share of the block emission, after the gate and the enable switch. The first is the U64F64 bits / 2^64; the second is the bits as a decimal string.
+- `gate` and `gate_bits`: the subnet's Hill gate factor in the same form. They are null on a row the hook does not gate, with the reason. The Python program leaves the two keys out of such a row.
 
-A subnet outside the emit set gets nothing from the hook, so every one of its values is 0, and so are its yields.
+A subnet outside the emit set gets nothing from the hook, so every one of its values is 0, and so are its yields and its share. It has no gate factor.
 
 ## How the values are made
 
@@ -37,7 +39,7 @@ After the step, the step compares its values with the hook it replays. A value i
   - If one line differs, that subnet's `a` is null.
   - Either way, the yields on those rows are null with the same reason.
 - **Golden blocks.** On both golden blocks every guard holds: 128 of 128 `a` lines are equal, and there are no nulls. The candidate pins do not move.
-- **The Python program's golden-2 file** (read in place, never copied). The four yields are equal on all 128 rows, along with the three keys above.
+- **The Python program's golden-2 file** (read in place, never copied). The four yields are equal on all 128 rows, along with the three keys above. The share and the gate are covered in the last section.
 
 ## Cost
 
@@ -45,13 +47,33 @@ Measured with the step on the golden-2 seed, 3 runs, by the step's own clock: th
 
 With `a` and `S0` added, one run on each golden seed took 0.039 to 0.043 s before the step and 0.010 to 0.012 s after it. The whole step took 0.185 to 0.188 s.
 
-## The four keys that stay null
+## The share and the gate: a port
 
-`emission_share`, `emission_share_bits`, `gate` and `gate_bits` stay null, each with its reason.
+No public runtime function gives the share or the gate factor:
+- The share comes from `get_shares` (`pub(crate)`).
+- The gate factor is made inside `apply_emission_gate` (`pub(crate)`), with `safe_pow` and the bar refresh. It is never stored or logged per subnet.
+- `get_subnet_block_emissions` returns only the emission, cut to 32 fraction bits, so the 64-bit share cannot be recovered from it.
 
-- **Why no public function gives them.**
-  - The share the hook uses is a U64F64 made by `get_shares`, and the gate factor is made inside `apply_emission_gate` (with `safe_pow` and the bar refresh). All of these are private to the subtensor crate (`pub(crate)` or private).
-  - The gate factor is never stored, and never logged per subnet.
-  - `get_subnet_block_emissions` returns only the emission: the block emission times the share, cut to 32 fraction bits. The 64-bit share cannot be recovered exactly from it.
-  - The share after the disabled-subnet redistribution is a local value of that function.
-- **What giving them would take.** Copying that private code into this repo, with checks that catch it drifting at a runtime bump. That copy is not made here.
+So `src/terms.rs` holds a line-for-line port of that code, `mod port`. It was ported from the pinned runtime source only, `pallets/subtensor/src/coinbase/subnet_emissions.rs`, and its doc comments give each function's lines there:
+- `get_shares`;
+- `get_shares_price_ema`;
+- `scale_price_shares_by_miner_burn`;
+- `maybe_update_emission_gate_bar`;
+- `apply_emission_gate`;
+- `safe_pow`;
+- the enable switch of `get_subnet_block_emissions`;
+- `FixedExt::safe_div` of `primitives/safe-math`.
+
+The port reads storage only:
+- It does not store the bar that `maybe_update_emission_gate_bar` would store. It returns it, and the gate takes it from there.
+- The gate returns each subnet's factor as it gates the share.
+- The port runs on the state at H+1 before `get_subnet_block_emissions`, which may store a new bar, inside the same rolled-back transaction.
+
+Its guards:
+- **The hook's shares line.** The hook logs `Subnet emission shares = {shares:?}` once per block: the gated shares, before the enable switch. The step captures it, and it must equal the same line made from the port's shares.
+- **The emissions.** The block emission times each final share must give `get_subnet_block_emissions`' entry exactly, as the hook computes it.
+- **Failures.** If either guard fails, or the port panics, both keys are null on every row, with the reason.
+
+Because the gate is checked only through the gated shares, a factor wrong by the same ratio on every row would pass the line guard. The comparison with the Python program's file below is what pins the factor itself.
+
+On the Python program's golden-2 file (read in place, never copied), the share is equal on all 128 rows and the gate on its 108 gated rows. Our gate is null on the other rows, where the Python program has no gate key. A runtime bump that changes this code fails the line guard: the keys then go null with that reason until the port is redone.
