@@ -16,6 +16,9 @@ const CALLS_PER_REQUEST: usize = 8;
 /// nodes' scan budget: a few more per request than value queries.
 const LIST_CALLS_PER_REQUEST: usize = 16;
 const ATTEMPTS: u32 = 8;
+/// A call refused for the node's work limit only has to wait (about a second
+/// each time), so it may be refused more often before giving up.
+const WORK_LIMIT_ATTEMPTS: u32 = 30;
 /// Longest pause between two requests after the node asked us to slow down.
 const MAX_GAP: Duration = Duration::from_secs(10);
 
@@ -189,8 +192,8 @@ impl Rpc {
                     Some(err) => {
                         let delay = work_limit_delay(err).ok_or_else(|| anyhow!("{}: {err}", calls[i].0))?;
                         refusals[i] += 1;
-                        if refusals[i] >= ATTEMPTS {
-                            bail!("{}: refused {ATTEMPTS} times for the node's work limit", calls[i].0);
+                        if refusals[i] >= WORK_LIMIT_ATTEMPTS {
+                            bail!("{}: refused {WORK_LIMIT_ATTEMPTS} times for the node's work limit", calls[i].0);
                         }
                         queue.push_back(i);
                         wait = Some(wait.unwrap_or_default().max(delay));

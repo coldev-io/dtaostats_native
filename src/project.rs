@@ -92,6 +92,10 @@ pub struct Shared {
     /// not on every block. Learned like the main plan and kept on disk.
     extra: Mutex<Plan>,
     extra_path: PathBuf,
+    /// The newest snapshot with that state loaded: prepared by the first
+    /// worker to get there, reused by the other (both scenarios need the
+    /// same state; loading it once halves the load on the node).
+    prepared: Mutex<Option<Arc<Snapshot>>>,
 }
 
 impl Shared {
@@ -102,6 +106,7 @@ impl Shared {
             projections: Mutex::default(),
             extra: Mutex::new(Plan::load(&extra_path)?),
             extra_path,
+            prepared: Mutex::default(),
         })
     }
 
@@ -131,28 +136,19 @@ impl Shared {
     }
 }
 
-/// Prepare a run from `latest`: load what long runs need on top of the
-/// snapshot (the projection plan, then whatever `sim::horizon_probe` reads:
-/// every epoch and the whole basket queue at once), then run day one without
-/// the node. If day one still read anything that was not loaded, it is
-/// learned and `None` returned: the caller starts over from a newer snapshot
-/// (public nodes keep a block's state for less than an hour, less than a
-/// simulated day can take). Otherwise the node is attached for anything
-/// still missing and the run continues exactly. `last_try` keeps the run
-/// even with gaps.
-fn start_run(
-    scenario: Scenario,
-    latest: &Snapshot,
-    rpc: &mut Rpc,
-    shared: &Shared,
-    last_try: bool,
-) -> Option<(Run, BTreeMap<u16, SubnetSample>)> {
-    let name = scenario.name();
-    let mut snap = latest.clone();
+/// `latest` with what long runs need loaded on top: the projection plan, then
+/// whatever `sim::horizon_probe` reads (every epoch and the whole basket queue
+/// at once), round by round. Done once per snapshot for both scenarios.
+fn prepare(latest: &Arc<Snapshot>, rpc: &mut Rpc, shared: &Shared) -> Option<Arc<Snapshot>> {
+    let mut prepared = shared.prepared.lock().expect("prepared lock");
+    if let Some(snap) = prepared.as_ref().filter(|s| s.block == latest.block) {
+        return Some(snap.clone());
+    }
+    let mut snap = (**latest).clone();
     let extra = shared.extra.lock().expect("extra plan lock").clone();
     if !extra.is_empty() {
         if let Err(err) = snap.load(rpc, &extra.keys, &extra.prefixes) {
-            log::warn!("{name}: loading the projection plan failed: {err:#}");
+            log::warn!("loading the projection plan failed: {err:#}");
             return None;
         }
     }
@@ -162,17 +158,37 @@ fn start_run(
             break;
         }
         log::info!(
-            "{name}: long runs need {} entries and {} prefixes more ({}); loading them (round {round})",
+            "long runs need {} entries and {} prefixes more ({}); loading them (round {round})",
             gaps.missing.len(),
             gaps.iterated.len(),
             names::summary(&names::tally(gaps.missing.iter().chain(&gaps.iterated)), 4)
         );
         shared.learn(&gaps);
         if let Err(err) = snap.load(rpc, &gaps.missing, &gaps.iterated) {
-            log::warn!("{name}: loading failed: {err:#}");
+            log::warn!("loading failed: {err:#}");
             return None;
         }
     }
+    let snap = Arc::new(snap);
+    *prepared = Some(snap.clone());
+    Some(snap)
+}
+
+/// Prepare a run from `latest` (see `prepare`) and run day one without the
+/// node. If day one still read anything that was not loaded, it is learned
+/// and `None` returned: the caller starts over from a newer snapshot (public
+/// nodes keep a block's state for less than an hour, less than a simulated
+/// day can take). Otherwise the node is attached for anything still missing
+/// and the run continues exactly. `last_try` keeps the run even with gaps.
+fn start_run(
+    scenario: Scenario,
+    latest: &Arc<Snapshot>,
+    rpc: &mut Rpc,
+    shared: &Shared,
+    last_try: bool,
+) -> Option<(Run, BTreeMap<u16, SubnetSample>)> {
+    let name = scenario.name();
+    let snap = prepare(latest, rpc, shared)?;
     let mut run = Run::new(&snap, scenario);
     let day = state::probing(|| run.advance_to(BLOCKS_PER_DAY));
     if day.is_err() || (!run.gaps().is_empty() && !last_try) {

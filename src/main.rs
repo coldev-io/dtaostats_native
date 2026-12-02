@@ -309,7 +309,11 @@ fn main() -> Result<()> {
     // (caught there); only report panics that happen outside of them.
     let report_panic = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if !state::is_probing() {
+        if state::is_probing() {
+            if let Some(at) = info.location() {
+                log::debug!("probe panicked at {}:{}", at.file(), at.line());
+            }
+        } else {
             report_panic(info);
         }
     }));
