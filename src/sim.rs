@@ -43,7 +43,9 @@
 //! state before any step and p_{B+h} read after block B+h's on_initialize and harness writes.
 //! At each horizon the pass writes <out_dir>/sim-<label>.upto-<h>.json (complete = false) under
 //! a temporary name and links it into place; at the end, sim-<label>.json (complete = true).
-//! Exit 0 only after the final file; a failed check exits 3 with no final file.
+//! Exit 0 only after the final file; a failed check exits 3 with no final file. A seed that is
+//! missing, unreadable or not a seed file, or that fails a seed check (SA09 among them), exits 2
+//! before any file is created.
 
 use crate::drain::{self, DrainExt, DrainRow, Ev, ReadLog, Trace, Watched, ROOT, SERVER, VALIDATOR};
 use crate::simyield::{self, S0, SeedView};
@@ -1186,14 +1188,30 @@ pub fn cmd_simulate(argv: &[String]) {
     outputs.extend(a.unseeded_log.iter().map(PathBuf::from));
     crate::refuse_existing(&outputs);
     crate::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    // The seed is read and checked before any file is created: a missing or unreadable seed, a
+    // bad seed file or a failed seed check (SA09 among them) exits 2 with nothing created. Its
+    // lines go to the log once the log is open.
+    let refuse_seed = |why: String| -> ! {
+        eprintln!("REFUSE {why} (exit 2 before any stepping; nothing created)");
+        std::process::exit(2)
+    };
+    let seed = crate::try_load_seed(&a.seed).unwrap_or_else(|e| refuse_seed(e));
+    let (storage, _) = crate::try_seed_storage(&seed).unwrap_or_else(|e| refuse_seed(e));
+    let parent = crate::try_unhex(&seed.hash)
+        .ok()
+        .filter(|h| h.len() == 32)
+        .map(|h| H256::from_slice(&h))
+        .unwrap_or_else(|| refuse_seed(format!("seed hash {} is not 32 bytes of hex", seed.hash)));
+    if u32::try_from(seed.block).ok().and_then(|b| b.checked_add(a.blocks)).is_none() {
+        refuse_seed(format!("seed block {} plus --blocks {} is past the last u32 block number", seed.block, a.blocks));
+    }
     crate::start_log(&log_path, log::LevelFilter::Warn, false);
 
-    let seed = crate::load_seed(&a.seed);
     let decls_bytes = fs::read(&a.decls).unwrap_or_else(|e| refuse_run(&log_path, &format!("decls file: {e}")));
     let decls = String::from_utf8(decls_bytes.clone()).unwrap_or_else(|_| refuse_run(&log_path, "decls file is not UTF-8"));
     let bin_sha = fs::read("/proc/self/exe").map(|b| crate::sha12(&b)).unwrap_or_else(|_| "unknown".into());
     let shas = [seed.sha12.clone(), crate::sha12(&decls_bytes), bin_sha];
-    let (storage, _) = crate::seed_storage(&seed);
     let mut ext = crate::build_flat(&storage);
     let netuids: Vec<u16> = seed.netuids.clone();
     let non_root: Vec<u16> = netuids.iter().copied().filter(|n| *n != 0).collect();
@@ -1272,7 +1290,7 @@ pub fn cmd_simulate(argv: &[String]) {
         non_root,
         trace: &trace,
         rl: rlog.as_ref(),
-        parent: H256::from_slice(&crate::unhex(&seed.hash)),
+        parent,
         server_bucket: BTreeMap::new(),
         root_bucket: BTreeMap::new(),
         inflow_s: BTreeMap::new(),
@@ -1660,6 +1678,41 @@ mod tests {
         assert_eq!(pre_drain(&recycle((1000, 900)), RECYCLED, 7), Some(1));
         assert_eq!(pre_drain(&recycle((1000, 900)), ISSUANCE, 7), Some(5000));
         assert_eq!(pre_drain(&recycle((1000, 900)), ISSUANCE, 8), None);
+    }
+
+    /// A seed problem is an error naming it, not a panic, so the simulate mode can refuse it
+    /// before it creates any file (tests/simulate_refusals.rs runs the binary on such seeds).
+    #[test]
+    fn seed_problems_are_errors() {
+        let e = crate::try_load_seed("no-such-dir/seed.json").err().expect("a missing seed is an error");
+        assert!(e.contains("seed file no-such-dir/seed.json"), "{e}");
+        let want = crate::upgrade_marker_spec();
+        let lru = |spec: u32| crate::tohex(&[Compact(spec).encode(), String::from("node-subtensor").encode()].concat());
+        let lru_key_hex = crate::tohex(&crate::prefix("System", "LastRuntimeUpgrade"));
+        let lru_key = lru_key_hex.as_str();
+        let seed =|pairs: &[(&str, Value)], spec: u32| crate::Seed {
+            block: 100,
+            hash: format!("0x{}", "11".repeat(32)),
+            parent: format!("0x{}", "22".repeat(32)),
+            spec: u64::from(spec),
+            netuids: vec![0],
+            kv: pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+            sha12: "000000000000".into(),
+            dir: PathBuf::from("."),
+        };
+        let check = |pairs: &[(&str, Value)], spec: u32| crate::try_seed_storage(&seed(pairs, spec)).map(|(s, st)| (s.top.len(), st.lru_spec));
+        // A good seed: its keys plus the harness's Aura write.
+        assert_eq!(check(&[(lru_key, json!(lru(want))), ("0xab", Value::Null)], want), Ok((2, want)));
+        let err = |pairs: &[(&str, Value)], spec: u32| check(pairs, spec).expect_err("a seed problem");
+        assert!(err(&[("0xab", Value::Null)], want).contains("System.LastRuntimeUpgrade is not in the seed"));
+        assert!(err(&[(lru_key, json!(lru(want - 1)))], want).contains("SA09 check failed"));
+        assert!(err(&[(lru_key, json!(lru(want)))], want - 1).contains("SA09 check failed"));
+        assert!(err(&[(lru_key, json!(format!("{}00", lru(want))))], want).contains("SA09 check failed"));
+        assert!(err(&[(lru_key, json!(lru(want))), ("0xzz", Value::Null)], want).contains("seed kv key 0xzz is not hex"));
+        assert!(err(&[(lru_key, json!(lru(want))), ("0xab", json!("0xq1"))], want).contains("seed kv value of key 0xab is not hex"));
+        assert!(err(&[(lru_key, json!(lru(want))), ("0xab", json!(7))], want).contains("kv value not hex or null"));
+        let aura_hex = crate::tohex(&crate::prefix("Aura", "Authorities"));
+        assert!(err(&[(lru_key, json!(lru(want))), (aura_hex.as_str(), json!("0x00"))], want).contains("Aura Authorities unexpectedly in the seed"));
     }
 
     #[test]
