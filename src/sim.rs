@@ -413,7 +413,9 @@ impl Forecast {
     /// Take over the checkpoints `newer` has; keep the others.
     pub fn update(&mut self, newer: &Forecast) {
         self.days = newer.days;
-        let fresh: Vec<usize> = (0..3).filter(|&i| newer.from_block[i].is_some()).collect();
+        // (Overlapping runs: never replace a horizon by one simulated from an older state.)
+        let fresh: Vec<usize> =
+            (0..3).filter(|&i| newer.from_block[i].is_some() && newer.from_block[i] >= self.from_block[i]).collect();
         if fresh.is_empty() {
             return;
         }

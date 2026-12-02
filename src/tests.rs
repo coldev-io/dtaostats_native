@@ -232,7 +232,7 @@ fn json_has_the_python_backend_layout() {
     let meta = report::Meta {
         block_hash: format!("{:?}", header.hash()),
         spec_version: 1,
-        forecast_running_from: None,
+        forecast_running_from: vec![],
         json_extras: true,
     };
     let doc = report::dtaostats_json(&snap, None, &meta);

@@ -137,7 +137,7 @@ pub async fn verify(state: StateArgs, blocks: u32) -> Result<(), String> {
 #[derive(Default)]
 pub struct ForecastSlot {
     pub forecast: Option<Forecast>,
-    pub running_from: Option<u64>,
+    pub running_from: std::collections::BTreeSet<u64>,
 }
 
 /// Run the scenarios on a flat copy of the current state in a background thread. Every
@@ -153,7 +153,7 @@ fn start_forecast(
     let header = ext.header.clone();
     let from = u64::from(header.number);
     log::info!("forecast from #{from} started ({} keys copied in {:.1?})", base.len(), t.elapsed());
-    slot.lock().expect("not poisoned").running_from = Some(from);
+    slot.lock().expect("not poisoned").running_from.insert(from);
     Ok(std::thread::spawn(move || {
         let t = Instant::now();
         let publish = |runs: &[sim::Trajectory]| {
@@ -168,7 +168,7 @@ fn start_forecast(
             log::info!("forecast from #{from}: {day}-day horizon published after {:.0?}", t.elapsed());
         };
         run_scenarios(&base, &header, days, &publish);
-        slot.lock().expect("not poisoned").running_from = None;
+        slot.lock().expect("not poisoned").running_from.remove(&from);
         log::info!("forecast from #{from} done in {:.0?}", t.elapsed());
     }))
 }
@@ -320,7 +320,7 @@ fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, out: &st
     let meta = report::Meta {
         block_hash: format!("{block_hash:?}"),
         spec_version: VERSION.spec_version,
-        forecast_running_from: slot.running_from,
+        forecast_running_from: slot.running_from.iter().copied().collect(),
         json_extras,
     };
     let doc = report::dtaostats_json(&snapshot, slot.forecast.as_ref(), &meta);
@@ -331,11 +331,25 @@ fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, out: &st
     }
 }
 
+/// When forecasts start: a new run every `every` (from the newest imported state),
+/// at most `jobs` at a time. Runs overlap, so a 28-day horizon that takes hours to
+/// simulate is still refreshed every `every`; each run needs 3 cores and ~2 GB.
+pub struct Schedule {
+    pub every: Duration,
+    pub jobs: usize,
+}
+
 /// `serve`: follow the finalized chain and rewrite the output after every block.
 ///
 /// Node errors are retried with backoff; the state and a running forecast are kept.
 /// Only a block that does not reproduce or a runtime upgrade stops the process.
-pub async fn serve(state: StateArgs, out: PathBuf, days: u32, json_extras: bool) -> Result<(), String> {
+pub async fn serve(
+    state: StateArgs,
+    out: PathBuf,
+    days: u32,
+    schedule: Schedule,
+    json_extras: bool,
+) -> Result<(), String> {
     let mut wait = Duration::from_secs(2);
     let (mut client, mut ext) = loop {
         match start(&state).await {
@@ -356,15 +370,18 @@ pub async fn serve(state: StateArgs, out: PathBuf, days: u32, json_extras: bool)
     let loaded_hash = sp_runtime::traits::Header::hash(&ext.header);
     publish(&mut ext, loaded_hash, &slot, &out, json_extras);
 
-    let mut job: Option<JoinHandle<()>> = None;
+    let mut jobs: Vec<(Instant, JoinHandle<()>)> = vec![];
     let mut wait = Duration::from_secs(2);
     loop {
         match follow_round(&client, &mut ext).await {
             Ok(None) => tokio::time::sleep(Duration::from_secs(2)).await,
             Ok(Some(hash)) => {
                 wait = Duration::from_secs(2);
-                if days > 0 && job.as_ref().is_none_or(|j| j.is_finished()) {
-                    job = Some(start_forecast(&mut ext, days, slot.clone(), saved.clone())?);
+                jobs.retain(|(_, j)| !j.is_finished());
+                let due = jobs.last().is_none_or(|(t, _)| t.elapsed() >= schedule.every);
+                if days > 0 && due && jobs.len() < schedule.jobs {
+                    let job = start_forecast(&mut ext, days, slot.clone(), saved.clone())?;
+                    jobs.push((Instant::now(), job));
                 }
                 publish(&mut ext, hash, &slot, &out, json_extras);
             }

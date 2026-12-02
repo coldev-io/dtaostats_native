@@ -77,6 +77,12 @@ enum Cmd {
         /// Every per-subnet key in dtaostats.json, not only the core set.
         #[arg(long, env = "DTAOSTATS_JSON_EXTRAS")]
         json_extras: bool,
+        /// Start a new forecast run every this many minutes (runs overlap).
+        #[arg(long, env = "DTAOSTATS_FORECAST_EVERY", default_value_t = 60)]
+        forecast_every: u64,
+        /// At most this many forecast runs at a time (3 cores and ~2 GB each).
+        #[arg(long, env = "DTAOSTATS_FORECAST_JOBS", default_value_t = 4)]
+        forecast_jobs: usize,
     },
     /// Print the runtime's metadata hash (for `RUNTIME_METADATA_HASH`).
     MetadataHash,
@@ -138,7 +144,7 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             let meta = report::Meta {
                 block_hash: format!("{:?}", sp_runtime::traits::Header::hash(&ext.header)),
                 spec_version: node_subtensor_runtime::VERSION.spec_version,
-                forecast_running_from: None,
+                forecast_running_from: vec![],
                 json_extras,
             };
             report::write(&out, &report::dtaostats_json(&snapshot, None, &meta))?;
@@ -150,7 +156,7 @@ async fn run(cmd: Cmd) -> Result<(), String> {
                 let from = u64::from(header.number);
                 let partial = |runs: &[sim::Trajectory]| {
                     let f = sim::forecast(from, days, runs);
-                    let meta = report::Meta { forecast_running_from: Some(from), ..meta.clone() };
+                    let meta = report::Meta { forecast_running_from: vec![from], ..meta.clone() };
                     if let Err(e) = report::write(&out, &report::dtaostats_json(&snapshot, Some(&f), &meta)) {
                         log::warn!("{e}");
                     }
@@ -163,9 +169,13 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             };
             report::write(&out, &report::dtaostats_json(&snapshot, forecast.as_ref(), &meta))?;
         }
-        Cmd::Serve { state, days, out, json_extras } => {
+        Cmd::Serve { state, days, out, json_extras, forecast_every, forecast_jobs } => {
             metadata_hash::check()?;
-            follow::serve(state, out, days, json_extras).await?
+            let schedule = follow::Schedule {
+                every: std::time::Duration::from_secs(60 * forecast_every),
+                jobs: forecast_jobs.max(1),
+            };
+            follow::serve(state, out, days, schedule, json_extras).await?
         }
         Cmd::Verify { state, blocks } => {
             metadata_hash::check()?;

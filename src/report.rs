@@ -21,8 +21,8 @@ const ONE_YEAR: u64 = pallet_subtensor::staking::lock::ONE_YEAR;
 pub struct Meta {
     pub block_hash: String,
     pub spec_version: u32,
-    /// Start block of the forecast still running, if any.
-    pub forecast_running_from: Option<u64>,
+    /// Start blocks of the forecasts still running.
+    pub forecast_running_from: Vec<u64>,
     /// Every per-subnet key in dtaostats.json, not only [`JSON_CORE`].
     pub json_extras: bool,
 }
@@ -286,7 +286,7 @@ pub fn dtaostats_json(s: &Snapshot, forecast: Option<&Forecast>, meta: &Meta) ->
                 "7d": forecast.and_then(|f| f.from_block[1]),
                 "28d": forecast.and_then(|f| f.from_block[2]),
             },
-            "forecast_running_from_block": meta.forecast_running_from,
+            "forecast_running_from_blocks": meta.forecast_running_from,
             "choices": choices(),
             "json_extras": meta.json_extras,
             "subnets": s.subnets.len(),
