@@ -692,12 +692,53 @@ class BumpRun(unittest.TestCase):
         r, out = self.bump(prefix=("bash", "-c", 'exec "$@" >&-', "_"), FAKE_BUILD_FAIL="1")
         self.assertEqual(r.returncode, 2, out)
         stops = [ln for ln in r.stderr.splitlines() if "BUMP STOP" in ln]
-        self.assertEqual(stops, ["BUMP STOP at step a: the bump's standard output or standard error is closed; "
-                                 "nothing was changed"], r.stderr)
+        self.assertEqual(stops, ["BUMP STOP at step a: the bump's standard output is closed; nothing was changed"],
+                         r.stderr)
         self.assertEqual(r.stdout, "")
         self.assertFalse(os.path.exists(os.path.join(self.repo, "target/bump")), out)
         for f, h in self.before.items():
             self.assertEqual(sha(os.path.join(self.repo, f)), h, f)
+
+    def test_a_reader_that_quits_mid_run_leaves_the_files_as_they_were(self):
+        """`tools/bump.sh | <a reader that quits>`: the bump's next write finds no reader. It stops
+        there with exit 1 and puts both files back; its stop line goes to standard error."""
+        self.make()
+        for after in ("b", "c", "d"):
+            with self.subTest(reader_quits_after=f"STEP {after} ok"):
+                err = os.path.join(self.tmp, f"stderr-{after}")
+                with open(err, "w") as ef:
+                    p = subprocess.Popen(self.cmd(), stdout=subprocess.PIPE, stderr=ef, text=True,
+                                         env=self.env(FAKE_BUILD_SLEEP="1"))
+                    try:
+                        seen = []
+                        for line in p.stdout:
+                            seen.append(line)
+                            if line.startswith(f"STEP {after} ok"):
+                                break
+                        p.stdout.close()
+                        rc = p.wait(timeout=120)
+                    finally:
+                        if p.poll() is None:
+                            p.kill()
+                            p.wait()
+                with open(err) as f:
+                    text = f.read()
+                self.assertTrue(seen and seen[-1].startswith(f"STEP {after} ok"), "".join(seen))
+                self.assertEqual(rc, 1, text)
+                self.assertRegex(text, r"BUMP STOP at step [c-h]: its output has no reader any more \(the command "
+                                       r"reading it quit\)\n")
+                self.assertIn("BUMP NOTE Cargo.toml and Cargo.lock are restored, byte-equal to before the bump", text)
+                self.assert_unchanged()
+
+    def test_a_closed_error_output_still_restores_after_a_failure(self):
+        """A closed standard error is not detected at the start (bash takes descriptor 2 for the
+        script file); a failure past step c still puts both files back, its stop line on stdout."""
+        self.make()
+        r, out = self.bump(prefix=("bash", "-c", 'exec "$@" 2>&-', "_"), FAKE_BUILD_FAIL="1")
+        self.assertEqual(r.returncode, 1, out)
+        self.assertIn("BUMP STOP at step e: the build failed", r.stdout)
+        self.assertIn("BUMP NOTE Cargo.toml and Cargo.lock are restored, byte-equal to before the bump", r.stdout)
+        self.assert_unchanged()
 
     def test_a_later_run_never_overwrites_the_copies_from_before(self):
         self.make()
