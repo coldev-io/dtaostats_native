@@ -85,3 +85,7 @@ staging-xcm = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev =
 substrate-bip39 = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
 substrate-prometheus-endpoint = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
 xcm-procedural = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+
+[env]
+# Hash of the runtime metadata, needed by CheckMetadataHash (see src/metadata_hash.rs).
+RUNTIME_METADATA_HASH = "0x961aac7a9b327ae94bd3bc5e8fe4ede3d26d1fa24292ec94b4b86879372602ae"

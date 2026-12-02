@@ -13,7 +13,10 @@ What it does, all derived from the release's own files so nothing is hand-mainta
   3. Cargo.lock: seeded from the release's Cargo.lock, so every shared crate resolves to
      the exact version the deployed runtime was built with; patches cargo reports as
      unused for our (runtime-only) crate graph are then dropped from .cargo/config.toml.
-  4. cargo build --release && cargo test (unless --no-build).
+  4. cargo build --release, then the runtime's metadata hash is computed by the binary
+     (`dtaostats-native metadata-hash`, as substrate-wasm-builder would) and written to
+     .cargo/config.toml as RUNTIME_METADATA_HASH; the second build only recompiles the
+     crates that read it. Then cargo test (all of step 4 skipped with --no-build).
 
 Only the Python standard library is used.
 """
@@ -30,6 +33,12 @@ SUBTENSOR_GIT = "https://github.com/opentensor/subtensor"
 RAW = "https://raw.githubusercontent.com/opentensor/subtensor/{tag}/{path}"
 # Patched crates that only the node binary links (networking, db, informant).
 NODE_ONLY = {"hickory-proto", "sc-informant"}
+METADATA_ENV = """
+
+[env]
+# Hash of the runtime metadata, needed by CheckMetadataHash (see src/metadata_hash.rs).
+RUNTIME_METADATA_HASH = "{}"
+"""
 
 
 def fetch(tag: str, path: str) -> str:
@@ -122,9 +131,27 @@ def main() -> None:
                    stdout=subprocess.DEVNULL)
 
     if not args.no_build:
-        for cmd in (["cargo", "build", "--release"], ["cargo", "test", "--release"]):
-            print("+", " ".join(cmd), flush=True)
-            subprocess.run(cmd, cwd=ROOT, check=True)
+        run(["cargo", "build", "--release"])
+        set_metadata_hash()
+        run(["cargo", "build", "--release"])
+        run(["cargo", "test", "--release"])
+
+
+def run(cmd: list[str]) -> None:
+    print("+", " ".join(cmd), flush=True)
+    subprocess.run(cmd, cwd=ROOT, check=True)
+
+
+def set_metadata_hash() -> None:
+    """Append RUNTIME_METADATA_HASH (needed by CheckMetadataHash) to .cargo/config.toml."""
+    out = subprocess.run([str(ROOT / "target" / "release" / "dtaostats-native"), "metadata-hash"],
+                         cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
+    if not re.fullmatch(r"0x[0-9a-f]{64}", out):
+        sys.exit(f"unexpected metadata hash output: {out!r}")
+    config = ROOT / ".cargo" / "config.toml"
+    text = re.sub(r"\n\[env\]\n.*", "\n", config.read_text(), flags=re.S).rstrip("\n")
+    config.write_text(text + METADATA_ENV.format(out))
+    print(f"runtime metadata hash {out}")
 
 
 if __name__ == "__main__":

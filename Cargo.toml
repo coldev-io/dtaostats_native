@@ -12,6 +12,7 @@ publish = false
 # ---------------------------------------------------------------------------------------
 [dependencies]
 node-subtensor-runtime = { git = "https://github.com/opentensor/subtensor", tag = "v497", features = ["std"] }
+pallet-alpha-assets = { git = "https://github.com/opentensor/subtensor", tag = "v497", features = ["std"] }
 pallet-subtensor = { git = "https://github.com/opentensor/subtensor", tag = "v497", features = ["std"] }
 pallet-subtensor-swap = { git = "https://github.com/opentensor/subtensor", tag = "v497", features = ["std"] }
 subtensor-runtime-common = { git = "https://github.com/opentensor/subtensor", tag = "v497", features = ["std"] }
@@ -24,10 +25,15 @@ pallet-aura = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev =
 pallet-timestamp = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
 sp-consensus-aura = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
 sp-core = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+sp-externalities = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
 sp-io = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
 sp-runtime = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+sp-state-machine = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+sp-trie = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
 substrate-rpc-client = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
 
+frame-metadata = { version = "23.0.0", features = ["current"] }
+merkleized-metadata = "0.5.0"
 codec = { package = "parity-scale-codec", version = "3.7.5", features = ["derive"] }
 substrate-fixed = { git = "https://github.com/encointer/substrate-fixed.git", tag = "v0.6.0" }
 
