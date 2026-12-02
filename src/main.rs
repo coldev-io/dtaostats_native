@@ -291,7 +291,31 @@ async fn run(cmd: Cmd) -> Result<(), String> {
                     horizons: vec![],
                 };
                 let doc = report::dtaostats_json(&snapshot, None, &meta);
-                if let Err(e) = report::write(&out.join(format!("day{day}")), &doc) {
+                let dir = out.join(format!("day{day}"));
+                if let Err(e) = report::write(&dir, &doc) {
+                    log::warn!("{e}");
+                }
+                // The chain's alpha counters per subnet: minted alpha = d(TotalAlphaIssuance)
+                // + d(AlphaRecycled), whatever users did with it (scripts/backtest_compare.py).
+                let counters = flat::State::execute_with(ext, || {
+                    use pallet_alpha_assets::{AlphaRecycled, TotalAlphaIssuance};
+                    type R = node_subtensor_runtime::Runtime;
+                    let per_subnet = |items: Vec<(u16, u64)>| {
+                        let map: serde_json::Map<String, serde_json::Value> = items
+                            .into_iter()
+                            .map(|(n, a)| (format!("sn{n}"), serde_json::json!(a as f64 / 1e9)))
+                            .collect();
+                        serde_json::Value::Object(map)
+                    };
+                    let issued = TotalAlphaIssuance::<R>::iter().map(|(n, a)| (u16::from(n), u64::from(a)));
+                    let recycled = AlphaRecycled::<R>::iter().map(|(n, a)| (u16::from(n), u64::from(a)));
+                    serde_json::json!({
+                        "total_alpha_issuance": per_subnet(issued.collect()),
+                        "alpha_recycled": per_subnet(recycled.collect()),
+                    })
+                });
+                let text = counters.to_string();
+                if let Err(e) = report::write_text(&dir.join("counters.json"), &text) {
                     log::warn!("{e}");
                 }
             };

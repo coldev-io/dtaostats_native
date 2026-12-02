@@ -120,7 +120,11 @@ pub fn load_pairs(path: &Path) -> Result<Ext, String> {
     while !rest.is_empty() {
         let pair = take(&mut rest).zip(take(&mut rest));
         let (key, value) = pair.ok_or_else(|| format!("{} is truncated", path.display()))?;
-        top.insert(key, value);
+        // Child trie roots (contracts) are listed among the top keys; the child tries
+        // themselves are not fetched (as in a snapshot without `child_trie`).
+        if !key.starts_with(sp_core::storage::well_known_keys::CHILD_STORAGE_KEY_PREFIX) {
+            top.insert(key, value);
+        }
     }
     let header_path = format!("{}.header.json", path.display());
     let header: Header = serde_json::from_str(
