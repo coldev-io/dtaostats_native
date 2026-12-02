@@ -12,7 +12,11 @@ services:
       # this host (see extra_hosts below).
       DTAOSTATS_NODE: "${DTAOSTATS_NODE:-wss://entrypoint-finney.opentensor.ai:443}"
       DTAOSTATS_LOOP: "1"
-      DTAOSTATS_INTERVAL: "${DTAOSTATS_INTERVAL:-60}"
+      DTAOSTATS_INTERVAL: "${DTAOSTATS_INTERVAL:-12}"
+      DTAOSTATS_HORIZONS: "${DTAOSTATS_HORIZONS:-1,7,28}"
+      # Set to 1 to also run the runtime's own block_step through every
+      # horizon in the background (two more cores; results under "exact").
+      DTAOSTATS_EXACT: "${DTAOSTATS_EXACT:-0}"
     volumes:
       # Point this at the frontend's data directory to serve the results:
       #   DTAOSTATS_DATA_DIR=../dtaostats_frontend/data docker compose up -d

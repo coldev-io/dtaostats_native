@@ -2,10 +2,16 @@
 
 ## Goal
 
-Compute the dtaostats numbers with the chain's own code instead of a model
-of it: whatever the runtime does when nobody trades - emission shares, the
-emission gate, injection, chain buys, epochs, gamma conversions, burns,
-moving prices - is done here by the same Rust code, compiled natively.
+Compute the dtaostats numbers natively and as close to the chain's own code
+as possible, every block. Two engines share the same loaded state:
+
+- the **runtime itself** - `pallet_subtensor`'s code compiled natively - for
+  everything that has to be exact: the current state, the next block, the
+  pool what-ifs, `--verify`, and (with `--exact`) whole projections run
+  through `block_step` block by block;
+- a **fast model** of the coinbase on inputs the runtime reads, for
+  projections of every horizon within a second, so every block gets a full
+  report.
 
 ## How
 
@@ -14,20 +20,21 @@ moving prices - is done here by the same Rust code, compiled natively.
             │ state_getKeysPaged / state_queryStorageAt       │
             └───────────────────────▲─────────────────────────┘
                                     │ only the keys the runtime reads
-┌──────────────┐  gaps  ┌───────────┴──────────┐  snapshot  ┌─────────────────────────┐
-│ MemExt       │──────▶ │ state::discover      │──────────▶ │ every new block:        │
-│ (externali-  │        │ plan of keys/prefixes│            │ current state + 1 block │
-│  ties, trace)│◀────── │ saved between runs   │            └────────────┬────────────┘
-└──────────────┘        └──────────────────────┘                         │ newest snapshot
-                                                          ┌──────────────▼──────────────┐
-                                                          │ project::work, 2 threads:    │
-                                                          │ Pallet::block_step() per     │
-                                                          │ block; day, week, 4 weeks    │
-                                                          └──────────────┬──────────────┘
-                                                                         │ each horizon
-                                                          ┌──────────────▼──────────────┐
-                                                          │ report: schema 2 JSON        │
-                                                          └─────────────────────────────┘
+┌──────────────┐  gaps  ┌───────────┴──────────┐  snapshot  ┌──────────────────────────┐
+│ MemExt       │──────▶ │ state::discover      │──────────▶ │ every new block:         │
+│ (externali-  │        │ plan of keys/prefixes│            │ current state, the next  │
+│  ties, trace)│◀────── │ saved between runs   │            │ block, fast::project     │
+└──────────────┘        └──────────────────────┘            └──────┬────────────┬──────┘
+                                                                   │            │ --exact: newest snapshot
+                                                                   │   ┌────────▼─────────────────┐
+                                                                   │   │ project::work, 2 threads: │
+                                                                   │   │ Pallet::block_step() per  │
+                                                                   │   │ block; each horizon       │
+                                                                   │   └────────┬─────────────────┘
+                                                          ┌────────▼────────────▼────────┐
+                                                          │ report: schema 2 JSON,        │
+                                                          │ fast columns + "exact"        │
+                                                          └───────────────────────────────┘
 ```
 
 1. **Externalities.** Runtime code reads storage through `sp_io`, which calls
@@ -97,22 +104,38 @@ moving prices - is done here by the same Rust code, compiled natively.
    subnet to prune from `get_network_to_prune`. This takes seconds (most of
    it loading state), so the current columns are always fresh.
 
-4. **Projections, as fast as the runtime allows.** Two worker threads
-   (`no_trade`, and `sell_pressure`, which after every block sells the
-   miners' liquid incentive and root's dividends through the runtime's own
+4. **Fast projections, every block.** `fast::Inputs::read` reads what the
+   model needs through the runtime at the snapshot - which subnets emit
+   (`get_subnets_to_emit_to`), emission weights, pools and balancer
+   reservoirs, moving and fast prices, the gate, the epoch schedule, gamma
+   routes - and `fast::project` steps both scenarios through every horizon
+   (default 20 blocks per step) in about a second. The model follows
+   `block_step`'s coinbase step by step (see the module comment): halving,
+   shares through the Hill gate, capped injection and chain buys,
+   price-neutral injection with reservoirs, the alpha-out split and its
+   recycling, moving prices on the runtime's fixed-point grid. Gamma converts
+   at each source's epoch, within the runtime's 2% sale floor and purchase
+   ceiling around the fast moving prices, on routes the runtime can credit.
+   It is the Python backend's model (the two agree to 0.001 percentage
+   points at the same block) with the runtime's gamma limits.
+
+5. **Exact projections (`--exact`).** Two worker threads (`no_trade`, and
+   `sell_pressure`, which after every block sells the miners' liquid
+   incentive and root's dividends through the runtime's own
    `swap_alpha_for_tao`) call `pallet_subtensor::Pallet::block_step()` - the
    body of the pallet's `on_initialize` - for every block, with the block
-   number set and events reset each block. Each horizon (day, week, four
-   weeks) is published the moment it is reached, labelled with the block
-   the run started from (`simulation.projections` in the JSON); then the
-   worker starts over from the newest snapshot.
+   number set and events reset each block. Each horizon is published the
+   moment it is reached, labelled with the block the run started from
+   (`simulation.exact`); then the worker starts over from the newest
+   snapshot. They show how far the fast model is from the runtime.
 
-5. **Report.** The current state, the next block's emissions and the newest
-   projections become the same schema 2 document the Python backend writes,
-   so the frontend shows either. It is rewritten on every new block and
-   whenever a projection lands.
+6. **Report.** The current state, the next block's emissions and both kinds
+   of projections become the same schema 2 document the Python backend
+   writes, so the frontend shows either: fast projections in the usual
+   columns, exact ones under `exact` per subnet. It is rewritten on every
+   new block and whenever an exact horizon lands.
 
-## Cost, and why the projections lag
+## Cost, and why exact projections lag
 
 Running the real `block_step` is exact but not free. Measured on mainnet
 (block 9.63M, 131 subnets, one core of a busy machine):
@@ -127,8 +150,8 @@ Running the real `block_step` is exact but not free. Measured on mainnet
 Most of it is the runtime's own arithmetic: the swap pallet's balancer
 prices with arbitrary-precision `exp`/`ln` (`safe_bigmath`), fixed-point
 epochs, SCALE decoding. A simulated day takes minutes and four weeks take
-hours, so the projections trail the current state; the current columns do
-not wait for them. What this tool does to keep its own share small:
+hours, so exact projections trail the current state; the report does not
+wait for them - the fast model fills the columns every block. What this tool does to keep its own share small:
 
 - `MemExt` answers point reads from a hash map with a cheap hash (storage
   keys are hashes already), and keeps one set of known-absent keys and one

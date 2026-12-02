@@ -1,30 +1,34 @@
 # dtaostats native
 
-Computes the dtaostats numbers with **the subtensor runtime's own code**,
-compiled natively: the chain state the runtime needs is loaded from a node,
-then `pallet_subtensor`'s `block_step` - what every block runs in
-`on_initialize` - is executed block by block, four weeks ahead, in two
-scenarios. The result is `dtaostats.json` in the schema the
-[dtaostats frontend](https://github.com/coldev-io/dtaostats_frontend) reads.
+Computes the dtaostats numbers natively, on top of **the subtensor runtime's
+own code**: the chain state the runtime needs is loaded from a node, the
+runtime computes the current state and the next block, and a fast model on
+those runtime-read inputs projects one day, one week and four weeks ahead,
+**every block**. Optionally the runtime's own `block_step` runs the
+projections exactly in the background. The result is `dtaostats.json` in the
+schema the [dtaostats frontend](https://github.com/coldev-io/dtaostats_frontend)
+reads.
 
-- **Exact by construction**: emission shares, the emission gate, injection,
-  chain buys, epochs, gamma, burns and moving prices are the runtime's code,
-  not a model of it. `--verify` predicts the next block and compares it with
-  the chain value for value: all equal.
+- **One report per block**: state in a few seconds, four weeks of both
+  scenarios in about one second ([Timing](#timing)).
+- **The runtime's numbers**: prices, pools, emissions, chain buys, the next
+  subnet to prune and the pool what-ifs (τ locked, low price) come from the
+  runtime's code on chain state. `--verify` predicts the next block - epochs
+  and all - and compares it with the chain value for value: all equal.
+- **Exact projections when wanted**: `--exact` runs `block_step` block by
+  block through every horizon on background threads and reports it next to
+  the fast projections (`exact`), so the fast model is checked against the
+  runtime continuously.
 - **Easy to follow subtensor**: nothing in subtensor is modified. The crate
   is dropped into a subtensor checkout (`support/`, already a workspace
   member); `subtensor.version` names the release. A runtime upgrade is a
   one-line change and a rebuild ([Upgrading subtensor](#upgrading-subtensor)).
-- **Light on the node**: only the entries the runtime reads are loaded, not
-  the full state: ~27k per block, ~450k once per projection run, in batched
-  calls that respect public nodes' scan budgets and rate limits.
-- **Self-healing state**: what to load is learned by running the runtime
-  and recording what it touches; the list is kept between runs and grows by
+- **Light on the node**: only the entries the runtime reads are loaded
+  (~17k per block; ~450k once per exact run), in batched calls that also
+  respect public nodes' scan budgets and rate limits.
+- **Self-healing state**: what to load is learned by running the runtime and
+  recording what it touches; the list is kept between runs and grows by
   itself when a runtime upgrade reads something new.
-- **Fresh current state, honest projections**: the current columns are
-  rewritten on every block; the runtime needs minutes per simulated day, so
-  projections are published horizon by horizon as they are reached, each
-  labelled with the block it starts from ([Timing](#timing)).
 
 How it works, and why: [docs/design.md](docs/design.md).
 
@@ -35,11 +39,9 @@ docker compose up -d --build      # first build: 30-60 min (see Building)
 docker compose logs -f
 ```
 
-`./data/dtaostats.json` appears within a minute with the current state and
-is rewritten (atomically) for every new finalized block (at most every
-`--interval` seconds) and whenever a projection lands. The container runs as
-uid 1000; if `./data` belongs to another user, `chown 1000 data` or set
-`DTAOSTATS_UID=$(id -u)`.
+`./data/dtaostats.json` is rewritten (atomically) for every new finalized
+block. The container runs as uid 1000; if `./data` belongs to another user,
+`chown 1000 data` or set `DTAOSTATS_UID=$(id -u)`.
 
 To serve it with the frontend, point it at the frontend's data directory:
 
@@ -47,8 +49,10 @@ To serve it with the frontend, point it at the frontend's data directory:
 DTAOSTATS_DATA_DIR=../dtaostats_frontend/data docker compose up -d
 ```
 
-A node of your own is best (`DTAOSTATS_NODE=ws://host.docker.internal:9944`
-for a node on the same host); the public endpoint works, more slowly.
+Use a node of your own (`DTAOSTATS_NODE=ws://host.docker.internal:9944` for a
+node on the same host). The public endpoint works, but rate-limits, and for
+`--exact` it keeps a block's state for less than an hour, less than a
+simulated day can take (the tool then starts over from a newer block).
 
 ## Building
 
@@ -61,8 +65,8 @@ C/C++ compiler:
 
 ```sh
 scripts/build.sh                  # clones subtensor into build/, builds
-target/release/dtaostats-native --out data           # one update
-target/release/dtaostats-native --out data --loop    # keep updating
+target/release/dtaostats-native --out data           # one report
+target/release/dtaostats-native --out data --loop    # one per block
 ```
 
 ## Options
@@ -71,51 +75,52 @@ target/release/dtaostats-native --out data --loop    # keep updating
 |---|---|---|---|
 | `--node` | `DTAOSTATS_NODE` | `wss://entrypoint-finney.opentensor.ai:443` | RPC endpoint (`ws`, `wss`, `http`, `https`) |
 | `--out` | `DTAOSTATS_OUT` | `data` | output directory |
-| `--plan` | `DTAOSTATS_PLAN` | `data/state-plan.json` | learned list of state to load (long runs add `projection-plan.json` next to it) |
-| `--loop` | `DTAOSTATS_LOOP=1` | off | keep updating; without it, exit once all projections are done |
-| `--interval` | `DTAOSTATS_INTERVAL` | `60` | minimum seconds between state updates |
+| `--loop` | `DTAOSTATS_LOOP=1` | off (on in compose) | a report for every new finalized block |
+| `--interval` | `DTAOSTATS_INTERVAL` | `12` | seconds between checks for a new block |
+| `--horizons` | `DTAOSTATS_HORIZONS` | `1,7,28` | projection horizons in days (1, 7 and 28 fill the page's columns) |
+| `--step` | `DTAOSTATS_STEP` | `20` | blocks per step of the fast projections (`1` = block by block) |
+| `--exact` | `DTAOSTATS_EXACT=1` | off | also run the runtime's `block_step` through every horizon in the background |
 | `--root-sell-share` | | `1.0` | share of root dividends sold in the sell-pressure scenario |
+| `--plan` | `DTAOSTATS_PLAN` | `data/state-plan.json` | learned list of state to load (exact runs add `projection-plan.json` next to it) |
 | `--block` | | finalized head | snapshot at an older block (needs an archive node) |
 | `--verify N` | | | check N one-block predictions against the chain and exit |
 
-Logging uses `RUST_LOG` (default `info`: one line per state update and per
-projection reached; `RUST_LOG=dtaostats_native=debug` adds what is loaded,
-by storage item, and the simulation's daily progress with its time split
-between epochs and other blocks).
+Logging uses `RUST_LOG` (default `info`: one line per block with load and
+projection times, one per exact horizon reached;
+`RUST_LOG=dtaostats_native=debug` adds what is loaded, by storage item, and
+the exact runs' daily progress).
 
 ## Output
 
 `dtaostats.json` follows schema 2
 ([format](https://github.com/coldev-io/dtaostats_frontend/blob/main/docs/schema.md)),
 the same document the Python backend writes, so the frontend shows either.
-Projections come from two runs of the runtime:
+Projections come in two scenarios:
 
 - `no_trade`: nobody trades; gives the price drops and nominator yields.
-- `sell_pressure`: after every block the miners' liquid incentive and the
-  root dividends are sold through the runtime's own swap; gives `4w est`.
+- `sell_pressure`: miners sell their liquid incentive and root dividends are
+  sold as they accrue; gives `4w est`.
 
-`simulation.projections` says which block each scenario's horizons were
-projected from; drops are relative to the price at that block. Until a
-horizon is first reached its columns are `null` (the page shows a dash).
+The usual columns hold the fast projections of the report's block. With
+`--exact`, each subnet also has an `exact` object with the same fields from
+the runtime's own runs, and `simulation.exact` says which block each of
+those started from (they trail the current block by the time a run takes).
 
 ## Timing
 
-On mainnet (131 subnets) the runtime needs roughly 100-250 ms per block,
-mostly epochs (~2,600 a day), the swap pallet's arbitrary-precision math and
-the root-dividend basket flush
-([details](docs/design.md#cost-and-why-the-projections-lag)). Measured on a
-busy 16-core machine, public endpoint:
+Measured on mainnet (132 subnets) on a busy 16-core machine, public endpoint:
 
 | | time |
 |---|---|
-| state update (load ~27k entries, run the next block) | a few seconds |
+| state update (load ~17k entries, run the next block, read the model inputs) | 2-6 s |
+| fast projections, 1 day + 1 week + 4 weeks, both scenarios | about 1 s |
 | `--verify`, per block (the whole block, epochs included) | 40-90 s |
-| first run only: learn and load what long runs need (~300k entries) | a few minutes of probes, sometimes one repeated first day |
-| one simulated day, per scenario | 20-30 min |
-| four weeks | about half a day at that pace |
+| `--exact`: one simulated day per scenario | 20-40 min |
 
-The two scenarios run in parallel on two cores; the current state does not
-wait for them, and each horizon is published as soon as it is reached.
+With a local node, a report per block (12 s) leaves most of the block idle.
+The exact runs use two more cores continuously; running `block_step` costs
+~100-250 ms per mainnet block, mostly epochs and the swap pallet's
+arbitrary-precision math ([details](docs/design.md#cost-and-why-exact-projections-lag)).
 
 ## Accuracy
 
@@ -136,33 +141,39 @@ Every value is compared exactly (rao, and the raw bits of the fixed-point
 moving price): what the runtime computed here for block N+1 from the state
 of block N, against what the chain stored in block N+1.
 
-The current-state columns also agree with the independently written Python
-backend at the same block: prices, pools, held alpha, τ locked, low and
-liquidation prices, root proportion to ~1e-11, chain buys to 1 rao, dereg
-markers exactly.
+At the same block, the current-state columns agree with the independently
+written Python backend (prices, pools, held alpha, τ locked, low,
+liquidation and equilibrium prices, dereg excess, root proportion to ~1e-11,
+chain buys to 1 rao, dereg markers exactly), and so do the fast projections
+(every horizon within 0.001 percentage points; both implement the same
+model, here with the runtime's limits on gamma conversions). How far the
+fast model is from the runtime over a horizon is what `--exact` shows.
 
 ## Upgrading subtensor
 
 1. Put the new release's commit or tag in `subtensor.version`.
 2. Rebuild (`docker compose build`, or `scripts/build.sh`).
 3. Run `--verify 3`. A compile error means a public function or storage
-   item this crate uses changed (all of them are in `src/sim.rs` and
-   `src/report.rs`); a mismatch means the runtime on chain is not the
+   item this crate uses changed (they are in `src/sim.rs`, `src/report.rs`
+   and `src/fast.rs`); a mismatch means the runtime on chain is not the
    version built.
+4. If the release changes the coinbase's arithmetic, `src/fast.rs` follows
+   it by hand; `--exact` shows whether it does.
 
-The state plan needs no attention: reads the new runtime makes are learned
+The state plans need no attention: reads the new runtime makes are learned
 on the first run.
 
 ## Layout
 
 ```
 src/main.rs     command line, update loop, verify
-src/project.rs  scenario workers, horizons
-src/ext.rs      in-memory externalities: transactions, iteration, gap tracking, fetch on demand
-src/state.rs    the plan of state to load, discovery, batched loading
-src/rpc.rs      JSON-RPC over HTTP(S): batching, work-limit and rate-limit handling
-src/sim.rs      block_step runs, scenarios, sampling, the discovery probe
+src/fast.rs     the fast projection model and its inputs
+src/project.rs  exact scenario workers, horizons
+src/sim.rs      block_step runs, scenarios, sampling, discovery probes
 src/report.rs   current state through the runtime, schema 2 document
+src/ext.rs      in-memory externalities: transactions, iteration, gap tracking, fetch on demand
+src/state.rs    the plans of state to load, discovery, batched loading
+src/rpc.rs      JSON-RPC over HTTP(S): batching, work-limit and rate-limit handling
 src/names.rs    storage item names for logs
 scripts/build.sh  build against subtensor.version outside Docker
 docs/design.md  how it works and why
@@ -175,6 +186,7 @@ scripts/build.sh && (cd build/subtensor && SKIP_WASM_BUILD=1 cargo test --releas
 ```
 
 Unit tests cover the externalities (transactions, iteration, appends,
-prefix clearing, gaps, on-demand fetch, skipped walks), the RPC error
-handling and storage naming; `--verify` is the end-to-end test against the
+prefix clearing, gaps, on-demand fetch, skipped walks, a node that lost the
+block), the fast model's pool math, gate and halving, the RPC error handling,
+horizons and storage naming; `--verify` is the end-to-end test against the
 chain.
