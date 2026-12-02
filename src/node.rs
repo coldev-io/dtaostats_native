@@ -258,24 +258,27 @@ impl Node for Replay {
     }
 }
 
-/// Waits for new finalised heads on a connection of its own (subscription messages would
-/// otherwise mix with call replies). Yields block numbers.
+/// Waits for new heads on a connection of its own (subscription messages would otherwise mix
+/// with call replies). Yields block numbers. `best`: each new best (newest imported) head;
+/// otherwise each newly finalised head.
 pub struct Heads {
     url: String,
+    method: &'static str,
     ws: Option<WebSocket<MaybeTlsStream<TcpStream>>>,
 }
 
 impl Heads {
-    pub fn new(url: &str) -> Self {
-        Self { url: url.to_string(), ws: None }
+    pub fn new(url: &str, best: bool) -> Self {
+        let method = if best { "chain_subscribeNewHeads" } else { "chain_subscribeFinalizedHeads" };
+        Self { url: url.to_string(), method, ws: None }
     }
 
-    /// The next finalised block number. Reconnects (and resubscribes) after an error.
+    /// The next head's block number. Reconnects (and resubscribes) after an error.
     pub fn next(&mut self) -> Result<u32, String> {
         if self.ws.is_none() {
             let rpc = Rpc::new(&self.url);
             let mut ws = rpc.connect()?;
-            let sub = json!({"id": 1, "jsonrpc": "2.0", "method": "chain_subscribeFinalizedHeads", "params": []});
+            let sub = json!({"id": 1, "jsonrpc": "2.0", "method": self.method, "params": []});
             ws.send(Message::text(sub.to_string())).map_err(|e| e.to_string())?;
             self.ws = Some(ws);
         }
@@ -285,14 +288,14 @@ impl Heads {
                 Ok(m) => m,
                 Err(e) => {
                     self.ws = None;
-                    return Err(format!("finalised heads: {e}"));
+                    return Err(format!("{}: {e}", self.method));
                 }
             };
             let Message::Text(t) = msg else { continue };
             let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
             if let Some(err) = v.get("error") {
                 self.ws = None;
-                return Err(format!("chain_subscribeFinalizedHeads: {err}"));
+                return Err(format!("{}: {err}", self.method));
             }
             let h = &v["params"]["result"];
             if h.is_object() {

@@ -35,7 +35,7 @@ const USAGE: &str = "usage: dtaostats-native [--once [BLOCK] | --verify BLOCK | 
   --record FILE     with --once or --verify: save every node answer to FILE (an offline fixture)
   --replay FILE     with --once or --verify: answer from FILE instead of a node
 
-settings (environment): NODE_URL, OUTPUT_DIR, HORIZON_DAYS, ROOT_SELLING, LOG_LEVEL";
+settings (environment): NODE_URL, OUTPUT_DIR, HORIZON_DAYS, ROOT_SELLING, FOLLOW, LOG_LEVEL";
 
 /// Blocks behind the head that the loop still catches up one by one; further back it jumps.
 const MAX_CATCH_UP: u32 = 20;
@@ -45,6 +45,8 @@ struct Settings {
     output_dir: PathBuf,
     horizon_days: Vec<u32>,
     root_selling: String,
+    /// "best": every new best head as it is imported; "finalized": finalised heads only.
+    follow: String,
 }
 
 fn env(name: &str, default: &str) -> String {
@@ -63,7 +65,12 @@ fn settings() -> Result<Settings, String> {
     if root_selling != "chain" && root_selling != "none" {
         return Err(format!("ROOT_SELLING={root_selling:?}: chain or none"));
     }
+    let follow = env("FOLLOW", "best");
+    if follow != "best" && follow != "finalized" {
+        return Err(format!("FOLLOW={follow:?}: best or finalized"));
+    }
     Ok(Settings {
+        follow,
         node_url: env("NODE_URL", "ws://127.0.0.1:9944"),
         output_dir: PathBuf::from(env("OUTPUT_DIR", "./data")),
         horizon_days,
@@ -187,14 +194,16 @@ fn check_spec(snap: &snapshot::Snapshot) -> Result<(), String> {
     }
 }
 
-/// Follow finalised blocks for ever.
+/// Follow new heads (best or finalised, as FOLLOW says) for ever.
 fn follow(s: &Settings) -> ! {
+    let best = s.follow == "best";
     let jobs = jobs(&s.horizon_days);
     let shared = Arc::new(Shared::default());
     horizon::spawn(jobs.clone(), shared.clone(), s.node_url.clone(), s.root_selling == "chain");
     let rpc = Rpc::new(&s.node_url);
-    let mut heads = node::Heads::new(&s.node_url);
-    let mut last: Option<u32> = None;
+    let mut heads = node::Heads::new(&s.node_url, best);
+    // The last block written, and its hash.
+    let mut last: Option<(u32, String)> = None;
     let mut learned: Vec<node::Key> = Vec::new();
     loop {
         let head = match heads.next() {
@@ -205,10 +214,24 @@ fn follow(s: &Settings) -> ! {
                 continue;
             }
         };
-        let from = match last {
-            Some(l) if head <= l => continue,
-            Some(l) if head - l <= MAX_CATCH_UP => l + 1,
-            Some(l) => {
+        // A best head can be replaced (a short reorg). Then the last block written is no longer
+        // on the best chain: say so once, and carry on from the new head.
+        let mut replaced = false;
+        if best && let Some((l, lh)) = &last {
+            match node::block_hash(&rpc, *l) {
+                Ok(now) if now != *lh => {
+                    log::warn!(target: "dtaostats", "block={l} replaced: was {lh}, now {now}");
+                    replaced = true;
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!(target: "dtaostats", "block={l} could not be rechecked: {e}"),
+            }
+        }
+        let from = match &last {
+            Some((l, _)) if head <= *l && !replaced => continue,
+            Some((l, _)) if head <= *l => head,
+            Some((l, _)) if head - l <= MAX_CATCH_UP => if replaced { *l } else { l + 1 },
+            Some((l, _)) => {
                 log::warn!(target: "dtaostats", "{} blocks behind: jumping to {head}", head - l);
                 head
             }
@@ -216,7 +239,7 @@ fn follow(s: &Settings) -> ! {
         };
         for block in from..=head {
             match one_block(s, &rpc, block, &mut learned, &shared, &jobs) {
-                Ok(()) => last = Some(block),
+                Ok(hash) => last = Some((block, hash)),
                 Err(e) => {
                     log::error!(target: "dtaostats", "block={block} failed: {e}");
                     break;
@@ -226,7 +249,7 @@ fn follow(s: &Settings) -> ! {
     }
 }
 
-fn one_block(s: &Settings, rpc: &Rpc, block: u32, learned: &mut Vec<node::Key>, shared: &Shared, jobs: &[Job]) -> Result<(), String> {
+fn one_block(s: &Settings, rpc: &Rpc, block: u32, learned: &mut Vec<node::Key>, shared: &Shared, jobs: &[Job]) -> Result<String, String> {
     let t = Instant::now();
     let (calls0, wait0) = rpc.usage();
     let hash = node::block_hash(rpc, block)?;
@@ -243,7 +266,8 @@ fn one_block(s: &Settings, rpc: &Rpc, block: u32, learned: &mut Vec<node::Key>, 
     let horizons: Vec<String> = info.iter().map(|h| format!("{}@{}", h.name, h.from_block.map_or("-".into(), |b| b.to_string()))).collect();
     log::info!(
         target: "dtaostats",
-        "block={block} subnets={subnets} read_s={:.3} write_s={:.3} total_s={:.3} node_calls={} node_wait_s={:.3} misses={} pages={} age_s={:.1} dereg={} root_sells={} horizons={}",
+        "block={block} head={} subnets={subnets} read_s={:.3} write_s={:.3} total_s={:.3} node_calls={} node_wait_s={:.3} misses={} pages={} age_s={:.1} dereg={} root_sells={} horizons={}",
+        s.follow,
         run.read_s,
         write_s,
         t.elapsed().as_secs_f64(),
@@ -256,7 +280,7 @@ fn one_block(s: &Settings, rpc: &Rpc, block: u32, learned: &mut Vec<node::Key>, 
         totals.root_sells,
         horizons.join(",")
     );
-    Ok(())
+    Ok(hash)
 }
 
 /// --once: one block's files, no horizons.
@@ -391,12 +415,13 @@ fn main() {
 
     log::info!(
         target: "dtaostats",
-        "start spec={} node={} output_dir={} horizon_days={} root_selling={} horizon_jobs={}",
+        "start spec={} node={} output_dir={} horizon_days={} root_selling={} follow={} horizon_jobs={}",
         node_subtensor_runtime::VERSION.spec_version,
         safe_url(&s.node_url),
         s.output_dir.display(),
         s.horizon_days.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
         s.root_selling,
+        s.follow,
         jobs(&s.horizon_days).iter().map(Job::name).collect::<Vec<_>>().join(",")
     );
     follow(&s);

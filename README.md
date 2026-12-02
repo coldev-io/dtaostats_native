@@ -1,13 +1,12 @@
 # dtaostats native
 
-The dtaostats.io numbers, worked out by the subtensor runtime itself, for every finalised
-block.
+The dtaostats.io numbers, worked out by the subtensor runtime itself, for every new block.
 
 - It links the subtensor runtime (pallet-subtensor and the pallets around it, at one release
   tag) into a Rust program, as a native library.
 - It runs the runtime's own code over your node's state, which it reads on demand.
-- For each finalised block it writes `dtaostats.json` and `dtaostats.csv`, in Part 2's
-  formats, so the Part 1 frontend reads them unchanged.
+- For each new block (best or finalised, as `FOLLOW` says) it writes `dtaostats.json` and
+  `dtaostats.csv`, in Part 2's formats, so the Part 1 frontend reads them unchanged.
 - The price-drop horizons (1, 7 and 28 days) step the runtime's own emission code forward,
   block by block, on worker threads.
 - `--verify BLOCK` runs a real block's hooks and checks the result against the chain byte for
@@ -46,6 +45,7 @@ DATA_DIR=../dtaostats_frontend/data docker compose up -d
 | `DATA_DIR`      | `./data`                         | host folder for the files (compose only)   |
 | `HORIZON_DAYS`  | `1,7,28`                         | price-drop horizons, in days               |
 | `ROOT_SELLING`  | `chain`                          | `chain` or `none`, as in Part 2            |
+| `FOLLOW`        | `best`                           | `best` or `finalized`: which heads to use  |
 | `SUBTENSOR_TAG` | `v497`                           | the subtensor release built in (build arg) |
 | `LOG_LEVEL`     | `warn`                           | the runtime's own log level                |
 
@@ -53,6 +53,11 @@ DATA_DIR=../dtaostats_frontend/data docker compose up -d
   well, for the 4-week yields.
 - `ROOT_SELLING=chain` sells root's dividend α as the chain pays it; `none` never sells it.
   See Part 2's README, "Root selling".
+- `FOLLOW=best` writes the files for each new best block as it is imported, within about a
+  second. A best block can still be replaced by another at the same height (a short reorg);
+  the program then logs `block=N replaced: was <hash>, now <hash>` once and writes the new
+  block. `FOLLOW=finalized` waits for finality (about 25 seconds more), so the files never
+  show a block that is later replaced.
 - A bad value stops the service at start with a line naming the variable.
 - Outside Docker, `NODE_URL` defaults to `ws://127.0.0.1:9944` and the files go to `./data`
   (`OUTPUT_DIR`).
@@ -60,7 +65,7 @@ DATA_DIR=../dtaostats_frontend/data docker compose up -d
 ### Commands
 
 ```
-dtaostats-native                    # follow finalised blocks (what the container runs)
+dtaostats-native                    # follow new blocks (what the container runs)
 dtaostats-native --once [BLOCK]     # one block's files, then exit (no horizons)
 dtaostats-native --verify BLOCK     # run BLOCK's hooks from BLOCK-1; exit 1 unless byte-exact
 dtaostats-native --horizon DAYS     # one horizon run, timed (--miners, --block, --trace NETUID)
@@ -96,14 +101,15 @@ Part 3 adds two JSON keys at the end:
 One line per block:
 
 ```
-INFO  block=9633780 subnets=128 read_s=0.037 write_s=0.003 total_s=0.041 node_calls=4 node_wait_s=0.032 misses=0 pages=1 age_s=26.8 dereg=40 root_sells=true horizons=1d@9633770,7d@9633700,28d@-,28d_miners_sell@-
+INFO  block=9633780 head=best subnets=128 read_s=0.037 write_s=0.003 total_s=0.041 node_calls=4 node_wait_s=0.032 misses=0 pages=1 age_s=2.0 dereg=40 root_sells=true horizons=1d@9633770,7d@9633700,28d@-,28d_miners_sell@-
 ```
 
 - `read_s`: reading the state and running the getters; `write_s`: the metrics and both files.
 - `node_calls`, `node_wait_s`: calls to the node for this block and the time spent waiting.
 - `misses`: values read one at a time (not prefetched); `pages`: key pages listed.
-- `age_s`: seconds from the block's timestamp to the files being written. Finality takes most
-  of it.
+- `head`: `best` or `finalized`, the `FOLLOW` setting.
+- `age_s`: seconds from the block's timestamp to the files being written. With
+  `FOLLOW=finalized`, waiting for finality is most of it.
 - `horizons`: the block each horizon was last worked out from (`-`: not yet).
 
 One line per finished horizon run:
@@ -160,7 +166,7 @@ node's state at one block hash.
 
 ### Every block
 
-For each finalised block (from a subscription to finalised heads), `src/snapshot.rs` reads
+For each new head (from a subscription to best or to finalised heads), `src/snapshot.rs` reads
 what the stats need through the runtime's own storage types and getters:
 
 - the pool, emission and stake values of every subnet;
@@ -266,7 +272,8 @@ in the image under Docker (OrbStack, arm64); the rest ran the same code natively
 | Image                      | 173 MB (Linux; one binary on bookworm-slim)     |
 | Per block, steady state    | median 0.049 s, 90th 0.26 s, 4 node calls       |
 | First block after a start  | 0.06 to 0.08 s, 47 node calls                   |
-| Block to files written     | median 26.8 s after the block's timestamp       |
+| Block to files, `best`     | median 1.3 s, 90th 2.3 s after its timestamp    |
+| Block to files, `finalized`| median 26.8 s, 90th 28.5 s after its timestamp  |
 | `--verify`, epoch block    | 2.5 s, 3,639 values read from the node          |
 | Horizon step               | 15.7 ms a block (Linux; 64 blocks a second)     |
 | 1-day horizon              | 113 s (Linux), 114 to 117 s with all four jobs  |
@@ -279,6 +286,8 @@ in the image under Docker (OrbStack, arm64); the rest ran the same code natively
   not timed on a clean machine.
 - Per block: 41 blocks over 6 minutes. The slowest (2.0 s) was all waiting on the node, which
   was syncing old blocks at the time. Finality, not this program, is most of the 26.8 s.
+- Block to files: 21 blocks in each mode, both run side by side on 2 Dec. No best block was
+  replaced while they ran, so the reorg line has not yet been seen in a log.
 - Horizon times are with jemalloc. Without it a 1-day run took 135 s in the same container.
 - The horizons refresh as fast as they finish: the 1-day drops are at most about 4 minutes
   old, the 7-day about 27 minutes, the 28-day about 1 hour 50 minutes.
