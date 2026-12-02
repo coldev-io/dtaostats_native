@@ -242,15 +242,21 @@ class Settings(unittest.TestCase):
 
     def test_an_empty_value_counts_as_unset(self):
         # docker compose passes a name set to nothing in the shell or an .env file (NAME=) as "".
+        # The modelling choices too: a blank ALPHA_OUT= takes its default, as a blank setting does.
         default = config.load({})
-        for name in config.DEFAULTS:
+        names = list(config.DEFAULTS) + list(config.CHOICES)
+        self.assertEqual(len(names), 23)
+        for name in names:
             for empty in ("", "  ", "\t"):
                 with self.subTest(name=name, value=empty):
                     self.assertEqual(config.load({name: empty}), default)
-        every_empty = {name: "" for name in config.DEFAULTS}
+        every_empty = {name: "" for name in names}
         self.assertEqual(config.load(every_empty), default)
+        self.assertEqual(config.load(every_empty).chosen, legacy.DEFAULT_CHOICES)
         self.assertEqual(loop.settings([], every_empty), default)
         self.assertEqual(loop.settings(["--max-blocks", "3"], every_empty).max_blocks, 3)
+        self.assertEqual(loop.settings(["--alpha-held", "unburned"], every_empty).chosen["ALPHA_HELD"], "unburned")
+        self.assertEqual(config.load({"ROOT_SELL": " ", "MINER_SELL": "none"}).chosen["ROOT_SELL"], "all")
 
     def test_a_bad_value_stops_the_loop_at_start_with_one_line(self):
         for name, value in (("NODE_URL", "no scheme"), ("REQUEST_SPACING", "-1"), ("RETENTION_BLOCKS", "0"),
@@ -625,7 +631,7 @@ class Choices(unittest.TestCase):
                 env = {name: value, **({"MINER_SELL": "none"} if (name, value) == ("ROOT_SELL", "none") else {})}
                 with self.subTest(name=name, value=value):
                     self.assertEqual(config.load(env).chosen[name], value)
-            for bad in ("", "x", allowed[1].upper()):
+            for bad in ("x", allowed[1].upper(), f" {allowed[1]}"):  # a blank one is unset (Settings)
                 with self.subTest(name=name, bad=bad), self.assertRaises(config.ConfigError) as e:
                     config.load({name: bad})
                 self.assertEqual(str(e.exception), f"{name} must be one of {', '.join(allowed)}, not {bad!r}")
@@ -656,6 +662,18 @@ class Choices(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertTrue(lines[0].endswith(" ERROR STOP BAD_SETTING: ALPHA_HELD must be one of site, unburned, "
                                           "not 'x'"), lines[0])
+        # A blank flag is a value given on purpose: it is refused, not taken as unset as a blank variable is.
+        for blank in ("", " "):
+            with self.subTest(blank=blank), self.assertRaises(config.ConfigError) as e:
+                loop.settings(["--alpha-held", blank], {"ALPHA_HELD": "unburned"})
+            self.assertEqual(str(e.exception), f"ALPHA_HELD must be one of site, unburned, not {blank!r}")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = loop.main(["--alpha-out", ""], {})
+        self.assertEqual(code, loop.EXIT_SETUP)
+        self.assertEqual(len(out.getvalue().splitlines()), 1)
+        self.assertTrue(out.getvalue().rstrip("\n").endswith(" ERROR STOP BAD_SETTING: ALPHA_OUT must be one of "
+                                                             "chain, site, not ''"), out.getvalue())
 
     def test_the_gate_keys_are_left_out_where_the_python_program_has_no_gate_factor(self):
         q64 = 1 << 64

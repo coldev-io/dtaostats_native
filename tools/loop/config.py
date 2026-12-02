@@ -1,8 +1,9 @@
 """Settings of the block loop, all in this one file.
 
-Every setting has a default below and can be changed by an environment variable of the same name.
-An empty value, or one of spaces only, counts as unset: the default applies. (docker compose passes a
-name set to nothing in the shell or in an .env file, NAME=, as an empty value.)
+Every setting and every modelling choice has a default below and can be changed by an environment
+variable of the same name. An empty value, or one of spaces only, counts as unset: the default
+applies. (docker compose passes a name set to nothing in the shell or in an .env file, NAME=, as an
+empty value.)
 
   NODE_URL             the node to follow. Default: the local node on loopback, port 9944.
   REQUEST_SPACING      seconds between two HTTP posts to the node. Default 0. A known public
@@ -155,9 +156,12 @@ def spacing_for(url, requested):
 
 
 def _get(env, name):
-    """The value given for a setting, or its default when the name is missing, empty or only spaces."""
+    """The value given for a setting or a choice, or its default (DEFAULTS, CHOICES) when the name is
+    missing, empty or only spaces."""
     raw = env.get(name)
-    return raw if raw is not None and raw.strip() else DEFAULTS[name]
+    if raw is not None and raw.strip():
+        return raw
+    return DEFAULTS[name] if name in DEFAULTS else CHOICES[name][1]
 
 
 def _number(env, name, kind, low, low_inclusive=True):
@@ -208,8 +212,8 @@ def load(env):
         raise ConfigError(f"LOG_LEVEL={level!r} is not one of {', '.join(LOG_LEVELS)}")
 
     chosen = []
-    for name, (allowed, default) in CHOICES.items():  # the Python program's check and words: the first bad one
-        value = env.get(name, default)
+    for name, (allowed, _) in CHOICES.items():  # the Python program's check and words: the first bad one
+        value = _get(env, name)  # a blank choice is unset, as for the settings above
         if value not in allowed:
             raise ConfigError(f"{name} must be one of {', '.join(allowed)}, not {value!r}")
         chosen.append((name, value))
