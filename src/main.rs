@@ -1,6 +1,9 @@
 //! dtaostats-native: dtaostats.json produced by the subtensor runtime itself.
 
 mod chain;
+mod flat;
+mod follow;
+mod metadata_hash;
 mod metrics;
 mod report;
 mod sim;
@@ -37,17 +40,43 @@ enum Cmd {
         /// Commit the overlay to the backend every this many blocks.
         #[arg(long, default_value_t = 1)]
         chunk: u32,
+        /// Run on the trie-backed state (computes real storage roots) instead of the
+        /// flat key-value state used by `report`.
+        #[arg(long)]
+        trie: bool,
     },
-    /// Compute dtaostats once and write the JSON.
+    /// Compute dtaostats once and write dtaostats.json / dtaostats.csv.
     Report {
         #[command(flatten)]
         state: chain::StateArgs,
         /// Days to simulate forward (0: current metrics only).
-        #[arg(long, default_value_t = 28)]
+        #[arg(long, env = "DTAOSTATS_DAYS", default_value_t = 28)]
         days: u32,
-        /// Output file ("-" for stdout).
-        #[arg(long, default_value = "dtaostats.json")]
+        /// Output directory ("-": JSON to stdout).
+        #[arg(long, env = "DTAOSTATS_OUT", default_value = "out")]
         out: PathBuf,
+    },
+    /// Follow the chain: execute every finalized block natively, rewrite the output after
+    /// each one, and keep a forecast running in the background.
+    Serve {
+        #[command(flatten)]
+        state: chain::StateArgs,
+        /// Days to simulate forward (0: no forecast).
+        #[arg(long, env = "DTAOSTATS_DAYS", default_value_t = 28)]
+        days: u32,
+        /// Output directory.
+        #[arg(long, env = "DTAOSTATS_OUT", default_value = "out")]
+        out: PathBuf,
+    },
+    /// Print the runtime's metadata hash (for `RUNTIME_METADATA_HASH`).
+    MetadataHash,
+    /// Load the full state at a block and re-execute the next blocks, checking that every
+    /// storage root matches the chain.
+    Verify {
+        #[command(flatten)]
+        state: chain::StateArgs,
+        #[arg(long, default_value_t = 10)]
+        blocks: u32,
     },
 }
 
@@ -55,7 +84,7 @@ enum Cmd {
 async fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
         // The runtime logs every emission step at debug level; keep it quiet by default.
-        "info,runtime=warn,remote-ext=info",
+        "info,runtime=warn,frame_executive=warn,remote-ext=info",
     ))
     .init();
 
@@ -76,40 +105,52 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             let (mut ext, _) = chain::load(&state).await?;
             ext.execute_with(report::print_storage_stats);
         }
-        Cmd::Bench { state, blocks, chunk } => {
-            let (ext, _) = chain::load(&state).await?;
-            sim::bench(ext, blocks, chunk);
+        Cmd::Bench { state, blocks, chunk, trie } => {
+            let (mut ext, _) = chain::load(&state).await?;
+            let header = ext.header.clone();
+            if trie {
+                sim::bench(ext, &header, blocks, chunk);
+            } else {
+                let t = Instant::now();
+                let base = flat::base_from(&mut ext)?;
+                log::info!("flat state: {} keys in {:.1?}", base.len(), t.elapsed());
+                drop(ext);
+                sim::bench(flat::FlatExt::new(base), &header, blocks, chunk);
+            }
         }
         Cmd::Report { state, days, out } => {
             let t = Instant::now();
-            let (mut ext, snapshot_file) = chain::load(&state).await?;
+            let (mut ext, _) = chain::load(&state).await?;
             log::info!("block #{} loaded in {:.1?}", ext.header.number, t.elapsed());
             let t = Instant::now();
             let snapshot = ext.execute_with(metrics::collect);
             log::info!("{} subnets measured in {:.1?}", snapshot.subnets.len(), t.elapsed());
-
+            let meta = report::Meta {
+                block_hash: format!("{:?}", sp_runtime::traits::Header::hash(&ext.header)),
+                spec_version: node_subtensor_runtime::VERSION.spec_version,
+            };
             let forecast = if days > 0 {
-                // Two independent copies of the state, one per scenario, run in parallel.
-                let base = ext;
-                let (miners, _) = chain::load(&chain::StateArgs {
-                    snapshot: Some(snapshot_file),
-                    ..state
-                })
-                .await?;
-                let a = std::thread::spawn(move || sim::simulate(base, days, false));
-                let b = std::thread::spawn(move || sim::simulate(miners, days, true));
-                let (a, b) = (a.join(), b.join());
-                let (a, b) = (a.map_err(|_| "simulation panicked")?, b.map_err(|_| "simulation panicked")?);
-                log::info!(
-                    "simulated {} blocks per scenario in {:.0}s / {:.0}s",
-                    a.blocks, a.seconds, b.seconds
-                );
-                Some(sim::forecast(&a, &b))
+                let header = ext.header.clone();
+                let base = flat::base_from(&mut ext)?;
+                drop(ext);
+                let t = Instant::now();
+                let runs = follow::run_scenarios(&base, &header, days);
+                log::info!("simulated {} days x {} scenarios in {:.0?}", days, runs.len(), t.elapsed());
+                Some(sim::forecast(u64::from(header.number), days, &runs))
             } else {
                 None
             };
-            report::write(&out, &report::dtaostats_json(&snapshot, forecast.as_ref()))?;
+            report::write(&out, &report::dtaostats_json(&snapshot, forecast.as_ref(), &meta))?;
         }
+        Cmd::Serve { state, days, out } => {
+            metadata_hash::check()?;
+            follow::serve(state, out, days).await?
+        }
+        Cmd::Verify { state, blocks } => {
+            metadata_hash::check()?;
+            follow::verify(state, blocks).await?
+        }
+        Cmd::MetadataHash => println!("{}", metadata_hash::compute()?),
     }
     Ok(())
 }

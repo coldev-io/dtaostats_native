@@ -1,11 +1,15 @@
 //! Forward simulation: the runtime executes empty blocks on top of the live state.
 //!
 //! Every simulated block goes through `Executive::initialize_block` (all `on_initialize`
-//! hooks: coinbase, epochs, moving prices, ...), the timestamp inherent, and
-//! `Executive::finalize_block` (`on_idle`, `on_finalize`). No signed extrinsics are
-//! applied, which is exactly the "nobody trades" scenario. The optional "miners sell"
-//! scenario unstakes every miner's fresh incentive right after its epoch, through the
-//! same pallet function `remove_stake` uses.
+//! hooks: coinbase, epochs, basket flush, moving prices, ...), the timestamp inherent,
+//! and `Executive::finalize_block` (`on_idle`, `on_finalize`). No signed extrinsics are
+//! applied. On top of that, a scenario may sell alpha after each block through the same
+//! pallet function `remove_stake` uses:
+//!
+//! * `Hold`: nobody trades; root dividends stay in the validators' beta baskets.
+//! * `RootSell`: every root dividend is claimed and sold as soon as it is credited to a
+//!   basket (the assumption of the original page's price-drop columns).
+//! * `RootAndMinersSell`: in addition, miners sell their incentive after each epoch.
 
 use std::{collections::BTreeMap, time::Instant};
 
@@ -19,17 +23,33 @@ use sp_runtime::{Digest, DigestItem, traits::Header as _};
 use subtensor_runtime_common::{AccountId, NetUid, TaoBalance};
 use subtensor_swap_interface::SwapHandler;
 
-use crate::chain::Ext;
+use crate::{flat::State, metrics};
 
 /// Milliseconds per block (Aura slot duration).
 const SLOT_MS: u64 = 12_000;
 pub const BLOCKS_PER_DAY: u32 = 7_200;
 /// Days at which the trajectory is sampled.
 pub const CHECKPOINT_DAYS: [u32; 3] = [1, 7, 28];
-/// Blocks executed per `execute_with` call before the overlay is committed.
-const CHUNK: u32 = 360;
 
 type Swap = pallet_subtensor_swap::Pallet<Runtime>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Scenario {
+    Hold,
+    RootSell,
+    RootAndMinersSell,
+}
+
+impl Scenario {
+    pub const ALL: [Scenario; 3] = [Scenario::RootSell, Scenario::RootAndMinersSell, Scenario::Hold];
+    fn name(self) -> &'static str {
+        match self {
+            Scenario::Hold => "hold",
+            Scenario::RootSell => "root sells",
+            Scenario::RootAndMinersSell => "root+miners sell",
+        }
+    }
+}
 
 /// Execute one block containing only the timestamp inherent. Returns its header.
 pub fn next_block(parent: &Header) -> Header {
@@ -161,23 +181,88 @@ impl MinerSellers {
     }
 }
 
+/// Root dividends sold as soon as they reach a beta basket. The basket flush credits
+/// one hotkey's queued dividends per block (`flush_pending_basket_deposits_block`) to the
+/// basket escrow account's stake; whatever that stake gained in the block is unstaked.
+#[derive(Default)]
+struct RootSellers {
+    escrow: Option<AccountId>,
+    watched: Vec<(AccountId, NetUid, u64)>,
+    sold_tao: f64,
+}
+
+impl RootSellers {
+    fn escrow_stake(&self, hotkey: &AccountId, netuid: NetUid) -> u64 {
+        let escrow = self.escrow.as_ref().expect("set before use");
+        u64::from(SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(hotkey, escrow, netuid))
+    }
+
+    /// Remember the escrow stake of the hotkey the flush will process in this block
+    /// (same cursor walk as the pallet).
+    fn before_block(&mut self) {
+        self.escrow.get_or_insert_with(SubtensorModule::get_beta_escrow_account_id);
+        let mut keys = match st::PendingBasketFlushCursor::<Runtime>::get() {
+            Some(raw) => st::PendingBasketDeposits::<Runtime>::iter_keys_from(raw),
+            None => st::PendingBasketDeposits::<Runtime>::iter_keys(),
+        };
+        let Some((hotkey, _)) = keys.next() else { return };
+        drop(keys);
+        self.watched = st::PendingBasketDeposits::<Runtime>::iter_key_prefix(&hotkey)
+            .map(|netuid| (hotkey.clone(), netuid, 0))
+            .collect();
+        for i in 0..self.watched.len() {
+            let (hk, n, _) = &self.watched[i];
+            self.watched[i].2 = self.escrow_stake(hk, *n);
+        }
+    }
+
+    fn after_block(&mut self) {
+        let min_price = <Swap as SwapHandler>::min_price::<TaoBalance>();
+        for (hotkey, netuid, before) in std::mem::take(&mut self.watched) {
+            let now = self.escrow_stake(&hotkey, netuid);
+            if now <= before {
+                continue;
+            }
+            let escrow = self.escrow.as_ref().expect("set before use");
+            if let Ok(tao) = SubtensorModule::unstake_from_subnet(
+                &hotkey,
+                escrow,
+                escrow,
+                netuid,
+                (now - before).into(),
+                min_price,
+                false,
+                false,
+            ) {
+                self.sold_tao += u64::from(tao) as f64 / 1e9;
+            }
+        }
+    }
+}
+
 /// Spot prices and staker yields along one simulated trajectory.
 #[derive(Clone, Debug, Default)]
 pub struct Trajectory {
+    pub scenario: Option<Scenario>,
     /// day -> netuid -> (spot price, yield since start)
     pub samples: BTreeMap<u32, BTreeMap<u16, (f64, f64)>>,
+    /// day -> total TAO locked (sum over subnets)
+    pub tao_locked: BTreeMap<u32, f64>,
     pub blocks: u32,
     pub seconds: f64,
 }
 
-/// Simulate `days` days on `ext` (consumed: the state is advanced in place).
-pub fn simulate(mut ext: Ext, days: u32, miners_sell: bool) -> Trajectory {
+/// Simulate `days` days on `ext`, starting after block `header`.
+pub fn simulate(mut ext: impl State, header: &Header, days: u32, scenario: Scenario) -> Trajectory {
     let started = Instant::now();
     let netuids: Vec<NetUid> = ext.execute_with(|| {
         SubtensorModule::get_all_subnet_netuids().into_iter().filter(|n| !n.is_root()).collect()
     });
-    let (probe, mut sellers) =
-        ext.execute_with(|| (StakeProbe::new(&netuids), MinerSellers::new(&netuids)));
+    let miners_sell = scenario == Scenario::RootAndMinersSell;
+    let root_sells = scenario != Scenario::Hold;
+    let (probe, mut sellers, mut root) = ext.execute_with(|| {
+        (StakeProbe::new(&netuids), MinerSellers::new(&netuids), RootSellers::default())
+    });
     let sample = |probe: &StakeProbe| {
         netuids
             .iter()
@@ -185,97 +270,123 @@ pub fn simulate(mut ext: Ext, days: u32, miners_sell: bool) -> Trajectory {
             .collect::<BTreeMap<_, _>>()
     };
 
-    let mut traj = Trajectory::default();
+    let mut traj = Trajectory { scenario: Some(scenario), ..Default::default() };
     traj.samples.insert(0, ext.execute_with(|| sample(&probe)));
+    traj.tao_locked.insert(0, ext.execute_with(metrics::total_tao_locked));
     let total = days * BLOCKS_PER_DAY;
-    let mut parent = ext.header.clone();
+    let mut parent = header.clone();
     let mut done = 0;
     while done < total {
-        let steps = CHUNK.min(total - done);
         parent = ext.execute_with(|| {
-            let mut header = parent.clone();
-            for _ in 0..steps {
-                let n = u64::from(header.number) + 1;
-                if miners_sell {
-                    sellers.before_block(n);
-                }
-                header = next_block(&header);
-                if miners_sell {
-                    sellers.after_block(n);
-                }
+            let n = u64::from(parent.number) + 1;
+            if miners_sell {
+                sellers.before_block(n);
+            }
+            if root_sells {
+                root.before_block();
+            }
+            let header = next_block(&parent);
+            if miners_sell {
+                sellers.after_block(n);
+            }
+            if root_sells {
+                root.after_block();
             }
             header
         });
-        ext.commit_all().expect("in-memory commit cannot fail");
-        done += steps;
+        // One block per commit: the overlay stays small, which keeps reads fast.
+        ext.commit();
+        done += 1;
         if done % BLOCKS_PER_DAY == 0 {
             let day = done / BLOCKS_PER_DAY;
             if CHECKPOINT_DAYS.contains(&day) || day == days {
                 traj.samples.insert(day, ext.execute_with(|| sample(&probe)));
+                traj.tao_locked.insert(day, ext.execute_with(metrics::total_tao_locked));
             }
             log::info!(
-                "sim{}: day {day}/{days} (block #{}), {:.1?} elapsed",
-                if miners_sell { " [miners sell]" } else { "" },
+                "sim [{}]: day {day}/{days} (block #{}), {:.0?} elapsed",
+                scenario.name(),
                 parent.number,
                 started.elapsed()
             );
         }
     }
-    if miners_sell {
-        log::info!("sim [miners sell]: miners sold alpha for {:.1} TAO", sellers.sold_tao);
-    }
+    log::info!(
+        "sim [{}]: done; sold for {:.1} TAO by root, {:.1} TAO by miners",
+        scenario.name(),
+        root.sold_tao,
+        sellers.sold_tao
+    );
     traj.blocks = total;
     traj.seconds = started.elapsed().as_secs_f64();
     traj
 }
 
-/// Per-subnet forecast columns derived from the two scenarios.
+/// Per-subnet forecast columns (fractions, not percent), `None` past the simulated days.
 #[derive(Clone, Debug, Default)]
 pub struct SubnetForecast {
-    /// (day, % alpha yield of a dividend-earning stake), nobody trades.
-    pub yield_pct: Vec<(u32, f64)>,
-    /// (day, % spot price drop), nobody trades.
-    pub price_drop_pct: Vec<(u32, f64)>,
-    /// 4-week yield combined with the price drop, nobody trades.
-    pub net_yield_4w: f64,
-    /// Same, with miners selling all their incentive (`yield_4wpct` of the site).
-    pub est_yield_4w: f64,
+    /// Alpha yield of a dividend-earning stake after 1/7/28 days (root sells).
+    pub yield_d: [Option<f64>; 3],
+    /// Spot price drop after 1/7/28 days (root sells).
+    pub price_drop_d: [Option<f64>; 3],
+    /// (1 + 4w yield)(1 - 4w drop) - 1, root sells.
+    pub net_yield_4w: Option<f64>,
+    /// Same with miners selling too (`yield_4wpct` of the original page).
+    pub est_yield_4w: Option<f64>,
+    /// Price drop and net yield when nobody sells.
+    pub price_drop_4w_hold: Option<f64>,
+    pub net_yield_4w_hold: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Forecast {
+    /// Block the simulation started from.
+    pub from_block: u64,
+    pub days: u32,
     pub subnets: BTreeMap<u16, SubnetForecast>,
+    /// Change of the total TAO locked over the first day, per block (root sells).
+    pub locked_increase_per_block: Option<f64>,
 }
 
-pub fn forecast(base: &Trajectory, miners: &Trajectory) -> Forecast {
-    let last = |t: &Trajectory| *t.samples.keys().last().unwrap_or(&0);
-    let (db, dm) = (last(base), last(miners));
-    let mut out = Forecast::default();
-    for (&netuid, &(p0, _)) in &base.samples[&0] {
-        let drop = |t: &Trajectory, day: u32| 1.0 - t.samples[&day][&netuid].0 / p0;
-        let combined = |t: &Trajectory, day: u32| {
-            (1.0 + t.samples[&day][&netuid].1) * (1.0 - drop(t, day)) - 1.0
-        };
-        let days: Vec<u32> = base.samples.keys().copied().filter(|d| *d > 0).collect();
+/// Combine the trajectories of the three scenarios.
+pub fn forecast(from_block: u64, days: u32, runs: &[Trajectory]) -> Forecast {
+    let run = |s: Scenario| runs.iter().find(|t| t.scenario == Some(s));
+    let (base, miners, hold) =
+        (run(Scenario::RootSell), run(Scenario::RootAndMinersSell), run(Scenario::Hold));
+    let mut out = Forecast { from_block, days, ..Default::default() };
+    let Some(start) = base.and_then(|t| t.samples.get(&0)) else { return out };
+    let at = |t: Option<&Trajectory>, day: u32, netuid: u16| {
+        t.and_then(|t| t.samples.get(&day)).and_then(|s| s.get(&netuid)).copied()
+    };
+    for (&netuid, &(p0, _)) in start {
+        let drop = |t, day| at(t, day, netuid).map(|(p, _)| 1.0 - p / p0);
+        let yld = |t, day| at(t, day, netuid).map(|(_, y)| y);
+        let net = |t, day| Some((1.0 + yld(t, day)?) * (1.0 - drop(t, day)?) - 1.0);
+        let days = CHECKPOINT_DAYS;
         out.subnets.insert(
             netuid,
             SubnetForecast {
-                yield_pct: days.iter().map(|&d| (d, 100.0 * base.samples[&d][&netuid].1)).collect(),
-                price_drop_pct: days.iter().map(|&d| (d, 100.0 * drop(base, d))).collect(),
-                net_yield_4w: combined(base, db),
-                est_yield_4w: combined(miners, dm),
+                yield_d: days.map(|d| yld(base, d)),
+                price_drop_d: days.map(|d| drop(base, d)),
+                net_yield_4w: net(base, 28),
+                est_yield_4w: net(miners, 28),
+                price_drop_4w_hold: drop(hold, 28),
+                net_yield_4w_hold: net(hold, 28),
             },
         );
     }
+    out.locked_increase_per_block = base.and_then(|t| {
+        Some((t.tao_locked.get(&1)? - t.tao_locked.get(&0)?) / BLOCKS_PER_DAY as f64)
+    });
     out
 }
 
 /// Time the phases of `blocks` simulated blocks, committing every `chunk` blocks.
-pub fn bench(mut ext: Ext, blocks: u32, chunk: u32) {
+pub fn bench(mut ext: impl State, header: &Header, blocks: u32, chunk: u32) {
     use std::time::Duration;
     let (mut init, mut apply, mut fin, mut commit) =
         (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
-    let mut parent = ext.header.clone();
+    let mut parent = header.clone();
     let mut done = 0;
     let mut slowest = (Duration::ZERO, 0u32);
     while done < blocks {
@@ -314,7 +425,7 @@ pub fn bench(mut ext: Ext, blocks: u32, chunk: u32) {
             header
         });
         let t = Instant::now();
-        ext.commit_all().expect("in-memory commit cannot fail");
+        ext.commit();
         commit += t.elapsed();
         done += steps;
     }

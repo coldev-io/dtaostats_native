@@ -1,4 +1,5 @@
-//! Output: the dtaostats.json document and diagnostics.
+//! Output: dtaostats.json / dtaostats.csv (same layout as the Python backend) and
+//! diagnostics.
 
 use std::{collections::BTreeMap, io::Write, path::Path};
 
@@ -6,93 +7,308 @@ use frame_support::traits::StorageInfoTrait;
 use node_subtensor_runtime::AllPalletsWithSystem;
 use serde_json::{Map, Value, json};
 
-use crate::{metrics::Snapshot, sim::Forecast};
+use crate::{
+    metrics::{BLOCKS_PER_DAY, Snapshot, Subnet},
+    sim::Forecast,
+};
+
+const DAYS_PER_YEAR: f64 = 365.25;
+/// `staking/lock.rs::ONE_YEAR`: age from which subnet ownership can change.
+const ONE_YEAR: u64 = pallet_subtensor::staking::lock::ONE_YEAR;
+
+/// Run details for the "meta" object.
+pub struct Meta {
+    pub block_hash: String,
+    pub spec_version: u32,
+}
 
 /// JSON number, or null for NaN/inf (JSON has no representation for those).
 fn num(v: f64) -> Value {
     if v.is_finite() { json!(v) } else { Value::Null }
 }
-
+fn opt(v: Option<f64>) -> Value {
+    v.map_or(Value::Null, num)
+}
+/// Percent, with float noise of unchanged values dropped.
+fn pct(v: Option<f64>) -> Value {
+    opt(v.map(|v| if v.abs() < 1e-11 { 0.0 } else { 100.0 * v }))
+}
 fn ratio(a: f64, b: f64) -> f64 {
     if b > 0.0 { a / b } else { f64::NAN }
 }
 
-/// The document served as dtaostats.json: `time`, `block`, then one `snNN` object per
-/// subnet. The first 15 keys are those of the original site, same names and units;
-/// the rest are additions a frontend may ignore.
-pub fn dtaostats_json(s: &Snapshot, forecast: Option<&Forecast>) -> Value {
+/// The per-subnet object. Keys and order follow the Python backend: the 15 keys of the
+/// original site first (same names and units), then the additions.
+fn subnet_json(n: &Subnet, f: Option<&crate::sim::SubnetForecast>, block: u64) -> Map<String, Value> {
+    let held = n.alpha_held();
+    let [burn, recycle, owner, validator, miner] = n.split;
+    let mut o = Map::new();
+    let mut put = |k: &str, v: Value| {
+        o.insert(k.to_string(), v);
+    };
+    put("price", num(n.price));
+    put("trading_price", num(n.spot));
+    put("low_price", num(n.low_price));
+    put("tao_in", num(n.tao_in));
+    put("alpha_in", num(n.alpha_in));
+    put("alpha_out", num(n.alpha_out));
+    put("alpha_held", num(held));
+    put("alpha_burned", num((n.alpha_out - held).max(0.0)));
+    put("alpha_ratio", num(ratio(n.alpha_in, held)));
+    put("tao_locked", num(n.tao_locked));
+    put("tao_dereg_excess", num(n.tao_dereg_excess));
+    put("liq_price", num(ratio(n.tao_in, n.dereg_base)));
+    put("root_prop", num(n.root_prop));
+    put("yield_4wpct", pct(f.and_then(|f| f.est_yield_4w)));
+    put("burnpct", num(n.burn_fraction()));
+    // --- additions ---
+    put("registered_at", json!(n.registered_at));
+    put("moving_price", num(n.moving_price));
+    put("eq_price", num(n.eq_price));
+    put("balancer_weight_tao", num(n.weight_tao));
+    put("alpha_protocol", num(n.alpha_protocol));
+    put("alpha_staked", num(n.alpha_staked));
+    put("alpha_pending", num(n.alpha_pending));
+    put("alpha_burned_counter", num(n.alpha_burned_counter));
+    put("tao_emission", num(n.tao_in_emission + n.chain_buy_tao));
+    put("tao_in_emission", num(n.tao_in_emission));
+    put("alpha_in_emission", num(n.alpha_in_emission));
+    put("chain_buy_tao", num(n.chain_buy_tao));
+    put("alpha_emission", num(n.alpha_emission));
+    put("burn_share", num(burn));
+    put("recycle_share", num(recycle));
+    put("owner_share", num(owner));
+    put("validator_share", num(validator));
+    put("miner_share", num(miner));
+    put("gamma_share", num(n.gamma.iter().map(|(_, g)| g).sum()));
+    put(
+        "gamma_targets",
+        json!(n.gamma.iter().map(|(t, g)| format!("{t}:{g:.4}")).collect::<Vec<_>>().join(" ")),
+    );
+    put("root_share", num(n.root_share));
+    put("miner_burn", num(100.0 * n.miner_burned));
+    put("dividend_stake", num(n.dividend_stake));
+    put("validator_take", num(n.validator_take));
+    let yd = |i: usize| f.and_then(|f| f.yield_d[i]);
+    let dd = |i: usize| f.and_then(|f| f.price_drop_d[i]);
+    put("yield_per_day", pct(yd(0)));
+    put("yield_per_week", pct(yd(1)));
+    put("yield_per_4week", pct(yd(2)));
+    put("yield_per_year", num(100.0 * n.yield_per_block() * BLOCKS_PER_DAY * DAYS_PER_YEAR));
+    put("price_drop_one_day", pct(dd(0)));
+    put("price_drop_one_week", pct(dd(1)));
+    put("price_drop_four_weeks", pct(dd(2)));
+    put("net_yield_per_4week", pct(f.and_then(|f| f.net_yield_4w)));
+    put("est_yield_per_4week", pct(f.and_then(|f| f.est_yield_4w)));
+    put("price_drop_four_weeks_no_root_sell", pct(f.and_then(|f| f.price_drop_4w_hold)));
+    put("net_yield_per_4week_no_root_sell", pct(f.and_then(|f| f.net_yield_4w_hold)));
+    put("emitting", json!(n.emitting));
+    put("immune", json!(n.dereg_rank.is_none()));
+    put("immune_days_left", num(n.immunity_left.max(0) as f64 / BLOCKS_PER_DAY));
+    put("dereg_rank", json!(n.dereg_rank));
+    put("dereg_unfavorable", json!(n.dereg_unfavorable));
+    put("owner_lock_refund", json!(n.owner_lock_refund));
+    put("age_days", num(block.saturating_sub(n.registered_at) as f64 / BLOCKS_PER_DAY));
+    put("takeover_possible", json!(block.saturating_sub(n.registered_at) >= ONE_YEAR));
+    put("takeover_alpha", num(n.takeover_alpha));
+    put("takeover_tao", num(n.takeover_tao));
+    put("owner", json!(n.owner));
+    o
+}
+
+/// The document served as dtaostats.json: `time`, `block`, the summary scalars, one
+/// `snNN` object per subnet, then `meta`.
+pub fn dtaostats_json(s: &Snapshot, forecast: Option<&Forecast>, meta: &Meta) -> Value {
+    let alpha_value = |per_subnet: &dyn Fn(&Subnet) -> f64| -> f64 {
+        s.subnets.iter().map(|n| per_subnet(n) * n.spot).sum()
+    };
     let mut doc = Map::new();
     doc.insert("time".into(), json!(s.time));
     doc.insert("block".into(), json!(s.block));
+    doc.insert("emission_per_block".into(), num(s.emission));
+    doc.insert("emission_per_day".into(), num(s.emission * BLOCKS_PER_DAY));
+    doc.insert(
+        "tao_injected_per_block".into(),
+        num(s.subnets.iter().map(|n| n.tao_in_emission).sum()),
+    );
+    doc.insert("chain_buy_per_block".into(), num(s.subnets.iter().map(|n| n.chain_buy_tao).sum()));
+    doc.insert(
+        "root_selling_per_block".into(),
+        num(alpha_value(&|n| n.alpha_emission * n.root_share)),
+    );
+    doc.insert(
+        "root_claims_sold_last_block".into(),
+        num(s.subnets.iter().map(|n| n.root_sell_tao).sum()),
+    );
+    doc.insert(
+        "burned_per_block".into(),
+        num(alpha_value(&|n| n.alpha_emission * n.burn_fraction())),
+    );
+    doc.insert(
+        "alpha_burned_total".into(),
+        num(s.subnets.iter().map(|n| (n.alpha_out - n.alpha_held()).max(0.0)).sum()),
+    );
+    doc.insert(
+        "locked_increase_per_block".into(),
+        opt(forecast.and_then(|f| f.locked_increase_per_block)),
+    );
+    doc.insert("dereg_next".into(), json!(s.dereg_next));
     for n in &s.subnets {
-        let held = n.alpha_held();
-        let mut o = Map::new();
-        let mut put = |k: &str, v: Value| {
-            o.insert(k.to_string(), v);
-        };
-        put("price", num(n.price));
-        put("trading_price", num(n.spot));
-        put("low_price", num(n.low_price));
-        put("tao_in", num(n.tao_in));
-        put("alpha_in", num(n.alpha_in));
-        put("alpha_out", num(n.alpha_out));
-        put("alpha_held", num(held));
-        put("alpha_burned", num((n.alpha_out - held).max(0.0)));
-        put("alpha_ratio", num(ratio(n.alpha_in, held)));
-        put("tao_locked", num(n.tao_locked));
-        put("tao_dereg_excess", num(n.tao_dereg_excess));
-        put("liq_price", num(ratio(n.tao_in, n.dereg_base)));
-        put("root_prop", num(n.root_prop));
         let f = forecast.and_then(|f| f.subnets.get(&n.netuid));
-        put("yield_4wpct", f.map_or(Value::Null, |f| num(100.0 * f.est_yield_4w)));
-        put("burnpct", num(n.burn_fraction()));
-        // --- additions ---
-        put("registered_at", json!(n.registered_at));
-        put("moving_price", num(n.moving_price));
-        put("alpha_staked", num(n.alpha_staked));
-        put("alpha_protocol", num(n.alpha_protocol));
-        put("alpha_pending", num(n.alpha_pending));
-        put("miner_burn", num(100.0 * n.miner_burned));
-        put("emitting", json!(n.emitting));
-        put("dereg_unfavorable", json!(n.dereg_unfavorable));
-        put(
-            "emission_split",
-            json!(
-                ["burn", "recycle", "owner", "validator", "miner"]
-                    .iter()
-                    .zip(n.split)
-                    .map(|(k, v)| (k.to_string(), num(v)))
-                    .collect::<Map<_, _>>()
-            ),
-        );
-        if let Some(f) = f {
-            for (day, y) in &f.yield_pct {
-                put(&format!("yield_{day}d"), num(*y));
-            }
-            for (day, d) in &f.price_drop_pct {
-                put(&format!("price_drop_{day}d"), num(*d));
-            }
-            put("net_yield_per_4week", num(100.0 * f.net_yield_4w));
-            put("est_yield_per_4week", num(100.0 * f.est_yield_4w));
-        }
-        doc.insert(format!("sn{}", n.netuid), Value::Object(o));
+        doc.insert(format!("sn{}", n.netuid), Value::Object(subnet_json(n, f, s.block)));
     }
+    doc.insert(
+        "meta".into(),
+        json!({
+            "generator": concat!("dtaostats-native ", env!("CARGO_PKG_VERSION")),
+            "block_hash": meta.block_hash,
+            "spec_version": meta.spec_version,
+            "simulation_step_blocks": 1,
+            "simulation_days": forecast.map(|f| f.days),
+            "simulation_from_block": forecast.map(|f| f.from_block),
+            "subnets": s.subnets.len(),
+            "emission_gate_bar": num(s.emission_gate_bar),
+            "root_tao": num(s.root_tao),
+            "tao_weight": num(s.tao_weight),
+            "tao_issuance": num(s.tao_issuance),
+        }),
+    );
     Value::Object(doc)
 }
 
+/// CSV columns of the Python backend: (header, JSON key, kind). "ratio" columns are
+/// 100 * a / b of two keys; "pct" values are printed with 4 decimals.
+const CSV_COLUMNS: &[(&str, &str, &str)] = &[
+    ("sn", "", "netuid"),
+    ("registered_at", "registered_at", "int"),
+    ("price", "price", "num"),
+    ("low_price", "low_price", "num"),
+    ("low_price/price%", "low_price/price", "ratio"),
+    ("eq_price", "eq_price", "num"),
+    ("tao_in", "tao_in", "num"),
+    ("alpha_in", "alpha_in", "num"),
+    ("alpha_out", "alpha_out", "num"),
+    ("alpha_held", "alpha_held", "num"),
+    ("alpha_protocol", "alpha_protocol", "num"),
+    ("alpha_burned", "alpha_burned", "num"),
+    ("alpha_in/alpha_held", "alpha_ratio", "num"),
+    ("alpha_burned%", "alpha_burned/alpha_out", "ratio"),
+    ("tao_locked", "tao_locked", "num"),
+    ("tao_dereg_excess", "tao_dereg_excess", "num"),
+    ("liq_price", "liq_price", "num"),
+    ("liq_price/price%", "liq_price/price", "ratio"),
+    ("root_prop", "root_prop", "num"),
+    ("yield_per_day%", "yield_per_day", "pct"),
+    ("yield_per_week%", "yield_per_week", "pct"),
+    ("yield_per_4week%", "yield_per_4week", "pct"),
+    ("yield_per_year%", "yield_per_year", "pct"),
+    ("price_drop_one_day%", "price_drop_one_day", "pct"),
+    ("price_drop_one_week%", "price_drop_one_week", "pct"),
+    ("price_drop_four_weeks%", "price_drop_four_weeks", "pct"),
+    ("net_yield_per_4week%", "net_yield_per_4week", "pct"),
+    ("miner_burn", "miner_burn", "pct"),
+    ("est_yield_per_4week%", "est_yield_per_4week", "pct"),
+    ("w2", "balancer_weight_tao", "num"),
+    ("trading_price", "trading_price", "num"),
+    ("moving_price", "moving_price", "num"),
+    ("dereg_rank", "dereg_rank", "int"),
+    ("immune", "immune", "bool"),
+    ("immune_days_left", "immune_days_left", "pct"),
+    ("dereg_unfavorable", "dereg_unfavorable", "bool"),
+    ("alpha_staked", "alpha_staked", "num"),
+    ("alpha_pending", "alpha_pending", "num"),
+    ("alpha_burned_counter", "alpha_burned_counter", "num"),
+    ("tao_emission", "tao_emission", "num"),
+    ("tao_in_emission", "tao_in_emission", "num"),
+    ("chain_buy_tao", "chain_buy_tao", "num"),
+    ("alpha_emission", "alpha_emission", "num"),
+    ("owner_share", "owner_share", "num"),
+    ("validator_share", "validator_share", "num"),
+    ("miner_share", "miner_share", "num"),
+    ("burn_share", "burn_share", "num"),
+    ("recycle_share", "recycle_share", "num"),
+    ("root_share", "root_share", "num"),
+    ("burnpct", "burnpct", "num"),
+    ("price_drop_four_weeks_no_root_sell%", "price_drop_four_weeks_no_root_sell", "pct"),
+    ("net_yield_per_4week_no_root_sell%", "net_yield_per_4week_no_root_sell", "pct"),
+    ("takeover_possible", "takeover_possible", "bool"),
+    ("takeover_alpha", "takeover_alpha", "num"),
+    ("takeover_tao", "takeover_tao", "num"),
+];
+
+/// Python-style float text (shortest round-trip, like `repr(float)`).
+fn float_text(v: f64) -> String {
+    let s = format!("{v:?}");
+    if s.contains('e') || s.contains('.') || s.contains("inf") || s.contains("NaN") {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+/// dtaostats.csv from the JSON document: one row per subnet, columns as above.
+pub fn dtaostats_csv(doc: &Value) -> String {
+    let mut out = CSV_COLUMNS.iter().map(|c| c.0).collect::<Vec<_>>().join(",") + "\n";
+    let mut rows: Vec<(u16, &Map<String, Value>)> = doc
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.strip_prefix("sn")?.parse().ok()?, v.as_object()?)))
+        .collect();
+    rows.sort_by_key(|(n, _)| *n);
+    for (netuid, m) in rows {
+        let f = |k: &str| m.get(k).and_then(Value::as_f64);
+        let cells: Vec<String> = CSV_COLUMNS
+            .iter()
+            .map(|&(_, key, kind)| match kind {
+                "netuid" => netuid.to_string(),
+                "ratio" => {
+                    let (a, b) = key.split_once('/').expect("a/b");
+                    match (f(a), f(b)) {
+                        (Some(a), Some(b)) if b != 0.0 => format!("{:.4}", 100.0 * a / b),
+                        _ => String::new(),
+                    }
+                }
+                "pct" => f(key).map(|v| format!("{v:.4}")).unwrap_or_default(),
+                "bool" => match m.get(key).and_then(Value::as_bool) {
+                    Some(true) => "True".into(),
+                    Some(false) => "False".into(),
+                    None => String::new(),
+                },
+                "int" => m.get(key).and_then(Value::as_i64).map(|v| v.to_string()).unwrap_or_default(),
+                _ => f(key).map(float_text).unwrap_or_default(),
+            })
+            .collect();
+        out += &cells.join(",");
+        out.push('\n');
+    }
+    out
+}
+
 /// Write atomically (temp file + rename) so a web server never serves half a file.
-pub fn write(path: &Path, doc: &Value) -> Result<(), String> {
-    let text = serde_json::to_string(doc).map_err(|e| e.to_string())?;
+pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
     if path == Path::new("-") {
         println!("{text}");
         return Ok(());
     }
-    let tmp = path.with_extension("json.tmp");
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
     std::fs::File::create(&tmp)
         .and_then(|mut f| f.write_all(text.as_bytes()))
         .and_then(|_| std::fs::rename(&tmp, path))
-        .map_err(|e| format!("writing {}: {e}", path.display()))?;
-    log::info!("wrote {}", path.display());
+        .map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+/// Write dtaostats.json and dtaostats.csv into `dir` (or the JSON to stdout for "-").
+pub fn write(dir: &Path, doc: &Value) -> Result<(), String> {
+    let json = serde_json::to_string(doc).map_err(|e| e.to_string())?;
+    if dir == Path::new("-") {
+        return write_text(dir, &json);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    write_text(&dir.join("dtaostats.json"), &json)?;
+    write_text(&dir.join("dtaostats.csv"), &dtaostats_csv(doc))?;
+    log::info!("wrote {}/dtaostats.{{json,csv}} (block #{})", dir.display(), doc["block"]);
     Ok(())
 }
 
