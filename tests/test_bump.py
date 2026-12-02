@@ -19,7 +19,10 @@ namespace with no route), so a mistake could not reach a node either.
 
 Run: python3 -I -B tests/test_bump.py
 """
+import contextlib
 import hashlib
+import importlib.util
+import io
 import json
 import os
 import shutil
@@ -231,6 +234,14 @@ class ManifestRewrite(unittest.TestCase):
         r = self.manifest("lockdiff", os.path.join(self.tmp, "a.lock"), os.path.join(self.tmp, "b.lock"))
         self.assertIn("LOCKDIFF old=1 new=2 kept=1 added=1 removed=0", r.stdout)
 
+    def test_an_input_of_an_unknown_shape_is_one_line_exit_2(self):
+        write(os.path.join(self.tmp, "odd.lock"), 'version = 3\npatch = "not a table"\n')
+        r = self.manifest("unused", os.path.join(self.tmp, "odd.lock"))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "MANIFEST STOP an input has a shape this script does not handle: "
+                                   "AttributeError: 'str' object has no attribute 'get'\n")
+        self.assertEqual(r.stderr, "")
+
     def test_vendor_paths_stay_inside_subtensor_repo(self):
         r = self.manifest("vendor-paths", "--upstream", os.path.join(self.tmp, "up.toml"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -358,6 +369,30 @@ class DeclsRederive(unittest.TestCase):
         self.assertIn("DECLS ERROR cannot read an input: UnicodeDecodeError", r.stdout)
         self.assertEqual(r.stderr, "")
 
+    def test_a_parser_failure_is_one_line_and_no_result(self):
+        """When the parser meets a shape it does not know (here its declaration reader raises),
+        decls.py stops with exit 2 and one line naming the parser: no traceback, no summary."""
+        make_tree(os.path.join(self.tmp, "tree"), "Identity")
+        spec = importlib.util.spec_from_file_location("decls_under_test", os.path.join(BUMP, "decls.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def declarations(tree, base, item):
+            raise ValueError("a generic argument list that never closes")
+
+        mod.Tree.declarations = declarations
+        cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, cwd)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = mod.main(["--tree", os.path.join(self.tmp, "tree"), "--out-dir", os.path.join(self.tmp, "out"),
+                           "items.txt"])
+        self.assertEqual(rc, 2, out.getvalue())
+        self.assertEqual(out.getvalue(), "DECLS ERROR the parser could not read the sources or an items file (a "
+                                         "shape it does not know?): ValueError: a generic argument list that "
+                                         "never closes\n")
+
     def test_a_changed_hasher_is_named_and_fails(self):
         make_tree(os.path.join(self.tmp, "tree"), "Twox64Concat")
         r = self.decls()
@@ -415,7 +450,8 @@ exit 0
 
 FAKE_REPLAY_BIN = """#!/bin/sh
 # Stands in for the built binary: only its `version` subcommand is used by the bump. FAKE_BIN_MODE
-# makes it an older binary without that subcommand (absent), a failing one (fail), one that gives
+# makes it an older binary without that subcommand (absent), a failing one (fail), one that fails
+# with a usage text that names `version` (usagever: a failure, not an older binary), one that gives
 # no spec_version (nospec), or one with a long output (long: taking line 1 through a pipe would
 # break the binary's output and lose its exit code).
 mode=${FAKE_BIN_MODE:-ok}
@@ -424,6 +460,7 @@ if [ "$1" != version ] || [ "$mode" = absent ]; then
 fi
 case $mode in
   fail) echo "error: the runtime version could not be read (stand-in)" >&2; exit 1 ;;
+  usagever) echo "usage: step <seed.json> <label> <outdir> | version" >&2; exit 2 ;;
   nospec) echo "{}" ;;
   *) echo "{\\"spec_name\\": \\"node-subtensor\\", \\"spec_version\\": ${FAKE_BIN_SPEC:-498}}"
      [ "$mode" != long ] || seq 1 200000 ;;
@@ -631,6 +668,8 @@ class BumpRun(unittest.TestCase):
                 (dict(FAKE_BIN_MODE="long", FAKE_BIN_SPEC="497"), "e", "the binary's runtime is spec_version 497, but"),
                 (dict(FAKE_BIN_MODE="fail"), "e", "the binary's version subcommand failed (exit 1): error: the "
                                                   "runtime version could not be read (stand-in)"),
+                (dict(FAKE_BIN_MODE="usagever"), "e", "the binary's version subcommand failed (exit 2): usage: "
+                                                      "step <seed.json> <label> <outdir> | version"),
                 (dict(FAKE_BIN_MODE="nospec"), "e", "the binary's version subcommand printed no spec_version on "
                                                     "its first line: {}"),
                 (dict(FAKE_RUN_FAIL="1"), "f", "tests/run.sh failed")):
@@ -645,6 +684,20 @@ class BumpRun(unittest.TestCase):
                 self.assertIn("STEP c ok", out)
                 self.assertIn("BUMP NOTE Cargo.toml and Cargo.lock are restored, byte-equal to before the bump", out)
                 self.assert_unchanged()
+
+    def test_a_closed_output_stops_before_anything_changes(self):
+        """Started with its standard output closed, the bump has no copy of it for a stop line, so it
+        stops at once with exit 2 and changes nothing (a run that went on would fail at step e)."""
+        self.make()
+        r, out = self.bump(prefix=("bash", "-c", 'exec "$@" >&-', "_"), FAKE_BUILD_FAIL="1")
+        self.assertEqual(r.returncode, 2, out)
+        stops = [ln for ln in r.stderr.splitlines() if "BUMP STOP" in ln]
+        self.assertEqual(stops, ["BUMP STOP at step a: the bump's standard output or standard error is closed; "
+                                 "nothing was changed"], r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "target/bump")), out)
+        for f, h in self.before.items():
+            self.assertEqual(sha(os.path.join(self.repo, f)), h, f)
 
     def test_a_later_run_never_overwrites_the_copies_from_before(self):
         self.make()
@@ -703,6 +756,34 @@ class BumpRun(unittest.TestCase):
         for log in ("trial-fetch.log", "lock-fetch.log", "build.log", "unit.log"):
             with open(os.path.join(self.wd, log)) as f:
                 self.assertNotIn("LOCK_WAIT_S", f.read(), log)
+
+    def test_a_lock_held_elsewhere_is_waited_for(self):
+        """While another process holds the lock, the bump waits for its turn; so it does when it
+        inherited an open file on the lock that holds no lock (that is not a lock the caller holds)."""
+        self.make()
+        for prefix in ((), ("bash", "-c", 'exec 7< "$0"; exec "$@"', self.lock)):
+            with self.subTest(inherited_file=bool(prefix)):
+                for f in ("Cargo.toml", "Cargo.lock"):
+                    if os.path.exists(os.path.join(self.wd, "before", f)):
+                        shutil.copy(os.path.join(self.wd, "before", f), os.path.join(self.repo, f))
+                mark = os.path.join(self.tmp, "lock-taken")
+                if os.path.exists(mark):
+                    os.remove(mark)
+                holder = subprocess.Popen(["flock", self.lock, "sh", "-c", 'touch "$0"; sleep 5', mark])
+                try:
+                    deadline = time.monotonic() + 30
+                    while not os.path.exists(mark):
+                        self.assertLess(time.monotonic(), deadline, "the holder did not take the lock")
+                        time.sleep(0.05)
+                    r, out = self.bump(prefix=prefix)
+                finally:
+                    holder.wait(timeout=60)
+                self.assertEqual(r.returncode, 0, out)
+                self.assertNotIn("this bump runs under", out)
+                with open(os.path.join(self.wd, "trial-fetch.log")) as f:
+                    first = f.readline().split()
+                self.assertEqual(first[0], "LOCK_WAIT_S", first)
+                self.assertGreaterEqual(int(first[1]), 1, first)
 
     def test_the_default_lock_and_a_lock_the_caller_holds(self):
         self.make()

@@ -43,7 +43,14 @@
 //! state before any step and p_{B+h} read after block B+h's on_initialize and harness writes.
 //! At each horizon the pass writes <out_dir>/sim-<label>.upto-<h>.json (complete = false) under
 //! a temporary name and links it into place; at the end, sim-<label>.json (complete = true).
-//! Exit 0 only after the final file; a failed check exits 3 with no final file.
+//! The run-level checks run only at the end: an upto file's meta.run_checks_pending names them
+//! (drains against epochs; with the corrections on, bucket conservation), and in the final file,
+//! written only after they pass, the list is empty.
+//! Exit 0 only after the final file; a failed check exits 3 with no final file. A seed that is
+//! missing, unreadable or not a seed file, or that fails a seed check (SA09 among them), exits 2
+//! before any file is created; so does an output path that already exists, that names another
+//! output (--state-dump and --unseeded-log are checked against every output name, the temporary
+//! names included) or whose directory does not exist.
 
 use crate::drain::{self, DrainExt, DrainRow, Ev, ReadLog, Trace, Watched, ROOT, SERVER, VALIDATOR};
 use crate::simyield::{self, S0, SeedView};
@@ -322,6 +329,32 @@ fn tmp_of(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// The rest of the write-once preflight: the outputs (each named for the message) must be files
+/// of their own. The finish writes --state-dump and --unseeded-log under the names given, so one
+/// that names another output (the final file, an upto file, a temporary name, the log, a CSV) or
+/// the other option would take that name first or break the final link. Paths are compared by
+/// their resolved directory and file name; a directory that does not exist is a problem too, as
+/// nothing could be written there. One line per problem; none when all is well.
+fn output_clashes(outputs: &[(String, PathBuf)]) -> Vec<String> {
+    let mut seen: BTreeMap<(PathBuf, std::ffi::OsString), &str> = BTreeMap::new();
+    let mut out = Vec::new();
+    for (what, p) in outputs {
+        let Some(name) = p.file_name() else {
+            out.push(format!("{what} {} names no file", p.display()));
+            continue;
+        };
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let Some(dir) = fs::canonicalize(dir).ok().filter(|d| d.is_dir()) else {
+            out.push(format!("{what} {}: its directory does not exist", p.display()));
+            continue;
+        };
+        if let Some(first) = seen.insert((dir, name.to_owned()), what.as_str()) {
+            out.push(format!("{what} and {first} are the same file: {}", p.display()));
+        }
+    }
+    out
+}
+
 /// A harness line at DEBUG: it goes to the run's log file only.
 fn debug(text: &str) {
     if let Ok(mut g) = crate::LOGGER.file.lock() {
@@ -338,6 +371,34 @@ fn queue_status(kv: &Map<String, Value>, key: &[u8], count: impl Fn(&[u8]) -> Op
         Some(Value::Null) => json!(0),
         Some(Value::String(s)) => count(&crate::unhex(s)).map(|c| json!(c)).unwrap_or_else(|| json!("undecodable")),
         Some(_) => json!("undecodable"),
+    }
+}
+
+/// The run-level checks still to run when a result is written. They run only at the end of the
+/// pass (Run::finish), after the last upto file: the drains of each pending against the epochs
+/// of each subnet, and with the corrections on, the conservation of the harness buckets. An
+/// upto file lists them; the final file is written only after they pass, so its list is empty.
+fn checks_pending(complete: bool, corrections: bool) -> Vec<&'static str> {
+    if complete {
+        return Vec::new();
+    }
+    let mut v = vec!["drains_vs_epochs"];
+    if corrections {
+        v.push("bucket_conservation");
+    }
+    v
+}
+
+/// The queued-work flag from the queues at B: true when a queue read from the seed holds work;
+/// false only when every queue was read and none holds any; otherwise "unknown" (a queue the
+/// seed did not read, or could not decode, may hold work).
+fn queued_work(queues: &[&Value]) -> Value {
+    if queues.iter().any(|q| q.as_u64().is_some_and(|c| c > 0)) {
+        json!(true)
+    } else if queues.iter().all(|q| q.as_u64().is_some()) {
+        json!(false)
+    } else {
+        json!("unknown")
     }
 }
 
@@ -575,7 +636,7 @@ struct Plan {
     disposal: BTreeMap<u16, Disposal>,
     s0: BTreeMap<u16, S0>,
     queues: Value,
-    queue_flag: bool,
+    queue_flag: Value,
     paged_notes: Vec<String>,
 }
 
@@ -654,7 +715,7 @@ fn plan(a: &SimArgs, seed: &crate::Seed, decls: &str, at: AtB, log_path: &Path) 
     let q_dissolving =
         queue_status(&seed.kv, &crate::prefix("SubtensorModule", "CurrentDissolveCleanupStatus"), |raw| (!raw.is_empty()).then_some(1));
     let q_register = queue_status(&seed.kv, &crate::prefix("SubtensorModule", "NetworkRegistrationQueue"), vec_len);
-    let queue_flag = [&q_agenda, &q_shield, &q_dissolve, &q_dissolving, &q_register].iter().any(|q| q.as_u64().is_some_and(|c| c > 0));
+    let queue_flag = queued_work(&[&q_agenda, &q_shield, &q_dissolve, &q_dissolving, &q_register]);
     let queues = json!({
         "scheduler_agenda_next_block": q_agenda,
         "encrypted_extrinsics_pending": q_shield,
@@ -750,6 +811,7 @@ impl Run<'_> {
         let v = &node_subtensor_runtime::VERSION;
         let mut m = Map::new();
         m.insert("complete".into(), json!(complete));
+        m.insert("run_checks_pending".into(), json!(checks_pending(complete, self.a.corrections)));
         m.insert("sim_block".into(), json!(self.p.b0));
         m.insert("horizons".into(), json!(hs));
         m.insert("blocks".into(), json!(self.a.blocks));
@@ -768,7 +830,7 @@ impl Run<'_> {
         m.insert("binary_sha12".into(), json!(self.shas[2]));
         m.insert("spec_version".into(), json!(v.spec_version));
         m.insert("queues_at_start".into(), self.p.queues.clone());
-        m.insert("queued_work_flag".into(), json!(self.p.queue_flag));
+        m.insert("queued_work_flag".into(), self.p.queue_flag.clone());
         m.insert("emit_set_size".into(), json!(self.p.emit.len()));
         m.insert("assumptions".into(), json!(assumptions(self.a.oracle, self.a.corrections)));
         m.insert("seed_notes".into(), json!(self.p.paged_notes));
@@ -1177,23 +1239,53 @@ pub fn cmd_simulate(argv: &[String]) {
     let log_path = outd.join(format!("sim-{label}.log"));
     let drains_path = outd.join(format!("sim-{label}-drains.csv"));
     let blocks_path = outd.join(format!("sim-{label}-blocks.csv"));
-    let mut outputs = vec![final_path.clone(), tmp_of(&final_path), log_path.clone(), drains_path.clone(), blocks_path.clone()];
+    let mut outputs: Vec<(String, PathBuf)> = vec![
+        ("the final file".into(), final_path.clone()),
+        ("the final file's temporary name".into(), tmp_of(&final_path)),
+        ("the log".into(), log_path.clone()),
+        ("the drain log".into(), drains_path.clone()),
+        ("the block CSV".into(), blocks_path.clone()),
+    ];
     for &h in &a.horizons {
-        outputs.push(upto(h));
-        outputs.push(tmp_of(&upto(h)));
+        outputs.push((format!("the upto-{h} file"), upto(h)));
+        outputs.push((format!("the upto-{h} file's temporary name"), tmp_of(&upto(h))));
     }
-    outputs.extend(a.state_dump.iter().map(PathBuf::from));
-    outputs.extend(a.unseeded_log.iter().map(PathBuf::from));
-    crate::refuse_existing(&outputs);
+    outputs.extend(a.state_dump.iter().map(|p| ("--state-dump".to_string(), PathBuf::from(p))));
+    outputs.extend(a.unseeded_log.iter().map(|p| ("--unseeded-log".to_string(), PathBuf::from(p))));
+    crate::refuse_existing(&outputs.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>());
+    let clashes = output_clashes(&outputs);
+    if !clashes.is_empty() {
+        for c in &clashes {
+            eprintln!("REFUSE {c}");
+        }
+        eprintln!("REFUSE {} output path problem(s); exit 2 before any seeding or stepping; nothing created", clashes.len());
+        std::process::exit(2);
+    }
     crate::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    // The seed is read and checked before any file is created: a missing or unreadable seed, a
+    // bad seed file or a failed seed check (SA09 among them) exits 2 with nothing created. Its
+    // lines go to the log once the log is open.
+    let refuse_seed = |why: String| -> ! {
+        eprintln!("REFUSE {why} (exit 2 before any stepping; nothing created)");
+        std::process::exit(2)
+    };
+    let seed = crate::try_load_seed(&a.seed).unwrap_or_else(|e| refuse_seed(e));
+    let (storage, _) = crate::try_seed_storage(&seed).unwrap_or_else(|e| refuse_seed(e));
+    let parent = crate::try_unhex(&seed.hash)
+        .ok()
+        .filter(|h| h.len() == 32)
+        .map(|h| H256::from_slice(&h))
+        .unwrap_or_else(|| refuse_seed(format!("seed hash {} is not 32 bytes of hex", seed.hash)));
+    if u32::try_from(seed.block).ok().and_then(|b| b.checked_add(a.blocks)).is_none() {
+        refuse_seed(format!("seed block {} plus --blocks {} is past the last u32 block number", seed.block, a.blocks));
+    }
     crate::start_log(&log_path, log::LevelFilter::Warn, false);
 
-    let seed = crate::load_seed(&a.seed);
     let decls_bytes = fs::read(&a.decls).unwrap_or_else(|e| refuse_run(&log_path, &format!("decls file: {e}")));
     let decls = String::from_utf8(decls_bytes.clone()).unwrap_or_else(|_| refuse_run(&log_path, "decls file is not UTF-8"));
     let bin_sha = fs::read("/proc/self/exe").map(|b| crate::sha12(&b)).unwrap_or_else(|_| "unknown".into());
     let shas = [seed.sha12.clone(), crate::sha12(&decls_bytes), bin_sha];
-    let (storage, _) = crate::seed_storage(&seed);
     let mut ext = crate::build_flat(&storage);
     let netuids: Vec<u16> = seed.netuids.clone();
     let non_root: Vec<u16> = netuids.iter().copied().filter(|n| *n != 0).collect();
@@ -1272,7 +1364,7 @@ pub fn cmd_simulate(argv: &[String]) {
         non_root,
         trace: &trace,
         rl: rlog.as_ref(),
-        parent: H256::from_slice(&crate::unhex(&seed.hash)),
+        parent,
         server_bucket: BTreeMap::new(),
         root_bucket: BTreeMap::new(),
         inflow_s: BTreeMap::new(),
@@ -1369,7 +1461,8 @@ impl Run<'_> {
         )
     }
 
-    /// The run-level checks, the logs and the final file.
+    /// The run-level checks (an upto file lists them as pending: checks_pending), the logs and
+    /// the final file.
     fn finish(mut self, ext: &mut sp_io::TestExternalities, final_path: &Path, loop_s: f64) {
         let names = ["PendingValidatorEmission", "PendingServerEmission", "PendingRootAlphaDivs"];
         for (i, name) in names.iter().enumerate() {
@@ -1662,13 +1755,136 @@ mod tests {
         assert_eq!(pre_drain(&recycle((1000, 900)), ISSUANCE, 8), None);
     }
 
+    /// A seed problem is an error naming it, not a panic, so the simulate mode can refuse it
+    /// before it creates any file (tests/simulate_refusals.rs runs the binary on such seeds).
     #[test]
-    fn version_line_matches_the_upgrade_marker_check() {
-        let v: Value = serde_json::from_str(&crate::version_line()).unwrap();
-        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["impl_version", "spec_name", "spec_version", "transaction_version"]);
-        assert_eq!(v["spec_version"].as_u64(), Some(u64::from(crate::upgrade_marker_spec())));
-        assert_eq!(v["spec_version"].as_u64(), Some(u64::from(node_subtensor_runtime::VERSION.spec_version)));
-        assert_eq!(v["spec_name"].as_str(), Some(&*node_subtensor_runtime::VERSION.spec_name));
+    fn seed_problems_are_errors() {
+        let e = crate::try_load_seed("no-such-dir/seed.json").err().expect("a missing seed is an error");
+        assert!(e.contains("seed file no-such-dir/seed.json"), "{e}");
+        let want = crate::upgrade_marker_spec();
+        let lru = |spec: u32| crate::tohex(&[Compact(spec).encode(), String::from("node-subtensor").encode()].concat());
+        let lru_key_hex = crate::tohex(&crate::prefix("System", "LastRuntimeUpgrade"));
+        let lru_key = lru_key_hex.as_str();
+        let seed =|pairs: &[(&str, Value)], spec: u32| crate::Seed {
+            block: 100,
+            hash: format!("0x{}", "11".repeat(32)),
+            parent: format!("0x{}", "22".repeat(32)),
+            spec: u64::from(spec),
+            netuids: vec![0],
+            kv: pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+            sha12: "000000000000".into(),
+            dir: PathBuf::from("."),
+        };
+        let check = |pairs: &[(&str, Value)], spec: u32| crate::try_seed_storage(&seed(pairs, spec)).map(|(s, st)| (s.top.len(), st.lru_spec));
+        // A good seed: its keys plus the harness's Aura write.
+        assert_eq!(check(&[(lru_key, json!(lru(want))), ("0xab", Value::Null)], want), Ok((2, want)));
+        let err = |pairs: &[(&str, Value)], spec: u32| check(pairs, spec).expect_err("a seed problem");
+        assert!(err(&[("0xab", Value::Null)], want).contains("System.LastRuntimeUpgrade is not in the seed"));
+        assert!(err(&[(lru_key, json!(lru(want - 1)))], want).contains("SA09 check failed"));
+        assert!(err(&[(lru_key, json!(lru(want)))], want - 1).contains("SA09 check failed"));
+        assert!(err(&[(lru_key, json!(format!("{}00", lru(want))))], want).contains("SA09 check failed"));
+        assert!(err(&[(lru_key, json!(lru(want))), ("0xzz", Value::Null)], want).contains("seed kv key 0xzz is not hex"));
+        assert!(err(&[(lru_key, json!(lru(want))), ("0xab", json!("0xq1"))], want).contains("seed kv value of key 0xab is not hex"));
+        assert!(err(&[(lru_key, json!(lru(want))), ("0xab", json!(7))], want).contains("kv value not hex or null"));
+        let aura_hex = crate::tohex(&crate::prefix("Aura", "Authorities"));
+        assert!(err(&[(lru_key, json!(lru(want))), (aura_hex.as_str(), json!("0x00"))], want).contains("Aura Authorities unexpectedly in the seed"));
+    }
+
+    #[test]
+    fn upto_files_name_the_run_checks_still_pending() {
+        assert_eq!(checks_pending(false, true), ["drains_vs_epochs", "bucket_conservation"]);
+        assert_eq!(checks_pending(false, false), ["drains_vs_epochs"]);
+        assert!(checks_pending(true, true).is_empty());
+        assert!(checks_pending(true, false).is_empty());
+    }
+
+    #[test]
+    fn queued_work_is_unknown_when_a_queue_was_not_read() {
+        let q = |v: &[Value]| queued_work(&v.iter().collect::<Vec<_>>());
+        assert_eq!(q(&[json!(0), json!(0), json!(0)]), json!(false));
+        assert_eq!(q(&[json!(0), json!(2), json!("not read")]), json!(true));
+        assert_eq!(q(&[json!(0), json!("not read"), json!(0)]), json!("unknown"));
+        assert_eq!(q(&[json!(0), json!("undecodable")]), json!("unknown"));
+        // The golden-2 merged seed's queues at B: three of five not read.
+        assert_eq!(q(&[json!("not read"), json!("not read"), json!(0), json!("not read"), json!(0)]), json!("unknown"));
+    }
+
+    /// Each output is a file of its own: --state-dump and --unseeded-log may not name another
+    /// output (however spelled) or each other, nor a directory that does not exist.
+    #[test]
+    fn an_output_path_is_used_once() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let o = |v: &[(&str, PathBuf)]| output_clashes(&v.iter().map(|(w, p)| (w.to_string(), p.clone())).collect::<Vec<_>>());
+        let fin = src.join("sim-x.json");
+        let base = [
+            ("the final file", fin.clone()),
+            ("the final file's temporary name", tmp_of(&fin)),
+            ("the upto-5 file", src.join("sim-x.upto-5.json")),
+        ];
+        assert!(o(&base).is_empty());
+        let with = |extra: &[(&str, PathBuf)]| o(&[&base[..], extra].concat());
+        let e = with(&[("--state-dump", fin.clone())]);
+        assert_eq!(e, [format!("--state-dump and the final file are the same file: {}", fin.display())]);
+        // The same file spelled another way.
+        let e = with(&[("--state-dump", src.join("../src/./sim-x.upto-5.json"))]);
+        assert!(e.len() == 1 && e[0].starts_with("--state-dump and the upto-5 file are the same file"), "{e:?}");
+        let e = with(&[("--unseeded-log", tmp_of(&fin))]);
+        assert!(e.len() == 1 && e[0].starts_with("--unseeded-log and the final file's temporary name are the same file"), "{e:?}");
+        let e = with(&[("--state-dump", src.join("s.txt")), ("--unseeded-log", src.join("s.txt"))]);
+        assert!(e.len() == 1 && e[0].starts_with("--unseeded-log and --state-dump are the same file"), "{e:?}");
+        let e = with(&[("--state-dump", src.join("no-such-dir/s.txt"))]);
+        assert!(e.len() == 1 && e[0].ends_with("its directory does not exist"), "{e:?}");
+        assert!(with(&[("--state-dump", src.join("s.txt")), ("--unseeded-log", src.join("u.txt"))]).is_empty());
+    }
+
+    /// The spec_version declared in the runtime source this binary is built from. Cargo's own
+    /// metadata (offline, from Cargo.lock) names the node-subtensor-runtime package's manifest;
+    /// the number is read from that package's src/lib.rs (runtime/src/lib.rs in the subtensor
+    /// tree) as tools/bump.sh's step e reads it: the first line of the form
+    /// `spec_version: N,`, underscores dropped.
+    fn pinned_source_spec_version() -> u32 {
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let out = std::process::Command::new(env!("CARGO"))
+            .args(["metadata", "--offline", "--locked", "--format-version", "1", "--manifest-path", manifest])
+            .output()
+            .expect("run cargo metadata");
+        assert!(out.status.success(), "cargo metadata failed: {}", String::from_utf8_lossy(&out.stderr));
+        let meta: Value = serde_json::from_slice(&out.stdout).expect("cargo metadata output is JSON");
+        let runtime: Vec<&Value> = meta["packages"]
+            .as_array()
+            .expect("cargo metadata lists packages")
+            .iter()
+            .filter(|p| p["name"] == "node-subtensor-runtime")
+            .collect();
+        assert_eq!(runtime.len(), 1, "one node-subtensor-runtime package in the lock");
+        let dir = Path::new(runtime[0]["manifest_path"].as_str().expect("manifest_path")).parent().expect("package dir").to_path_buf();
+        let lib = dir.join("src/lib.rs");
+        let text = fs::read_to_string(&lib).unwrap_or_else(|e| panic!("{}: {e}", lib.display()));
+        let number = text.lines().find_map(|l| {
+            let rest = l.trim_start().strip_prefix("spec_version:")?.trim_start();
+            let n = rest.find(|c: char| !(c.is_ascii_digit() || c == '_')).unwrap_or(rest.len());
+            rest[n..].starts_with(',').then(|| rest[..n].replace('_', ""))
+        });
+        let number = number.unwrap_or_else(|| panic!("no `spec_version: N,` line in {}", lib.display()));
+        number.parse().unwrap_or_else(|e| panic!("spec_version {number:?} in {}: {e}", lib.display()))
+    }
+
+    /// The version line: one JSON line with these four keys, and its spec_version the one the
+    /// pinned runtime source declares, a value found apart from the compiled VERSION. The
+    /// upgrade-marker check wants the same number. A runtime bump moves Cargo.lock and so the
+    /// source this reads, so a bump needs no edit here.
+    #[test]
+    fn version_line_is_the_pinned_runtime_source() {
+        let line = crate::version_line();
+        assert!(!line.contains('\n'), "{line}");
+        let v: Value = serde_json::from_str(&line).expect("the version line is JSON");
+        let mut keys: Vec<&str> = v.as_object().expect("a JSON object").keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["impl_version", "spec_name", "spec_version", "transaction_version"], "{line}");
+        assert_eq!(v["spec_name"], "node-subtensor", "{line}");
+        assert!(v["impl_version"].is_u64() && v["transaction_version"].is_u64(), "{line}");
+        let want = pinned_source_spec_version();
+        assert_eq!(v["spec_version"].as_u64(), Some(u64::from(want)), "{line}");
+        assert_eq!(crate::upgrade_marker_spec(), want);
     }
 }

@@ -532,7 +532,7 @@
     "sim": {
       "type": "object",
       "minProperties": 1,
-      "description": "The newest simulation result, keyed by sell scenario: none (no claims, no miner sales), root, root_miner. This program runs none.",
+      "description": "The carried simulation result, keyed by sell scenario: none (no claims, no miner sales), root, root_miner. This program runs none. A complete result (a run that exited 0 with its final file) stays carried until the next complete result replaces it. Only while none is held (a fresh start) is a running simulation's newest checkpoint carried, its unreached horizons null with the reason not reached yet; if that run ends without a final file, what was carried before it is put back, or, when that was nothing, every cell is null with a reason that the run's end checks did not pass.",
       "properties": {
         "none": {
           "$ref": "#/$defs/horizons"
@@ -868,6 +868,13 @@
             "type": "integer"
           },
           "description": "The horizons the carried simulation has reached."
+        },
+        "native_run_checks_pending": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Present only while a running simulation's checkpoint is carried and the checkpoint names them (meta.run_checks_pending of simulate): the end-of-run checks that run has not passed yet (for example drains_vs_epochs, bucket_conservation). A checkpoint is carried only while no complete result is held; if the run then fails, what was carried before it is put back."
         },
         "native_binary_sha12": {
           "type": "string",

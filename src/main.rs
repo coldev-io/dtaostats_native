@@ -164,7 +164,12 @@ static LOGGER: FileLog = FileLog {
 };
 
 fn start_log(path: &Path, level: log::LevelFilter, echo: bool) {
-    *LOGGER.file.lock().unwrap() = Some(std::io::BufWriter::new(open_new(path)));
+    let mut f = std::io::BufWriter::new(open_new(path));
+    let early: Vec<String> = std::mem::take(&mut *SAID_EARLY.lock().unwrap());
+    for line in early {
+        let _ = writeln!(f, "DEBUG harness {line}");
+    }
+    *LOGGER.file.lock().unwrap() = Some(f);
     LOGGER.echo.store(echo, Ordering::Relaxed);
     log::set_logger(&LOGGER).expect("logger");
     log::set_max_level(level);
@@ -182,11 +187,18 @@ fn log_marker(text: &str) {
 /// instead of stdout.
 static QUIET: AtomicBool = AtomicBool::new(false);
 
+/// The lines said while QUIET is set and before the log file is open (the simulate mode reads
+/// and checks its seed before it creates any file); start_log writes them first.
+static SAID_EARLY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 fn say(line: String) {
     if QUIET.load(Ordering::Relaxed) {
         if let Ok(mut g) = LOGGER.file.lock() {
-            if let Some(f) = g.as_mut() {
-                let _ = writeln!(f, "DEBUG harness {line}");
+            match g.as_mut() {
+                Some(f) => {
+                    let _ = writeln!(f, "DEBUG harness {line}");
+                }
+                None => SAID_EARLY.lock().unwrap().push(line),
             }
         }
     } else {
@@ -219,6 +231,10 @@ fn log_counts() -> (u64, u64) {
 
 fn unhex(s: &str) -> Vec<u8> {
     hex::decode(s.strip_prefix("0x").unwrap_or(s)).expect("hex string")
+}
+
+fn try_unhex(s: &str) -> Result<Vec<u8>, String> {
+    hex::decode(s.strip_prefix("0x").unwrap_or(s)).map_err(|e| format!("not hex ({e})"))
 }
 
 fn tohex(b: &[u8]) -> String {
@@ -301,27 +317,38 @@ struct Seed {
 }
 
 fn load_seed(path: &str) -> Seed {
-    let bytes = fs::read(path).expect("seed file");
+    try_load_seed(path).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Read a seed file and its fields. A missing or unreadable file, bad JSON, a status other than
+/// OK or a missing field is an error naming it (the simulate mode refuses with exit 2; the other
+/// modes panic through load_seed).
+fn try_load_seed(path: &str) -> Result<Seed, String> {
+    let bytes = fs::read(path).map_err(|e| format!("seed file {path}: {e}"))?;
     let sha = sha12(&bytes);
     say(format!("SEED file={path} bytes={} sha12={sha}", bytes.len()));
-    let seed: Value = serde_json::from_slice(&bytes).expect("seed json");
-    assert_eq!(seed["status"].as_str(), Some("OK"), "seed status");
+    let seed: Value = serde_json::from_slice(&bytes).map_err(|e| format!("seed file {path} is not JSON: {e}"))?;
+    if seed["status"].as_str() != Some("OK") {
+        return Err(format!("seed status is {}, not \"OK\"", seed["status"]));
+    }
     let netuids = seed["netuids"]
         .as_array()
-        .expect("netuids")
+        .ok_or("seed netuids is not a list")?
         .iter()
-        .map(|v| u16::try_from(v.as_u64().expect("netuid")).expect("u16 netuid"))
-        .collect();
-    Seed {
-        block: seed["block"].as_u64().expect("block"),
-        hash: seed["hash"].as_str().expect("hash").to_string(),
-        parent: seed["parent"].as_str().expect("parent").to_string(),
-        spec: seed["spec_version"].as_u64().expect("spec_version"),
+        .map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok()).ok_or_else(|| format!("seed netuid {v} is not a u16")))
+        .collect::<Result<Vec<u16>, String>>()?;
+    let number = |k: &str| seed[k].as_u64().ok_or_else(|| format!("seed {k} is not a number"));
+    let text = |k: &str| seed[k].as_str().map(str::to_string).ok_or_else(|| format!("seed {k} is not a string"));
+    Ok(Seed {
+        block: number("block")?,
+        hash: text("hash")?,
+        parent: text("parent")?,
+        spec: number("spec_version")?,
         netuids,
-        kv: seed["kv"].as_object().expect("kv").clone(),
+        kv: seed["kv"].as_object().ok_or("seed kv is not an object")?.clone(),
         sha12: sha,
         dir: Path::new(path).parent().unwrap_or(Path::new(".")).to_path_buf(),
-    }
+    })
 }
 
 struct SeedStats {
@@ -352,16 +379,23 @@ fn build_flat(storage: &Storage) -> TestExternalities {
 
 /// The seed storage map that build_ext hands to TestExternalities::new (checks and prints included).
 fn seed_storage(seed: &Seed) -> (Storage, SeedStats) {
+    try_seed_storage(seed).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// seed_storage with every seed check (each kv key and value, SA09, no Aura authorities in the
+/// seed) as an error naming it instead of a panic.
+fn try_seed_storage(seed: &Seed) -> Result<(Storage, SeedStats), String> {
     let mut storage = Storage::default();
     let (mut present, mut absent) = (0usize, 0usize);
     for (k, v) in &seed.kv {
+        let key = try_unhex(k).map_err(|e| format!("seed kv key {k} is {e}"))?;
         match v {
             Value::Null => absent += 1,
             Value::String(s) => {
-                storage.top.insert(unhex(k), unhex(s));
+                storage.top.insert(key, try_unhex(s).map_err(|e| format!("seed kv value of key {k} is {e}"))?);
                 present += 1;
             }
-            other => panic!("kv value not hex or null: {other}"),
+            other => return Err(format!("kv value not hex or null: {other}")),
         }
     }
     say(format!(
@@ -374,10 +408,10 @@ fn seed_storage(seed: &Seed) -> (Storage, SeedStats) {
     ));
 
     // SA09: the seed's System.LastRuntimeUpgrade, decoded from the raw bytes.
-    let lru_raw = storage.top.get(&prefix("System", "LastRuntimeUpgrade")).expect("System.LastRuntimeUpgrade in seed").clone();
+    let lru_raw = storage.top.get(&prefix("System", "LastRuntimeUpgrade")).ok_or("SA09: System.LastRuntimeUpgrade is not in the seed")?.clone();
     let mut r = &lru_raw[..];
-    let lru_spec = Compact::<u32>::decode(&mut r).expect("spec_version compact").0;
-    let lru_name = String::decode(&mut r).expect("spec_name");
+    let lru_spec = Compact::<u32>::decode(&mut r).map_err(|e| format!("SA09: LastRuntimeUpgrade spec_version does not decode: {e}"))?.0;
+    let lru_name = String::decode(&mut r).map_err(|e| format!("SA09: LastRuntimeUpgrade spec_name does not decode: {e}"))?;
     let runtime_spec = node_subtensor_runtime::VERSION.spec_version;
     let want = upgrade_marker_spec();
     let sa09 = u64::from(lru_spec) == u64::from(want) && seed.spec == u64::from(want) && r.is_empty();
@@ -387,12 +421,20 @@ fn seed_storage(seed: &Seed) -> (Storage, SeedStats) {
         seed.spec,
         if sa09 { "OK" } else { "FAIL" }
     ));
-    assert!(sa09, "SA09 check failed");
+    if !sa09 {
+        return Err(format!(
+            "SA09 check failed: the seed's LastRuntimeUpgrade spec_version {lru_spec} and spec_version {} must both be the compiled runtime's {want}, with no bytes left over ({} left)",
+            seed.spec,
+            r.len()
+        ));
+    }
 
     // Harness write (a): Aura Authorities = [stand-in key], so BlockAuthorFromAura resolves.
     let aura_key = prefix("Aura", "Authorities");
     assert_eq!(aura_key, pallet_aura::Authorities::<Runtime>::hashed_key().to_vec(), "Aura key layout");
-    assert!(!storage.top.contains_key(&aura_key), "Aura Authorities unexpectedly in the seed");
+    if storage.top.contains_key(&aura_key) {
+        return Err("Aura Authorities unexpectedly in the seed".into());
+    }
     let aura_val = vec![AuraId::from(sr25519::Public::from_raw(AURA_KEY))].encode();
     say(format!(
         "HARNESS_WRITE a Aura.Authorities key={} value_len={} value=compact(1)++[7;32] reason=BlockAuthorFromAura needs an authority to name the author",
@@ -404,7 +446,7 @@ fn seed_storage(seed: &Seed) -> (Storage, SeedStats) {
     say(format!(
         "CONSTRUCTOR_SIDE_EFFECT :code = 0 bytes (sp-state-machine testing.rs:97 TestExternalities::new); in_seed={code_in_seed}; not read by the step"
     ));
-    (storage, SeedStats { present, absent, lru_spec, lru_name, runtime_spec })
+    Ok((storage, SeedStats { present, absent, lru_spec, lru_name, runtime_spec }))
 }
 
 /// One counter key: item name, netuid (None for a VALUE), raw storage key.

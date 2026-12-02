@@ -490,6 +490,8 @@ def build_meta(*, info, counters, wall_seconds, version, horizons, sim, carried,
         "stale_reason": None,
         "stale_since": None,
     }
+    if carried and sim.get("run_checks_pending") is not None:  # a checkpoint that names its pending checks
+        values["native_run_checks_pending"] = list(sim["run_checks_pending"])
     values["native_null_reasons"] = null_reasons(values, has_rows, observed_nulls, top_nulls, row_nulls)
     meta = {k: values[k] for k in META_ORDER}
     meta.update((k, values[k]) for k in sorted(values) if k not in meta)

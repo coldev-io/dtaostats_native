@@ -10,20 +10,32 @@ and it writes, at the end, <out_dir>/sim-b<block>.json:
                                                    "price_drop_pct": number or null,
                                                    "reason": text, only when a value is null}}}}}
 Before that, as the run passes each horizon h, it writes a checkpoint <out_dir>/sim-b<block>.upto-<h>.json
-in the same shape with meta.complete false and meta.horizons the horizons reached so far (the
-cells of those only). `simulate` writes each file once, under a temporary name first, then links it
-into place, and writes no checkpoint once a check has failed: a checkpoint present under its own
-name is whole and safe to publish. While the process runs, the loop carries the newest of these
-files present (the final one, else the checkpoint of the highest horizon), read whole with its
+in the same shape with meta.complete false, meta.horizons the horizons reached so far (the cells
+of those only) and, from newer builds, meta.run_checks_pending (the end-of-run checks not run yet).
+`simulate` writes each file once, under a temporary name first, then links it into place, and
+writes no checkpoint once a check has failed: a checkpoint present under its own name is whole.
+It is not yet checked: the run's end checks (drains against epochs, bucket conservation) come
+after the last checkpoint, and a run that fails them exits non-zero with no final file.
+
+A complete result is the final file of a run that exited 0 (or the one saved in
+OUT_DIR/sim/latest.json). Once one is held it stays carried until the next complete result
+replaces it: the checkpoints of later runs are not read. Only while no complete result is held (a
+cold start, or nothing carried from latest.json) does the loop carry the running process's newest
+file present (the final one, else the checkpoint of the highest horizon), read whole with its
 signature (modification time, size and inode, of the open file once read), never a temporary name;
-a horizon the carried file has not reached gets both values null with the reason "not reached
-yet", and meta.native_horizons_reached lists the reached ones. So each horizon is published at the
-first block after the run passes it, long before the whole run ends. A final file may also be
-rewritten in place as horizons are reached (with those reasons and meta.horizons_reached); each
-change is carried. When the process exits 0, its final file is carried. The carried result is saved
-as OUT_DIR/sim/latest.json and loaded again at start, so a restart keeps publishing it. A failed run
-logs one WARN line with its exit code and the end of
-its error output; the block files never wait for a simulation.
+a horizon it has not reached gets both values null with the reason "not reached yet",
+meta.native_horizons_reached lists the reached ones, and meta.native_run_checks_pending repeats the
+checkpoint's meta.run_checks_pending when it has one. So a fresh start fills in horizon by horizon,
+and a later run never blanks a horizon. A final file may also be rewritten in place as horizons are
+reached (with those reasons and meta.horizons_reached); each change is carried the same way. A
+carried result's meta.sim_block must be the run's block. Only a complete result is saved to
+latest.json (loaded again at start, so a restart keeps publishing it); a checkpoint never is.
+When a run whose checkpoint was carried ends without a usable final file (a non-zero exit, no
+file, the time limit), what was carried before the run started is put back; when that was nothing,
+every cell is null with a reason that the run's end checks did not pass. A failed run logs one WARN
+line with its exit code, the end of its error output and what it put back; the block files never
+wait for a simulation. When a run ends by itself, whatever is left of its process group gets
+SIGKILL.
 A run still going after SIM_MAX_SECONDS is stopped (its whole process group) and counts as failed.
 After a failed run (an exit code not 0, an unusable result, a start that failed, the time limit)
 the next start waits FIRST_RETRY_SECONDS, doubled after each further failure up to
@@ -42,6 +54,9 @@ import time
 SCENARIOS = ("none", "root", "root_miner")
 LATEST = "latest.json"
 NOT_REACHED = "not reached yet"
+# Every cell, when a run whose checkpoints were carried at a cold start ends without passing its end checks.
+NOT_CHECKED = ("the simulation from block {block} ended without a final result that passed its end checks "
+               "({why}); the horizons it had reached are withdrawn")
 FIRST_RETRY_SECONDS = 60.0  # the wait before the next start after a failed run; doubles per failure
 MAX_RETRY_SECONDS = 3600.0
 STOP_GRACE_SECONDS = 5  # between SIGTERM and SIGKILL when a run is stopped
@@ -76,31 +91,47 @@ def _wait_group(proc, end):
         time.sleep(0.05)
 
 
+def _kill_group(proc):
+    """SIGKILL to whatever is left of the process group proc led (its own session: group id = pid)."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass  # the group is empty
+
+
 def _number_or_null(x):
     return x is None or (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x))
 
 
-def parse_result(doc, horizons):
+def parse_result(doc, horizons, block=None):
     """{"sim_block": B, "subnets": {...}, "horizons_reached": [...]} keeping the configured horizons
-    only; BadResult if the result does not hold every configured horizon in the agreed shape. A
-    checkpoint (meta.complete false) holds only the horizons its meta.horizons lists, each a
-    configured one: those are the reached ones, and every other configured horizon is filled in with
-    both values null and the reason "not reached yet"."""
+    only; BadResult if the result does not hold every configured horizon in the agreed shape, or (with
+    `block`) if its meta.sim_block is not that block. A checkpoint (meta.complete false) holds only
+    the horizons its meta.horizons lists, each a configured one: those are the reached ones (meta.horizons
+    wins over any meta.horizons_reached), and every other configured horizon is filled in with both
+    values null and the reason "not reached yet". A checkpoint's meta.run_checks_pending, when it has
+    one (a list of names), is kept as "run_checks_pending"."""
     if not isinstance(doc, dict) or not isinstance(doc.get("meta"), dict):
         raise BadResult("no meta object")
     b = doc["meta"].get("sim_block")
     if not isinstance(b, int) or isinstance(b, bool) or b < 0:
         raise BadResult("meta.sim_block is not a block number")
+    if block is not None and b != block:
+        raise BadResult(f"meta.sim_block is {b}, not the run's block {block}")
     subnets = doc.get("subnets")
     if not isinstance(subnets, dict):
         raise BadResult("no subnets object")
-    upto = None  # the horizons a checkpoint holds
+    upto = pending = None  # the horizons a checkpoint holds; the end checks it says are not run yet
     if doc["meta"].get("complete") is False:
         hs = doc["meta"].get("horizons")
         if not (isinstance(hs, list) and hs
                 and all(isinstance(h, int) and not isinstance(h, bool) and h in horizons for h in hs)):
             raise BadResult("a checkpoint's meta.horizons is not a list of configured horizons")
         upto = set(hs)
+        pending = doc["meta"].get("run_checks_pending")
+        if pending is not None and not (isinstance(pending, list)
+                                        and all(isinstance(x, str) and x for x in pending)):
+            raise BadResult("a checkpoint's meta.run_checks_pending is not a list of names")
     out = {}
     for netuid, per in subnets.items():
         if not netuid.isdigit() or not isinstance(per, dict):
@@ -134,7 +165,10 @@ def parse_result(doc, horizons):
         reached = [h for h in horizons
                    if not any(obj.get("reason") == NOT_REACHED for per in out.values()
                               for by_h in per.values() for hh, obj in by_h.items() if hh == str(h))]
-    return {"sim_block": b, "subnets": out, "horizons_reached": sorted(reached)}
+    sim = {"sim_block": b, "subnets": out, "horizons_reached": sorted(reached)}
+    if upto is not None and pending is not None:
+        sim["run_checks_pending"] = list(pending)
+    return sim
 
 
 class SimRunner:
@@ -145,7 +179,7 @@ class SimRunner:
         self.log, self.clock = log, clock
         self.max_seconds = cfg.sim_max_seconds
         self.proc = self.run = None
-        self.current = None  # the newest finished simulation
+        self.current = None  # the carried result: complete (current["complete"]) or a running process's
         self.failures = 0  # failed runs since the last finished one
         self.retry_at = None  # clock time before which no run starts (after a failure)
 
@@ -186,6 +220,7 @@ class SimRunner:
                                 "subnets": saved.get("subnets")}, self.horizons)
             sim["sim_s"] = float(saved["sim_s"])
             sim["label"] = str(saved.get("label"))
+            sim["complete"] = True  # only a complete result is saved
         except (OSError, ValueError, KeyError, TypeError, BadResult) as e:
             self.log.warning("the saved simulation %s is not used: %s", path, e)
             return None
@@ -226,7 +261,8 @@ class SimRunner:
             err.close()
         run = {"dir": run_dir, "label": label, "block": block, "t0": self.clock(), "t1": None, "out": out_dir,
                "result": os.path.join(out_dir, f"sim-{label}.json"), "seen": None,
-               "upto": [os.path.join(out_dir, f"sim-{label}.upto-{h}.json") for h in sorted(self.horizons, reverse=True)]}
+               "upto": [os.path.join(out_dir, f"sim-{label}.upto-{h}.json") for h in sorted(self.horizons, reverse=True)],
+               "before": self.current, "carried": False}  # what to put back if a carried checkpoint fails
 
         def wait():
             proc.wait()
@@ -246,28 +282,34 @@ class SimRunner:
             seconds = self.clock() - self.run["t0"]
             if seconds <= self.max_seconds:
                 return self._partial()
-            block = self.run["block"]
+            run = self.run
             self.stop()
+            put_back = self._withdraw(run, f"stopped after {seconds:.0f} s", seconds)
             self.log.warning("the simulation from block %d was stopped after %.0f s (SIM_MAX_SECONDS=%d); "
-                             "the next start in %g s", block, seconds, self.max_seconds, self._failed())
+                             "%sthe next start in %g s", run["block"], seconds, self.max_seconds, put_back,
+                             self._failed())
             return "failed"
         proc, run = self.proc, self.run
         self.proc = self.run = None
+        _kill_group(proc)  # the run ended by itself: nothing it started outlives it
         seconds = run["t1"] - run["t0"]
         try:
             if proc.returncode != 0:
+                put_back = self._withdraw(run, f"exit {proc.returncode}", seconds)
                 self.log.warning("the simulation from block %d failed: exit %d; error output ends: %s; "
-                                 "the next start in %g s", run["block"], proc.returncode, self._tail(run),
-                                 self._failed())
+                                 "%sthe next start in %g s", run["block"], proc.returncode, self._tail(run),
+                                 put_back, self._failed())
                 return "failed"
             try:
-                sim = parse_result(_strict_json(run["result"]), self.horizons)
+                sim = parse_result(_strict_json(run["result"]), self.horizons, run["block"])
             except (OSError, ValueError, BadResult) as e:
+                put_back = self._withdraw(run, "exit 0 with no usable final file", seconds)
                 self.log.warning("the simulation from block %d exited 0 but its result is not used: %s; "
-                                 "the next start in %g s", run["block"], e, self._failed())
+                                 "%sthe next start in %g s", run["block"], e, put_back, self._failed())
                 return "failed"
             sim["sim_s"] = round(seconds, 3)
             sim["label"] = run["label"]
+            sim["complete"] = True
             self._save(sim)
             self.current = sim
             self.failures, self.retry_at = 0, None
@@ -276,6 +318,26 @@ class SimRunner:
             return "finished"
         finally:
             shutil.rmtree(run["dir"], ignore_errors=True)
+
+    def _withdraw(self, run, why, seconds):
+        """A run ended without a usable final file: if a result of its own is carried (a checkpoint,
+        or a final file read while it ran), put back what was carried before it started, or, when that
+        was nothing, the same subnets with every cell null and the reason NOT_CHECKED. The text for
+        the WARN line ("" when nothing of the run was carried)."""
+        if not run.get("carried") or self.current is None or self.current.get("complete"):
+            return ""
+        before = run.get("before")
+        if before is not None:
+            self.current = before
+            return (f"its carried result is withdrawn and the simulation from block {before['sim_block']} "
+                    "is carried again; ")
+        cell = {"alpha_yield_pct": None, "price_drop_pct": None,
+                "reason": NOT_CHECKED.format(block=run["block"], why=why)}
+        self.current = {"sim_block": run["block"], "horizons_reached": [], "sim_s": round(seconds, 3),
+                        "label": run["label"], "complete": False,
+                        "subnets": {n: {s: {str(h): dict(cell) for h in self.horizons} for s in per}
+                                    for n, per in self.current["subnets"].items()}}
+        return "its carried result is withdrawn: every horizon is null until a run passes its end checks; "
 
     def _newest(self, run):
         """(path, stat) of the newest result file of the running process: its final file, else the
@@ -289,12 +351,15 @@ class SimRunner:
         return None, None
 
     def _partial(self):
-        """Carry the running process's newest result file (_newest) when it changed since it was last
-        read and it parses. The file's bytes are read first and their signature (path, modification
-        time, size and inode, of the open file once read) is kept, parsed or not: a file being written
-        is read again as soon as it changes, a new checkpoint is read as soon as it lands, and a file
-        read whole is not parsed twice."""
+        """While no complete result is held: carry the running process's newest result file (_newest)
+        when it changed since it was last read and it parses (with the run's sim_block). The file's
+        bytes are read first and their signature (path, modification time, size and inode, of the
+        open file once read) is kept, parsed or not: a file being written is read again as soon as it
+        changes, a new checkpoint is read as soon as it lands, and a file read whole is not parsed
+        twice. What is carried here is not complete and is not saved."""
         run = self.run
+        if self.current is not None and self.current.get("complete"):
+            return None  # a complete result stays carried until the next complete result
         path, st = self._newest(run)
         if path is None or (path, st.st_mtime_ns, st.st_size, st.st_ino) == run["seen"]:
             return None
@@ -306,14 +371,15 @@ class SimRunner:
             return None
         run["seen"] = (path, after.st_mtime_ns, len(data), after.st_ino)
         try:
-            sim = parse_result(_strict_bytes(data), self.horizons)
+            sim = parse_result(_strict_bytes(data), self.horizons, run["block"])
         except (ValueError, BadResult) as e:
             self.log.debug("the running simulation's result is not used yet: %s", e)
             return None
         sim["sim_s"] = round(self.clock() - run["t0"], 3)
         sim["label"] = run["label"]
-        self._save(sim)
+        sim["complete"] = False
         self.current = sim
+        run["carried"] = True
         return "updated"
 
     def stop(self):
