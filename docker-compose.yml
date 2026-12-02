@@ -15,13 +15,25 @@ services:
     # Nothing listens here, so no port is published.
     network_mode: host
     environment:
-      # Passed in only when set in the shell; otherwise the loop's own defaults apply. The default
-      # node address is set in one place only, tools/loop/config.py.
+      # Every setting of tools/loop/config.py, in its order there, passed in only when set in the
+      # shell; otherwise the loop's own default applies. config.py holds every default in one place,
+      # the node address included. OUT_DIR and BIN are paths inside the image (the Dockerfile sets them).
+      # (The deploy values chosen for these settings come later from another branch; they go here.)
       NODE_URL:
       REQUEST_SPACING:
       RETENTION_BLOCKS:
       HORIZONS:
+      OUT_DIR:
+      BIN:
+      SIM_CMD:
+      SIM_MAX_SECONDS:
       POLL_SECONDS:
+      MAX_CALLS_PER_BLOCK:
+      CATCHUP_MAX_BLOCKS:
+      BATCH_REQUESTS:
+      LOG_LEVEL:
+      MAX_BLOCKS:
+      MAX_CALLS:
     volumes:
       - data:/data
     read_only: true  # the loop writes only to the /data volume, and to /tmp in memory
