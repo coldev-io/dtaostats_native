@@ -15,7 +15,7 @@ use sp_runtime::{
     traits::{Dispatchable, Header as _},
 };
 use sp_state_machine::{Backend, TestExternalities};
-use subtensor_runtime_common::{AccountId, NetUid};
+use subtensor_runtime_common::{AccountId, NetUid, NetUidStorageIndex};
 
 use crate::{
     flat::{self, FlatExt, State},
@@ -121,6 +121,24 @@ fn simulation_runs_all_scenarios() {
     let f = &forecast.subnets[&u16::from(netuid)];
     assert!(f.price_drop_d[0].is_some());
     assert!(f.net_yield_4w.is_none(), "no 4-week values from a 1-day run");
+}
+
+#[test]
+fn active_neurons_keep_setting_weights() {
+    let (mut ext, _, netuid) = small_chain();
+    ext.execute_with(|| {
+        let index = NetUidStorageIndex::from(netuid);
+        let before = pallet_subtensor::LastUpdate::<Runtime>::get(index);
+        let now = u64::from(frame_system::Pallet::<Runtime>::block_number());
+        let cutoff = u64::from(pallet_subtensor::ActivityCutoff::<Runtime>::get(netuid));
+        assert!(!before.is_empty() && before.iter().all(|u| u + cutoff >= now), "{before:?}");
+        let setters = sim::WeightSetters::new();
+        let later = now + 10 * cutoff;
+        setters.before_block(later);
+        let after = pallet_subtensor::LastUpdate::<Runtime>::get(index);
+        let expected: Vec<u64> = before.iter().map(|u| later - (now - u)).collect();
+        assert_eq!(after, expected);
+    });
 }
 
 /// Storage of the pallets whose state the forecast reads.

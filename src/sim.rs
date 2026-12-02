@@ -10,6 +10,10 @@
 //! * `RootSell`: every root dividend is claimed and sold as soon as it is credited to a
 //!   basket (the assumption of the original page's price-drop columns).
 //! * `RootAndMinersSell`: in addition, miners sell their incentive after each epoch.
+//!
+//! In every scenario the neurons keep their weights and their weight-setting cadence:
+//! empty blocks carry no `set_weights`, and without [`WeightSetters`] every validator
+//! would drop out of consensus after `ActivityCutoff` blocks, changing who earns what.
 
 use std::{collections::BTreeMap, time::Instant};
 
@@ -20,7 +24,7 @@ use node_subtensor_runtime::{
 use pallet_subtensor as st;
 use sp_consensus_aura::{AURA_ENGINE_ID, Slot};
 use sp_runtime::{Digest, DigestItem, traits::Header as _};
-use subtensor_runtime_common::{AccountId, NetUid, TaoBalance};
+use subtensor_runtime_common::{AccountId, NetUid, NetUidStorageIndex, TaoBalance};
 use subtensor_swap_interface::SwapHandler;
 
 use crate::{flat::State, metrics};
@@ -74,6 +78,44 @@ pub fn next_block(parent: &Header) -> Header {
         other => panic!("timestamp inherent rejected at block {}: {other:?}", header.number),
     }
     Executive::finalize_block()
+}
+
+/// Neurons that were active at the start keep setting (the same) weights: their
+/// `LastUpdate` is moved forward so that its age stays what it was at the start, the
+/// state `set_weights` / weight reveals would leave. Inactive neurons stay inactive.
+pub(crate) struct WeightSetters {
+    /// storage index (subnet, mechanism) -> per uid: age of the last update, if active
+    ages: Vec<(NetUidStorageIndex, Vec<Option<u64>>)>,
+}
+
+impl WeightSetters {
+    pub(crate) fn new() -> Self {
+        let now = u64::from(frame_system::Pallet::<Runtime>::block_number());
+        let ages = st::LastUpdate::<Runtime>::iter()
+            .map(|(index, updates)| {
+                let cutoff = u64::from(st::ActivityCutoff::<Runtime>::get(SubtensorModule::get_netuid(index)));
+                let ages = updates
+                    .iter()
+                    .map(|&u| (u.saturating_add(cutoff) >= now).then(|| now.saturating_sub(u)))
+                    .collect();
+                (index, ages)
+            })
+            .collect();
+        Self { ages }
+    }
+
+    /// Before block `n`.
+    pub(crate) fn before_block(&self, n: u64) {
+        for (index, ages) in &self.ages {
+            st::LastUpdate::<Runtime>::mutate(index, |updates| {
+                for (u, age) in updates.iter_mut().zip(ages) {
+                    if let Some(age) = age {
+                        *u = n.saturating_sub(*age);
+                    }
+                }
+            });
+        }
+    }
 }
 
 /// What a nominator of a dividend-earning validator owns: per hotkey, the stake weight
@@ -264,8 +306,8 @@ pub fn simulate(mut ext: impl State, header: &Header, days: u32, scenario: Scena
     });
     let miners_sell = scenario == Scenario::RootAndMinersSell;
     let root_sells = scenario != Scenario::Hold;
-    let (probe, mut sellers, mut root) = ext.execute_with(|| {
-        (StakeProbe::new(&netuids), MinerSellers::new(&netuids), RootSellers::default())
+    let (probe, weights, mut sellers, mut root) = ext.execute_with(|| {
+        (StakeProbe::new(&netuids), WeightSetters::new(), MinerSellers::new(&netuids), RootSellers::default())
     });
     let sample = |probe: &StakeProbe| {
         netuids
@@ -283,6 +325,7 @@ pub fn simulate(mut ext: impl State, header: &Header, days: u32, scenario: Scena
     while done < total {
         parent = ext.execute_with(|| {
             let n = u64::from(parent.number) + 1;
+            weights.before_block(n);
             if miners_sell {
                 sellers.before_block(n);
             }
