@@ -63,6 +63,7 @@ import document  # noqa: E402
 import gamma  # noqa: E402
 import seeder  # noqa: E402
 import simrunner  # noqa: E402
+import terms  # noqa: E402
 import verify  # noqa: E402
 
 VERSION = "0.1.0"
@@ -455,6 +456,7 @@ class Loop:
         document.check_candidate(cand, seed)
         refund_block = document.info_values(info)[0]
         parts, not_started, undefined = document.rows_at_h(seed, refund_block)
+        terms_nulls = terms.fill(parts, os.path.join(tmpdir, f"s3-terms-b{H}.json"))  # the step's emission terms
         top_keys = document.top_at_h(seed, parts, info)
         netuids = sorted(parts)
         nxt, top = document.counter_values(cand["kv"], netuids, "candidate")
@@ -478,7 +480,7 @@ class Loop:
             horizons=self.cfg.horizons, sim=self.sims.current, carried=carried, has_rows=True,
             not_started_list=not_started, step_s=step_s, binary_sha12=self.bin_sha12, seed_sha12=seed_sha12,
             drained=drained, meter_now=meter_now, meter_total=self.meter_total,
-            observed_nulls=document.observed_null_reasons(parts, undefined),
+            observed_nulls={**document.observed_null_reasons(parts, undefined), **terms_nulls},
             top_nulls=document.top_null_reasons(top_keys))
         t_render = self.clock()
         data = document.render(document.build_doc(self.wall(), H, rows, top, meta, top_keys))

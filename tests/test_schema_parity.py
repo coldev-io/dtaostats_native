@@ -23,6 +23,8 @@ import unittest
 from test_loop import (FIX, RAO, SIM_CMD, Harness, check_file, document, fake_node, golden_seed, legacy,
                        needs_bin, seeder, set_env, wait_for)
 
+import terms  # noqa: E402  (tools/loop is on the path through test_loop)
+
 with open(os.path.join(FIX, "p2-keys.json")) as _f:
     PY = json.load(_f)
 
@@ -131,7 +133,8 @@ class Parity(unittest.TestCase):
                 ok = ((len(where) == 1 and (key in reasons["rows"] or key in meta["model_pending"]))
                       or (where[:1] == ("observed",) and len(where) == 2 and key in reasons["observed"]))
                 self.assertTrue(ok, f"{name}.{'.'.join(map(str, where))} is null without a reason")
-        self.assertEqual(sorted(reasons["observed"]), sorted(legacy.OBSERVED_NULL_REASONS))
+        # the step's emission terms fill three of them (tools/loop/terms.py)
+        self.assertEqual(sorted(reasons["observed"]), sorted(set(legacy.OBSERVED_NULL_REASONS) - set(terms.KEYS)))
 
     def test_the_values_equal_the_python_row_code_on_the_same_seed(self):
         doc = output(self)
