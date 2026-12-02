@@ -1,5 +1,5 @@
-//! Output: dtaostats.json / dtaostats.csv (same layout as the Python backend) and
-//! diagnostics.
+//! Output: dtaostats.json / dtaostats.csv (the Python backend's layout: same keys,
+//! order and units) and diagnostics.
 
 use std::{collections::BTreeMap, io::Write, path::Path};
 
@@ -23,6 +23,51 @@ pub struct Meta {
     pub spec_version: u32,
     /// Start block of the forecast still running, if any.
     pub forecast_running_from: Option<u64>,
+}
+
+/// Budget (TAO) of the takeover-simulation columns `TH` .. `underwater`.
+const TAKEOVER_BUDGET: f64 = 3000.0;
+
+/// The modelling choices the chain does not decide, under the Python backend's names
+/// (all are its defaults; this tool has no switches for them).
+fn choices() -> Value {
+    json!({
+        "root_sell": 1.0,
+        "alpha_held": "with-pending",
+        "alpha_burned": "conservation",
+        "yield_base": "dividend-stake",
+        "takeover_tao": TAKEOVER_BUDGET,
+    })
+}
+
+/// The takeover-simulation columns of the original dtaostats.csv for a budget of `th`
+/// TAO on a pool (`alpha_in`, `tao_in`, TAO weight `w`), as the Python backend
+/// reconstructs them: t = TH / tao_in is split into phi = min(5 %, t) and
+/// stakef = t - phi; a = (1 - phi)^(1/w); X1 = a / (a + stakef);
+/// X2 = (1 + stakef) / (a + stakef); adebt = phi * alpha_in;
+/// abought = alpha_in * (1 - (1 - phi)^(1/(1-w))) * (X1 / (1 + stakef))^(1/(2(1-w)));
+/// underwater = abought < adebt. A stylised model of the original page, not chain logic.
+fn takeover_columns(alpha_in: f64, tao_in: f64, w: f64, th: f64) -> [(&'static str, Value); 9] {
+    let t = if tao_in > 0.0 { th / tao_in } else { f64::NAN };
+    let phi = t.min(0.05);
+    let stakef = t - phi;
+    let a = (1.0 - phi).powf(1.0 / w);
+    let x1 = a / (a + stakef);
+    let abought = alpha_in
+        * (1.0 - (1.0 - phi).powf(1.0 / (1.0 - w)))
+        * (x1 / (1.0 + stakef)).powf(1.0 / (2.0 * (1.0 - w)));
+    let adebt = phi * alpha_in;
+    [
+        ("TH", num(th)),
+        ("TH0f", num(t)),
+        ("X1", num(x1)),
+        ("X2", num((1.0 + stakef) / (a + stakef))),
+        ("stakef", num(stakef)),
+        ("phi", num(phi)),
+        ("adebt", num(adebt)),
+        ("abought", num(abought)),
+        ("underwater", json!(abought < adebt)),
+    ]
 }
 
 /// JSON number, or null for NaN/inf (JSON has no representation for those).
@@ -117,6 +162,10 @@ fn subnet_json(n: &Subnet, f: Option<&crate::sim::SubnetForecast>, block: u64) -
     put("takeover_alpha", num(n.takeover_alpha));
     put("takeover_tao", num(n.takeover_tao));
     put("owner", json!(n.owner));
+    // --- takeover-simulation columns of the original CSV ---
+    for (k, v) in takeover_columns(n.alpha_in, n.tao_in, n.weight_tao, TAKEOVER_BUDGET) {
+        put(k, v);
+    }
     o
 }
 
@@ -177,6 +226,7 @@ pub fn dtaostats_json(s: &Snapshot, forecast: Option<&Forecast>, meta: &Meta) ->
                 "28d": forecast.and_then(|f| f.from_block[2]),
             },
             "forecast_running_from_block": meta.forecast_running_from,
+            "choices": choices(),
             "subnets": s.subnets.len(),
             "emission_gate_bar": num(s.emission_gate_bar),
             "root_tao": num(s.root_tao),
@@ -219,7 +269,16 @@ const CSV_COLUMNS: &[(&str, &str, &str)] = &[
     ("net_yield_per_4week%", "net_yield_per_4week", "pct"),
     ("miner_burn", "miner_burn", "pct"),
     ("est_yield_per_4week%", "est_yield_per_4week", "pct"),
+    ("TH", "TH", "num"),
+    ("TH0f", "TH0f", "num"),
     ("w2", "balancer_weight_tao", "num"),
+    ("X1", "X1", "num"),
+    ("X2", "X2", "num"),
+    ("stakef", "stakef", "num"),
+    ("phi", "phi", "num"),
+    ("adebt", "adebt", "num"),
+    ("abought", "abought", "num"),
+    ("underwater", "underwater", "bool"),
     ("trading_price", "trading_price", "num"),
     ("moving_price", "moving_price", "num"),
     ("dereg_rank", "dereg_rank", "int"),

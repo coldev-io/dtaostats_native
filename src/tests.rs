@@ -251,7 +251,7 @@ fn json_has_the_python_backend_layout() {
         price_drop_four_weeks net_yield_per_4week est_yield_per_4week \
         price_drop_four_weeks_no_root_sell net_yield_per_4week_no_root_sell emitting immune \
         immune_days_left dereg_rank dereg_unfavorable owner_lock_refund age_days takeover_possible \
-        takeover_alpha takeover_tao owner";
+        takeover_alpha takeover_tao owner TH TH0f X1 X2 stakef phi adebt abought underwater";
     assert_eq!(keys, expected.split_whitespace().collect::<Vec<_>>());
     let csv = report::dtaostats_csv(&doc);
     let mut lines = csv.lines();
