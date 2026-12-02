@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://coldev.local/dtaostats-native.schema.json",
   "title": "dtaostats.json written by the native replay loop",
-  "description": "The file the native replay loop writes for each finalized block H: the key names of the published dtaostats.json, with only the keys this program writes required. Each row is a started non-root subnet: today's 15 keys first, in today's order, then the groups observed (the pool and the subnet at H), next (the counters of block H+1 from the replay of the runtime) and sim (the newest simulation result, when one is carried), and drain_note on a subnet whose epoch consensus is Null. Cross-key rules that a schema cannot state (every row carries the same sim run or none does; sim horizon keys equal meta.horizons; sim_age_blocks = block - sim_block; every null has a reason) are checked by the tests. The $id is an identifier only and is never fetched.",
+  "description": "The file the native replay loop writes for each finalized block H: the key names of the published dtaostats.json, with only the keys this program writes required. Each row is a started non-root subnet: today's 15 keys first, in today's order, counted as the run's modelling choices say (meta.choices), then the group observed (the pool and the subnet at H, the chain's own numbers), drain_note (the note on a subnet whose epoch consensus is Null, else null), next (the counters of block H+1 from the replay of the runtime) and sim (the newest simulation result, when one is carried). Cross-key rules that a schema cannot state (every row carries the same sim run or none does; sim horizon keys equal meta.horizons; sim_age_blocks = block - sim_block; every null has a reason) are checked by the tests. The $id is an identifier only and is never fetched.",
   "type": "object",
   "required": [
     "time",
@@ -82,6 +82,7 @@
         "yield_4wpct",
         "burnpct",
         "observed",
+        "drain_note",
         "next"
       ],
       "properties": {
@@ -107,15 +108,15 @@
         },
         "alpha_out": {
           "type": "number",
-          "description": "Alpha outside the pool (SubnetAlphaOut)."
+          "description": "Alpha outside the pool. ALPHA_OUT=chain (the default): SubnetAlphaOut. ALPHA_OUT=site: SubnetAlphaOut plus the site's fixed patch, 17,473 alpha on netuids 1 to 64, 4,950 on 65 and 2,003 on 66 (the chain carries its own correction since runtime 446, so the patch counts it twice). observed.alpha_out_rao is the chain's value."
         },
         "alpha_held": {
           "type": "number",
-          "description": "Alpha held: alpha_out - AlphaAssets.AlphaBurned; 0.0 when that is negative."
+          "description": "Alpha held, protocol alpha included. ALPHA_HELD=site (the default): TotalAlphaStaked + SubnetProtocolAlpha, as the site counts it. ALPHA_HELD=unburned: SubnetAlphaOut - AlphaAssets.AlphaBurned (observed.alpha_out_unburned); 0.0 when that is below zero. meta.alpha_held_source names the one used."
         },
         "alpha_burned": {
           "type": "number",
-          "description": "Alpha burned: AlphaAssets.AlphaBurned."
+          "description": "Alpha burned. ALPHA_BURNED=site (the default): the legacy alpha_out less the site's alpha_held (TotalAlphaStaked + SubnetProtocolAlpha). ALPHA_BURNED=counter: AlphaAssets.AlphaBurned (observed.alpha_burned_counter)."
         },
         "alpha_ratio": {
           "type": "number",
@@ -135,7 +136,7 @@
         },
         "root_prop": {
           "type": "number",
-          "description": "Share 0..1: RootProp at H."
+          "description": "Share 0..1: root's proportion for this subnet. ROOT_PROP=site (the default): R w / (R w + alpha_in + alpha_out), R = root's SubnetTAO, w = TaoWeight / (2^64 - 1), with the legacy alpha_out, amounts in TAO and alpha, as the site computes it; 0.0 when that denominator is 0. ROOT_PROP=stored: RootProp at H, U96F32 / 2^32 (observed.root_prop_stored)."
         },
         "yield_4wpct": {
           "type": [
@@ -146,7 +147,7 @@
         },
         "burnpct": {
           "type": "number",
-          "description": "Share: the subnet's miner slot of SubtensorModule.SubnetEmissionWeights (the fifth weight / (2^64 - 1), as the U96F32 fraction the chain applies; the chain's default weights when the item is absent) times MinerBurned."
+          "description": "Share: a miner share times MinerBurned. BURN_PCT=site (the default): 0.41 x MinerBurned, as the site counts it. BURN_PCT=slot: the subnet's miner slot of SubtensorModule.SubnetEmissionWeights (the fifth weight / (2^64 - 1), as the U96F32 fraction the chain applies; the chain's default weights when the item is absent) times MinerBurned (observed.burn_share)."
         },
         "observed": {
           "$ref": "#/$defs/observed"
@@ -158,16 +159,23 @@
           "$ref": "#/$defs/sim"
         },
         "drain_note": {
-          "type": "string",
-          "const": "null consensus: if no UID holds stake, this drain goes to miners, not validators",
-          "description": "Only on a subnet whose SubnetEpochConsensus at H is Null."
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "null consensus: if no UID holds stake, this drain goes to miners, not validators"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "On every row, as the Python program writes it: this text on a subnet whose SubnetEpochConsensus at H is Null, null on the others (the reason in meta.native_null_reasons.rows)."
         }
       },
       "additionalProperties": false
     },
     "observed": {
       "type": "object",
-      "description": "The pool and the subnet at H: the Python program's observed keys, in its order. A key this program does not compute is null, with its reason in meta.native_null_reasons.observed.",
+      "description": "The pool and the subnet at H: the Python program's observed keys, in its order, the chain's own numbers whatever the modelling choices (the four ratios eq_price, low_ratio_pct, liq_ratio_pct and alpha_burned_pct use the legacy inputs, as there). A key this program does not compute is null, with its reason in meta.native_null_reasons.observed. gate and gate_bits are left out of a row where the Python program leaves them out: a subnet outside the emit set or with a zero demand share at H+1, computed from the state at H.",
       "required": [
         "moving_price",
         "registered_at",
@@ -180,12 +188,19 @@
         "chain_buy_tao",
         "tao_emission",
         "emission_share",
-        "gate",
         "etao",
         "eq_price",
         "low_ratio_pct",
         "liq_ratio_pct",
         "alpha_burned_pct",
+        "yield_per_day",
+        "yield_per_week",
+        "yield_per_4week",
+        "yield_per_year",
+        "alpha_out_unburned",
+        "alpha_burned_counter",
+        "root_prop_stored",
+        "burn_share",
         "tao_in_rao",
         "alpha_in_rao",
         "alpha_out_rao",
@@ -202,8 +217,7 @@
         "root_prop_bits",
         "moving_price_bits",
         "balancer_weight_bits",
-        "emission_share_bits",
-        "gate_bits"
+        "emission_share_bits"
       ],
       "properties": {
         "moving_price": {
@@ -261,7 +275,7 @@
             "number",
             "null"
           ],
-          "description": "The gate factor of H+1. Null here, with its reason in meta.native_null_reasons.observed."
+          "description": "The gate factor of H+1. Null here, with its reason in meta.native_null_reasons.observed. Absent on a row the Python program writes without it (no gate factor: outside the emit set or a zero demand share)."
         },
         "etao": {
           "type": [
@@ -296,7 +310,51 @@
             "number",
             "null"
           ],
-          "description": "100 alpha_burned / alpha_out. Null on a row where it is undefined (a zero denominator, alpha_held < 0, or a ratio of an undefined value), with the rows named in meta.native_null_reasons.observed."
+          "description": "100 alpha_burned / alpha_out, with the legacy alpha_burned and alpha_out. Null on a row where it is undefined (a zero denominator, alpha_held < 0, or a ratio of an undefined value), with the rows named in meta.native_null_reasons.observed."
+        },
+        "yield_per_day": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The validator alpha yield of one day (the validator alpha that the block-start hook of H+1 adds to PendingValidatorEmission, over the staked alpha at H). Null here, with its reason in meta.native_null_reasons.observed."
+        },
+        "yield_per_week": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "7 days of yield_per_day. Null here, with its reason in meta.native_null_reasons.observed."
+        },
+        "yield_per_4week": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "28 days of yield_per_day. Null here, with its reason in meta.native_null_reasons.observed."
+        },
+        "yield_per_year": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "365.25 days of yield_per_day. Null here, with its reason in meta.native_null_reasons.observed."
+        },
+        "alpha_out_unburned": {
+          "type": "number",
+          "description": "Alpha: SubnetAlphaOut - AlphaAssets.AlphaBurned at H, two counters the chain never compares, so it can be below zero. The legacy alpha_held when ALPHA_HELD=unburned."
+        },
+        "alpha_burned_counter": {
+          "type": "number",
+          "description": "Alpha: AlphaAssets.AlphaBurned at H. The legacy alpha_burned when ALPHA_BURNED=counter."
+        },
+        "root_prop_stored": {
+          "type": "number",
+          "description": "Share 0..1: RootProp at H as the block-start hook stored it (U96F32 / 2^32). The legacy root_prop when ROOT_PROP=stored."
+        },
+        "burn_share": {
+          "type": "number",
+          "description": "Share: the subnet's own miner slot of SubnetEmissionWeights (as the U96F32 fraction the chain applies) x MinerBurned. The legacy burnpct when BURN_PCT=slot."
         },
         "tao_in_rao": {
           "$ref": "#/$defs/rao",
@@ -319,7 +377,7 @@
               "type": "null"
             }
           ],
-          "description": "SubnetAlphaOut - AlphaAssets.AlphaBurned at H. Null on a row where it is undefined (a zero denominator, alpha_held < 0, or a ratio of an undefined value), with the rows named in meta.native_null_reasons.observed."
+          "description": "The legacy alpha_held in rao (meta.alpha_held_source names its definition). Null when it is below zero, which only ALPHA_HELD=unburned can give, with the rows named in meta.native_null_reasons.observed."
         },
         "alpha_burned_rao": {
           "$ref": "#/$defs/rao",
@@ -396,7 +454,7 @@
               "type": "null"
             }
           ],
-          "description": "The gate factor of H+1, U64F64 bits. Null here, with its reason in meta.native_null_reasons.observed."
+          "description": "The gate factor of H+1, U64F64 bits. Null here, with its reason in meta.native_null_reasons.observed. Absent exactly where gate is."
         }
       },
       "additionalProperties": false
@@ -553,6 +611,7 @@
         "rejected_lots",
         "alpha_held_source",
         "selfcheck",
+        "choices",
         "horizons",
         "sim_block",
         "sim_age_blocks",
@@ -626,11 +685,12 @@
           "description": "Blocks per simulation step; null here."
         },
         "sell_scenario": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "description": "The sell-scenario policy; null here."
+          "type": "object",
+          "const": {
+            "yield_4wpct": "root_miner",
+            "new_default": "none"
+          },
+          "description": "The fixed object the shared schema pins (schema/dtaostats.schema.json), written in the Python program's words for that shape only. This program does not model it: its yield_4wpct is null and its simulation runs the nobody-sells scenario (none) only, whatever ROOT_SELL and MINER_SELL say; meta.model_pending always lists sell_scenario, and yield_4wpct while it is null."
         },
         "oracle": {
           "type": [
@@ -672,10 +732,11 @@
             "enum": [
               "yield_4wpct",
               "root_sell_tao_per_block",
-              "sim"
+              "sim",
+              "sell_scenario"
             ]
           },
-          "description": "Keys that stay null until a simulation gives them; sim when the rows carry no sim group."
+          "description": "What this program does not model yet: the keys that stay null until a simulation gives them (yield_4wpct, root_sell_tao_per_block); sim when the rows carry no sim group; sell_scenario always (meta.sell_scenario is the shared schema's fixed object, not a scenario this program runs)."
         },
         "rejected_lots": {
           "type": [
@@ -689,7 +750,12 @@
             "string",
             "null"
           ],
-          "description": "How alpha_held is computed."
+          "enum": [
+            "TotalAlphaStaked + SubnetProtocolAlpha: the alpha staked on the subnet plus the protocol's alpha, as the site counts it",
+            "SubnetAlphaOut - AlphaAssets.AlphaBurned: the subnet's outstanding alpha less the burned-alpha counter",
+            null
+          ],
+          "description": "How alpha_held is computed, by ALPHA_HELD (site, then unburned), in the Python program's words; null in a file with no rows."
         },
         "selfcheck": {
           "type": [
@@ -697,6 +763,79 @@
             "null"
           ],
           "description": "A runtime self-check; null here."
+        },
+        "choices": {
+          "type": "object",
+          "description": "The modelling choices this run used, the Python program's eight settings, read at start (environment, or a flag that wins), as {name: value} in its order; an unset one is recorded with its default. ALPHA_OUT, ALPHA_HELD, ALPHA_BURNED, ROOT_PROP and BURN_PCT set the legacy keys; YIELD_BASE, ROOT_SELL and MINER_SELL change no key of this file (that program uses them for its CSV yields and its forecast's yield_4wpct, which is null here).",
+          "required": [
+            "ALPHA_OUT",
+            "ALPHA_HELD",
+            "ALPHA_BURNED",
+            "ROOT_PROP",
+            "BURN_PCT",
+            "YIELD_BASE",
+            "ROOT_SELL",
+            "MINER_SELL"
+          ],
+          "properties": {
+            "ALPHA_OUT": {
+              "type": "string",
+              "enum": [
+                "chain",
+                "site"
+              ]
+            },
+            "ALPHA_HELD": {
+              "type": "string",
+              "enum": [
+                "site",
+                "unburned"
+              ]
+            },
+            "ALPHA_BURNED": {
+              "type": "string",
+              "enum": [
+                "site",
+                "counter"
+              ]
+            },
+            "ROOT_PROP": {
+              "type": "string",
+              "enum": [
+                "site",
+                "stored"
+              ]
+            },
+            "BURN_PCT": {
+              "type": "string",
+              "enum": [
+                "site",
+                "slot"
+              ]
+            },
+            "YIELD_BASE": {
+              "type": "string",
+              "enum": [
+                "site",
+                "stake"
+              ]
+            },
+            "ROOT_SELL": {
+              "type": "string",
+              "enum": [
+                "all",
+                "none"
+              ]
+            },
+            "MINER_SELL": {
+              "type": "string",
+              "enum": [
+                "all",
+                "none"
+              ]
+            }
+          },
+          "additionalProperties": false
         },
         "horizons": {
           "type": "array",
