@@ -25,18 +25,66 @@ key list, so the same frontend (dtaostats_frontend) can be pointed at either bac
 
 ## Quick start (Docker)
 
-Requirements: Docker with compose; for dtaostats ~4 GB RAM and, for the default hourly
-4-week refresh, 12 free cores (fewer cores: lower `DTAOSTATS_FORECAST_JOBS`); ~11 GB of
-disk for the node and the state cache (see below).
+Requirements: Docker with compose, and for dtaostats the resources below; ~1 GB of disk
+for its state cache (plus ~10 GB if you use the bundled node).
+
+### Next to your own (archive) node
+
+`NODE_URL` points dtaostats at your node; `up -d dtaostats` starts only dtaostats:
 
 ```sh
 mkdir -p out
-docker compose up -d          # subtensor lite node + dtaostats
+export DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g)
+NODE_URL=ws://host.docker.internal:9944 docker compose up -d dtaostats   # node on this machine
+NODE_URL=ws://10.0.0.5:9944 docker compose up -d dtaostats               # node on the LAN
 docker compose logs -f dtaostats
 ```
 
-* The node (official subtensor image, see below) warp-syncs in about 3-5 minutes;
-  dtaostats waits for it, fetches the full state once (3.5 M keys, ~2.5 min), then
+The node must answer RPC beyond 127.0.0.1 for a container (`--rpc-external`; with
+`network_mode: host` on the dtaostats service, `ws://127.0.0.1:9944` works without it),
+allow `--rpc-methods=safe` calls and large responses (`--rpc-max-response-size=4096` as
+in the bundled node: a full-state page is large), and keep state and bodies for recent
+blocks. An archive node does; a pruned node needs at least the last ~1500 blocks for
+restarts to catch up instead of refetching.
+
+What dtaostats asks of the node: one full-state fetch at start (3.56 M keys, a 1 GB
+state, hex-encoded JSON on the wire; 2.5 min from a local node), then per block its
+header, body and spec version: tens of KB every 12 s. On a neighbour machine 1 Gbit is
+plenty. On the same machine as an archive node, plan for dtaostats itself (Resources,
+below) on top of what the node needs: it uses no node disk, and its CPU load stays
+within the cores it is given (`DTAOSTATS_CPUS`).
+
+### With the bundled lite node
+
+Without a node of your own, a plain `up -d` also starts a subtensor lite node (official
+image, warp sync):
+
+```sh
+mkdir -p out
+DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g) docker compose up -d   # lite node + dtaostats
+docker compose logs -f dtaostats
+```
+
+### Resources
+
+Measured on a 32-core box, `serve` with 4 forecast runs in flight (the default on 14+
+cores), DESIGN.md "Resources":
+
+| | CPU | memory (resident) |
+| --- | --- | --- |
+| following the chain, no forecast | < 1 core (one block import every 12 s, ~0.2 s each) | 2.5-3 GiB |
+| start-up (full state fetch, one time) | 1-2 cores for ~3 min | peak 5.8 GiB |
+| each forecast run (28 days, 3-3.3 h) | 3 cores | +1.2 GiB by its end |
+| default: 4 runs at a time | 12.3 cores while all run (11.7 on average) | 5.6 GiB rising to a 7.5 GiB peak |
+
+The compose file limits the container to `DTAOSTATS_MEM_LIMIT` (default 10g) and, if
+`DTAOSTATS_CPUS` is set, to that many cores; the number of forecast runs then follows
+(`(cores - 2) / 3`, 1 to 4), so `DTAOSTATS_CPUS=8` gives 2 runs, 4-week columns
+refreshed every ~1.5 h instead of hourly, in ~5.5 GiB. Next to an archive node on the
+same machine, budget these on top of the node, or give dtaostats fewer cores.
+
+* The bundled node (official subtensor image, see below) warp-syncs in about 3-5
+  minutes; dtaostats waits for it (with your own node it starts at once), fetches the full state once (3.5 M keys, ~2.5 min), then
   imports block after block and rewrites `./out/dtaostats.json` and
   `./out/dtaostats.csv` after each one. Measured: first output 9 minutes after `up`, then
   one update per block.
@@ -60,6 +108,27 @@ docker compose logs -f dtaostats
 * `docker compose run --rm test` runs the test suite (image: the Dockerfile's build
   stage, i.e. the official Rust image plus clang and protoc).
 
+### One JSON per block
+
+`DTAOSTATS_PER_BLOCK=1` also writes `./out/blocks/<block>.json` (the same document as
+`dtaostats.json`) for every block, keeping the last `DTAOSTATS_ARCHIVE_KEEP` blocks
+(7200 = one day, about 1 GB with the core keys; 0 = keep all). Outside Docker:
+`serve --archive-dir DIR --archive-keep N`.
+
+### Forecast horizons
+
+`DTAOSTATS_HORIZONS` (default `1d,7d,28d`, units `b`locks, `m`, `h`, `d`, `w`) sets the
+simulated horizons, with the key names of the Python backend's `--horizons` (SCHEMA.md
+there): 1d, 7d and 28d keep the original keys (`yield_per_day`, `price_drop_one_week`,
+`net_yield_per_4week`, ...); other horizons are named by their label (`yield_per_3d`,
+`price_drop_12h`). The longest horizon also gets `net_yield_per_<h>`,
+`est_yield_per_<h>`, `price_drop_<h>_no_root_sell` and `net_yield_per_<h>_no_root_sell`;
+`yield_4wpct` exists when 28d is a horizon. `meta.horizons` lists them, and
+`meta.forecast_from_block` gives the start block of each. `none` turns the forecast off.
+A run lasts as long as its longest horizon needs (6.5-8 minutes per simulated day).
+
+### Full stack with the frontend
+
 Full stack with the frontend (dtaostats_frontend), from the directory holding both:
 
 ```sh
@@ -75,12 +144,17 @@ Settings (environment or `.env`):
 
 | variable | default | meaning |
 | --- | --- | --- |
-| `DTAOSTATS_RPC` | `ws://node:9944` | node to follow; must keep state and block bodies for recent blocks |
-| `DTAOSTATS_DAYS` | `28` | forecast horizon in days, `0` = no forecast |
+| `NODE_URL` | `ws://node:9944` (bundled node) | node to follow; must keep state and block bodies for recent blocks |
+| `DTAOSTATS_HORIZONS` | `1d,7d,28d` | forecast horizons, `none` = no forecast |
 | `DTAOSTATS_FORECAST_EVERY` | `60` | minutes between forecast starts (runs overlap) |
-| `DTAOSTATS_FORECAST_JOBS` | `4` | forecast runs at a time; each needs 3 cores |
+| `DTAOSTATS_FORECAST_JOBS` | `0` | forecast runs at a time, 3 cores each; `0` = (cores − 2) / 3, 1 to 4 |
+| `DTAOSTATS_PER_BLOCK` | unset | `1`: also `./out/blocks/<block>.json` for every block |
+| `DTAOSTATS_ARCHIVE_KEEP` | `7200` | blocks kept in `./out/blocks` (`0` = all) |
 | `DTAOSTATS_JSON_EXTRAS` | `0` | `1`: every per-subnet key in the JSON, not only the core set |
 | `DTAOSTATS_OUT_DIR` | `./out` | where the JSON/CSV are written on the host |
+| `DTAOSTATS_UID` / `DTAOSTATS_GID` | `1000` | user the container runs as; the output files belong to it |
+| `DTAOSTATS_CPUS` | `0` (no limit) | cores the container may use |
+| `DTAOSTATS_MEM_LIMIT` | `10g` | memory limit of the container (Resources) |
 | `DTAOSTATS_PORT` | `8083` | nginx port (profile `web`) |
 | `SUBTENSOR_TAG` | `v497` | node image tag; keep it equal to the runtime this tool is built against |
 | `RUST_LOG` | `info,...` | log filter (`debug` for the runtime's own logs) |
@@ -101,8 +175,10 @@ full-state snapshot).
 ## Commands
 
 ```sh
-dtaostats-native serve   [--days 28] [--out out]            # follow the chain (Docker default)
-dtaostats-native report  [--at N] [--days 0] [--out out]    # one block, then exit (--days 28: hours)
+dtaostats-native serve   [--horizons 1d,7d,28d] [--out out] # follow the chain (Docker default)
+dtaostats-native report  [--at N] [--horizons 1d] [--out out] # one block, then exit (28d: hours)
+dtaostats-native health  [--out out] [--max-behind 50]      # exit 1 if the output is stale or old
+dtaostats-native backtest --pairs FILE --days 6             # simulate from a past block (DESIGN.md)
 dtaostats-native verify  [--at N] --blocks 50               # re-execute real blocks, check roots
 dtaostats-native snapshot [--at N] [--full]                 # fetch a state into the cache
 dtaostats-native trace-root --snapshot FILE [--netuid N]    # per-block root dividend pipeline (CSV)
@@ -136,8 +212,11 @@ python3 scripts/bump_subtensor.py v498
 It rewrites the `tag`/`rev` pins in `Cargo.toml`, regenerates the `[patch]` tables in
 `.cargo/config.toml` and seeds `Cargo.lock` from the release's own files, builds, writes
 the new runtime metadata hash, rebuilds and runs the tests. Then rebuild the image and set
-`SUBTENSOR_TAG`. A running `serve` stops with a clear message when the chain's spec version
-no longer matches the embedded runtime. Details in DESIGN.md.
+`SUBTENSOR_TAG`. When the chain's spec version no longer matches the embedded runtime, a
+running `serve` stops importing, keeps the last output marked stale (`meta.stale`,
+`meta.stale_reason`, `meta.stale_command` with the command above) and turns the
+container unhealthy, without restarting in a loop. Details in DESIGN.md, "Runtime
+upgrades".
 
 ## Layout
 
@@ -152,6 +231,9 @@ src/metadata_hash.rs  RUNTIME_METADATA_HASH for CheckMetadataHash
 src/tests.rs          tests on a genesis chain with one subnet
 scripts/bump_subtensor.py   release upgrade
 scripts/compare.py          key-by-key diff of two dtaostats.json files
+scripts/fetch_state.py      past state from an archive node, one request at a time
+scripts/backtest_compare.py backtest against the real chain (DESIGN.md, Accuracy)
+scripts/upgrade_drill.py    proxy that fakes a runtime upgrade (DESIGN.md)
 ```
 
 ## License

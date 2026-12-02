@@ -61,10 +61,11 @@ services:
     volumes:
       - ${DTAOSTATS_OUT_DIR:-./out}:/out
       - cache:/cache
-    # Measured with 4 forecast runs in flight (DESIGN.md, Resources): RSS_PLACEHOLDER
+    # Measured with 4 forecast runs in flight (DESIGN.md, Resources): 12.3 cores, peak 7.5 GiB
+    # resident; 5.8 GiB during the start-up state fetch.
     # 0 cores = no limit; with a limit, DTAOSTATS_FORECAST_JOBS=0 fits the runs to it.
     cpus: ${DTAOSTATS_CPUS:-0}
-    mem_limit: ${DTAOSTATS_MEM_LIMIT:-12g}
+    mem_limit: ${DTAOSTATS_MEM_LIMIT:-10g}
     healthcheck:
       # unhealthy when the output's block is > 50 blocks (10 min) old, or when the output
       # is marked stale (the chain runs a runtime this build does not embed)

@@ -415,7 +415,8 @@ fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, output: 
 
 /// When forecasts start: a new run every `every` (from the newest imported state),
 /// at most `jobs` at a time. Runs overlap, so a 28-day horizon that takes hours to
-/// simulate is still refreshed every `every`; each run needs 3 cores and ~2 GB.
+/// simulate is still refreshed every `every`; each run needs 3 cores and up to ~1.2 GB
+/// (DESIGN.md, Resources).
 pub struct Schedule {
     pub every: Duration,
     pub jobs: usize,
