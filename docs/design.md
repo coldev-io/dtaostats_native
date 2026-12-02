@@ -68,15 +68,19 @@ moving prices - is done here by the same Rust code, compiled natively.
      further key" instead of loading it; reads and partial iterations of
      `AlphaV2` are loaded normally. The list is `sim::skipped_walks`.
    - *A second plan for long runs.* A four-week run reaches state that one
-     block does not: the root-dividend basket flush visits one queued hotkey
-     per block (~5.5k of them) and values its basket, ~300k entries over a
-     day. Loading those on every block would triple each update, so long
-     runs keep their own plan (`projection-plan.json`), loaded once at the
-     start of each run. Each run's first day goes without the node; if it
-     read anything not loaded, all of it is loaded in one batch, learned,
-     and the day starts over (in practice only on the very first run). After
-     a clean first day the node is attached: the few reads still missing are
-     fetched on the spot, at the snapshot's block, so the run stays exact.
+     block does not: every subnet's epoch inputs (~30k UIDs), and the
+     root-dividend basket flush, which visits one queued hotkey per block
+     (~5.5k of them) and values its basket - ~300k more entries. Loading
+     those on every block would triple each update, so long runs keep their
+     own plan (`projection-plan.json`), loaded once at the start of each
+     run. Before a run, `sim::horizon_probe` runs every epoch and flushes
+     the whole basket queue at once on a throwaway copy, and loads what that
+     reads. Day one then runs without the node; if it still read anything not
+     loaded, that is learned and the run starts over from a newer snapshot
+     (public nodes keep a block's state for less than an hour, while a
+     simulated day can take longer). After a clean first day the node is
+     attached: the few reads still missing are fetched on the spot, at the
+     snapshot's block, so the run stays exact.
 
 3. **Current state, every block.** For each new finalized block the
    snapshot is loaded, the runtime runs one block (the next block's
