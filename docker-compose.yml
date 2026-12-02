@@ -1,0 +1,64 @@
+# The project name starts with coldev- so its containers, volume and image are easy to find on a shared host.
+name: coldev-p3
+
+services:
+  native:
+    # No image name is set, so compose names the built image <project>-native (coldev-p3-native
+    # here) and never asks a registry for it. An image already built under that name is used
+    # as it is, with no second build.
+    build:
+      context: .
+      args:
+        # Parallel compile jobs, passed in only when set in the shell. Unset, cargo uses every CPU core.
+        CARGO_JOBS:
+    # The node runs on the same machine; with host networking the loop reaches it on 127.0.0.1.
+    # Nothing listens here, so no port is published.
+    network_mode: host
+    environment:
+      # Every setting of tools/loop/config.py, in its order there, passed in only when set in the
+      # shell; otherwise the loop's own default applies. config.py holds every default in one place,
+      # the node address included. OUT_DIR and BIN are paths inside the image (the Dockerfile sets them).
+      # (The deploy values chosen for these settings come later from another branch; they go here.)
+      NODE_URL:
+      REQUEST_SPACING:
+      RETENTION_BLOCKS:
+      HORIZONS:
+      # OUT_DIR and BIN keep the image's own paths unless the shell sets them: a name listed with no
+      # value that the shell does not set is removed from the container, the Dockerfile's value with it.
+      OUT_DIR: ${OUT_DIR:-/data}
+      BIN: ${BIN:-/app/bin/dtaostats-native-s3}
+      SIM_CMD:
+      SIM_MAX_SECONDS:
+      POLL_SECONDS:
+      MAX_CALLS_PER_BLOCK:
+      CATCHUP_MAX_BLOCKS:
+      BATCH_REQUESTS:
+      LOG_LEVEL:
+      MAX_BLOCKS:
+      MAX_CALLS:
+    volumes:
+      - data:/data
+    read_only: true  # the loop writes only to the /data volume, and to /tmp in memory
+    tmpfs:
+      # In memory: what /tmp holds counts against the 2 GB memory limit below.
+      - /tmp:size=256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      # Fails when /data/dtaostats.json is missing, older than 300 s, or marked stale because the node
+      # moved to another runtime version. The start period leaves time for the first block.
+      test: ["CMD", "python3", "/app/tools/loop/health.py"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10m
+      retries: 3
+    cpus: 4  # the loop plus up to 3 simulation scenarios at a time
+    mem_limit: 2g
+    # On a runtime version change the loop keeps running and only the health check fails,
+    # so this policy causes no restart loop.
+    restart: unless-stopped
+
+volumes:
+  data:
