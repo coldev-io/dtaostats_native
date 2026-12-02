@@ -1,0 +1,252 @@
+//! Per-subnet statistics in the dtaostats "schema 2" format, the same
+//! document the Python backend writes (see dtaostats_python docs/model.md for
+//! the definitions). Pool math goes through the runtime: prices are the swap
+//! pallet's, sales are executed by the runtime's swap and rolled back.
+
+use std::collections::BTreeMap;
+
+use node_subtensor_runtime::Runtime;
+use pallet_subtensor::{
+    MinerBurned, NetworkImmunityPeriod, NetworkRegisteredAt, PendingGammaEmission, PendingOwnerCut,
+    PendingRootAlphaDivs, PendingServerEmission, PendingValidatorEmission, RootProp, SubnetAlphaIn, SubnetAlphaOut,
+    SubnetIdentitiesV3, SubnetMovingPrice, SubnetProtocolAlpha, SubnetTAO, TaoInRefundDeploymentBlock,
+    UnconvertedGammaEmission,
+};
+use serde_json::{Value as Json, json};
+use subtensor_runtime_common::{NetUid, Token};
+use subtensor_swap_interface::SwapHandler;
+
+use crate::ext::{Gaps, Source};
+use crate::project::{HORIZONS, Projections};
+use crate::sim::{self, BLOCKS_PER_DAY, FirstBlock, netuids, pool_after_sale};
+use crate::state::Snapshot;
+
+type Subtensor = pallet_subtensor::Pallet<Runtime>;
+type Swap = <Runtime as pallet_subtensor::Config>::SwapInterface;
+
+const RAO: f64 = 1e9;
+const DAY: u64 = BLOCKS_PER_DAY;
+/// Blocks per year as the runtime counts them (dissolution rules).
+pub const ONE_YEAR: u64 = BLOCKS_PER_DAY * 365 + 1800;
+
+fn amount<T: Token>(v: T) -> f64 {
+    v.to_u64() as f64 / RAO
+}
+
+fn pct(v: Option<f64>) -> Json {
+    match v {
+        Some(x) if x.is_finite() => json!(if x.abs() < 1e-12 { 0.0 } else { x * 100.0 }),
+        _ => Json::Null,
+    }
+}
+
+struct Now {
+    netuid: u16,
+    name: Option<String>,
+    registered_at: u64,
+    price: f64,
+    moving_price: f64,
+    tao_in: f64,
+    alpha_in: f64,
+    alpha_out: f64,
+    alpha_protocol: f64,
+    alpha_burned: f64,
+    /// Alpha inside alpha_out that nobody owns yet: epoch pots, gamma backlog.
+    pending: f64,
+    root_prop: f64,
+    miner_burned: f64,
+    tao_locked: f64,
+    low_price: f64,
+}
+
+impl Now {
+    fn held(&self) -> f64 {
+        self.alpha_out - self.alpha_burned - self.pending
+    }
+}
+
+fn subnet_name(n: NetUid) -> Option<String> {
+    let id = SubnetIdentitiesV3::<Runtime>::get(n)?;
+    String::from_utf8(id.subnet_name).ok().filter(|s| !s.is_empty())
+}
+
+fn read_now(n: NetUid) -> Now {
+    let pending = PendingServerEmission::<Runtime>::get(n).to_u64()
+        + PendingValidatorEmission::<Runtime>::get(n).to_u64()
+        + PendingRootAlphaDivs::<Runtime>::get(n).to_u64()
+        + PendingOwnerCut::<Runtime>::get(n).to_u64()
+        + PendingGammaEmission::<Runtime>::get(n).to_u64()
+        + UnconvertedGammaEmission::<Runtime>::iter_prefix_values(n).map(|a| a.to_u64()).sum::<u64>();
+    let mut now = Now {
+        netuid: u16::from(n),
+        name: subnet_name(n),
+        registered_at: NetworkRegisteredAt::<Runtime>::get(n),
+        price: Swap::current_alpha_price(n).to_num::<f64>(),
+        moving_price: SubnetMovingPrice::<Runtime>::get(n).to_num::<f64>(),
+        tao_in: amount(SubnetTAO::<Runtime>::get(n)),
+        alpha_in: amount(SubnetAlphaIn::<Runtime>::get(n)),
+        alpha_out: amount(SubnetAlphaOut::<Runtime>::get(n)),
+        alpha_protocol: amount(SubnetProtocolAlpha::<Runtime>::get(n)),
+        alpha_burned: amount(pallet_alpha_assets::AlphaBurned::<Runtime>::get(n)),
+        pending: pending as f64 / RAO,
+        root_prop: RootProp::<Runtime>::get(n).to_num::<f64>(),
+        miner_burned: MinerBurned::<Runtime>::get(n).to_num::<f64>(),
+        tao_locked: 0.0,
+        low_price: 0.0,
+    };
+    let free = (now.held() - now.alpha_protocol).max(0.0);
+    let (locked, low) = pool_after_sale(n, free);
+    now.tao_locked = locked;
+    now.low_price = low;
+    now
+}
+
+/// What the report shows of the current state, read through the runtime
+/// once per snapshot.
+pub struct State {
+    rows: Vec<Now>,
+    prune: Option<u16>,
+    immunity: u64,
+    refund_block: u64,
+}
+
+/// Read the reported state at `snap`, filling gaps in from `source` if one
+/// is given; also returns the gaps, for the plan.
+pub fn read(snap: &Snapshot, source: Option<Box<dyn Source>>) -> (State, Gaps) {
+    let mut ext = sim::externalities(snap);
+    if let Some(source) = source {
+        ext.set_source(source);
+    }
+    let state = ext.execute_with(|| State {
+        rows: netuids().into_iter().map(read_now).collect(),
+        prune: Subtensor::get_network_to_prune().map(u16::from),
+        immunity: NetworkImmunityPeriod::<Runtime>::get(),
+        refund_block: TaoInRefundDeploymentBlock::<Runtime>::get(),
+    });
+    (state, std::mem::take(&mut ext.gaps))
+}
+
+/// For discovery: the state reading the report needs.
+pub fn probe(snap: &Snapshot) -> Gaps {
+    read(snap, None).1
+}
+
+/// Build the schema 2 document: the state at `snap`, the next block's
+/// emissions (`first`) and the newest projections. `simulation` describes
+/// the settings; which block each horizon was projected from is added.
+pub fn build(
+    snap: &Snapshot,
+    state: &State,
+    timestamp: &str,
+    first: &FirstBlock,
+    projections: &Projections,
+    simulation: Json,
+) -> Json {
+    let State { rows, prune, immunity, refund_block } = state;
+    let (prune, immunity, refund_block) = (*prune, *immunity, *refund_block);
+
+    let change = |scenario: &str, horizon: &str, id: u16| projections.get(scenario, horizon)?.changes.get(&id).copied();
+
+    let mut subnets = Vec::new();
+    let (mut tao_total, mut locked_total) = (0.0, 0.0);
+    for r in rows {
+        let id = r.netuid;
+        let held = r.held();
+        let free = held - r.alpha_protocol;
+        let unfavorable = r.registered_at > refund_block;
+        let liq = if unfavorable { r.tao_in / (r.alpha_in + held) } else { r.tao_in / held };
+        let age = snap.block.saturating_sub(r.registered_at);
+        let immune_left = (r.registered_at + immunity).saturating_sub(snap.block);
+        let status = if unfavorable {
+            json!("unfavorable")
+        } else if age < ONE_YEAR {
+            json!("young")
+        } else {
+            Json::Null
+        };
+        let mut yields = serde_json::Map::new();
+        let mut drops = serde_json::Map::new();
+        for (name, _) in HORIZONS {
+            let c = change("no_trade", name, id);
+            yields.insert(name.into(), pct(c.filter(|_| free > 0.0).map(|c| c.growth)));
+            drops.insert(name.into(), pct(c.map(|c| 1.0 - c.price_ratio)));
+        }
+        let fpy = change("no_trade", "four_weeks", id).filter(|_| free > 0.0).map(|c| c.growth);
+        yields.insert("year".into(), pct(fpy.map(|y| y * 365.25 / 28.0)));
+        let d28 = change("no_trade", "four_weeks", id).map(|c| 1.0 - c.price_ratio);
+        let d28_pressure = change("sell_pressure", "four_weeks", id).map(|c| 1.0 - c.price_ratio);
+        let combine = |d: Option<f64>| fpy.zip(d).map(|(y, d)| (1.0 + y) * (1.0 - d) - 1.0);
+        tao_total += r.tao_in;
+        locked_total += r.tao_locked;
+        subnets.push(json!({
+            "netuid": id,
+            "name": r.name,
+            "registered_at": r.registered_at,
+            "price": r.price,
+            "moving_price": r.moving_price,
+            "dereg": {
+                "next": prune == Some(id),
+                "status": status,
+                "age_days": age as f64 / DAY as f64,
+                "immune_days_left": immune_left as f64 / DAY as f64,
+            },
+            "low_price": r.low_price,
+            "low_pct": pct(Some(r.low_price / r.price)),
+            "tao_in": r.tao_in,
+            "alpha_in": r.alpha_in,
+            "alpha_out": r.alpha_out,
+            "alpha_held": held,
+            "alpha_protocol": r.alpha_protocol,
+            "alpha_burned": r.alpha_burned,
+            "alpha_pending": r.pending,
+            "burn_pct": pct(Some(r.alpha_burned / r.alpha_out)),
+            "alpha_ratio": r.alpha_in / held,
+            "mcap": r.price * (r.alpha_in + held),
+            "tao_locked": r.tao_locked,
+            "liq_price": liq,
+            "liq_pct": pct(Some(liq / r.price)),
+            "root_prop": r.root_prop,
+            "tao_emission": (first.tao_in_emission.get(&id).copied().unwrap_or(0)
+                + first.excess_tao.get(&id).copied().unwrap_or(0)) as f64 / RAO,
+            "chain_buy": first.excess_tao.get(&id).copied().unwrap_or(0) as f64 / RAO,
+            "alpha_emission": first.alpha_out_emission.get(&id).copied().unwrap_or(0) as f64 / RAO,
+            "yield": yields,
+            "price_drop": drops,
+            "net_yield_4w": pct(combine(d28)),
+            "miner_burn": r.miner_burned * 100.0,
+            "est_yield_4w": pct(combine(d28_pressure)),
+            "price_drop_sell_pressure_4w": pct(d28_pressure),
+        }));
+    }
+
+    let chain_buys: f64 = first.excess_tao.values().map(|v| *v as f64 / RAO).sum();
+    let mut by_block: BTreeMap<&str, Json> = BTreeMap::new();
+    by_block.insert("tao_in", json!(tao_total));
+    by_block.insert("tao_locked", json!(locked_total));
+    by_block.insert("chain_buys_per_block", json!(chain_buys));
+    let mut simulation = simulation;
+    let from: serde_json::Map<String, Json> = projections
+        .by_scenario
+        .iter()
+        .map(|(scenario, horizons)| {
+            let blocks: serde_json::Map<String, Json> =
+                horizons.iter().map(|(name, h)| (name.to_string(), json!({"from_block": h.from_block}))).collect();
+            (scenario.to_string(), Json::Object(blocks))
+        })
+        .collect();
+    simulation["projections"] = Json::Object(from);
+    json!({
+        "schema_version": 2,
+        "block": snap.block,
+        "block_hash": snap.hash,
+        "generated_at": timestamp,
+        "generator": concat!("dtaostats_native ", env!("CARGO_PKG_VERSION")),
+        "simulation": simulation,
+        "chain": {
+            "network_immunity_period": immunity,
+            "tao_in_refund_block": refund_block,
+        },
+        "totals": by_block,
+        "subnets": subnets,
+    })
+}

@@ -1,0 +1,215 @@
+//! Projections: each scenario runs the runtime forward from the newest
+//! snapshot, publishes every horizon as soon as it is reached, then starts
+//! again from the snapshot that is newest by then.
+//!
+//! Running `block_step` block by block is exact but not cheap (tens of
+//! milliseconds per block on mainnet, most of it in epochs and in the swap
+//! pallet's big-number math), so four weeks take hours. The current state is
+//! reported on every block anyway (see `main.rs`); projections follow at the
+//! speed the runtime allows, each horizon labelled with the block it starts
+//! from.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex};
+
+use anyhow::Result;
+
+use crate::names;
+use crate::rpc::Rpc;
+use crate::sim::{BLOCKS_PER_DAY, Run, Scenario, SubnetSample};
+use crate::state::{Plan, Snapshot};
+
+/// Reported horizons, in blocks.
+pub const HORIZONS: [(&str, u64); 3] =
+    [("day", BLOCKS_PER_DAY), ("week", 7 * BLOCKS_PER_DAY), ("four_weeks", 28 * BLOCKS_PER_DAY)];
+
+/// Restarts of day one when it reads state that was not loaded.
+const WARM_UP_RESTARTS: usize = 4;
+
+/// One subnet's projected change over a horizon.
+#[derive(Clone, Copy, Debug)]
+pub struct Change {
+    /// Price at the horizon over price at the start of the run.
+    pub price_ratio: f64,
+    /// Nominator yield over the horizon (0.01 = 1 %).
+    pub growth: f64,
+}
+
+/// A horizon reached by one run.
+#[derive(Clone, Debug)]
+pub struct Horizon {
+    /// Snapshot block the run started from.
+    pub from_block: u64,
+    pub changes: BTreeMap<u16, Change>,
+}
+
+impl Horizon {
+    fn new(from_block: u64, start: &BTreeMap<u16, SubnetSample>, end: &BTreeMap<u16, SubnetSample>) -> Self {
+        let changes = end
+            .iter()
+            .filter_map(|(id, e)| {
+                let s = start.get(id)?;
+                let price_ratio = if s.price > 0.0 { e.price / s.price } else { f64::NAN };
+                Some((*id, Change { price_ratio, growth: e.staker_growth.exp_m1() }))
+            })
+            .collect();
+        Self { from_block, changes }
+    }
+}
+
+/// The newest result for each scenario and horizon.
+#[derive(Clone, Debug, Default)]
+pub struct Projections {
+    pub by_scenario: BTreeMap<&'static str, BTreeMap<&'static str, Horizon>>,
+}
+
+impl Projections {
+    pub fn get(&self, scenario: &str, horizon: &str) -> Option<&Horizon> {
+        self.by_scenario.get(scenario)?.get(horizon)
+    }
+
+    /// Whether every horizon of every scenario was computed from `block` or later.
+    pub fn complete_since(&self, block: u64, scenarios: usize) -> bool {
+        self.by_scenario.len() == scenarios
+            && self
+                .by_scenario
+                .values()
+                .all(|h| HORIZONS.iter().all(|(name, _)| h.get(name).is_some_and(|x| x.from_block >= block)))
+    }
+}
+
+/// What the main loop and the scenario workers share.
+pub struct Shared {
+    snapshot: Mutex<Option<Arc<Snapshot>>>,
+    new_snapshot: Condvar,
+    pub projections: Mutex<Projections>,
+    /// State only long runs need, on top of the snapshot's plan (the basket
+    /// flush alone visits ~300k entries over a day): loaded once per run,
+    /// not on every block. Learned like the main plan and kept on disk.
+    extra: Mutex<Plan>,
+    extra_path: PathBuf,
+}
+
+impl Shared {
+    pub fn new(extra_path: PathBuf) -> Result<Self> {
+        Ok(Self {
+            snapshot: Mutex::default(),
+            new_snapshot: Condvar::new(),
+            projections: Mutex::default(),
+            extra: Mutex::new(Plan::load(&extra_path)?),
+            extra_path,
+        })
+    }
+
+    pub fn publish_snapshot(&self, snap: Arc<Snapshot>) {
+        *self.snapshot.lock().expect("snapshot lock") = Some(snap);
+        self.new_snapshot.notify_all();
+    }
+
+    /// The newest snapshot after `block`, waiting for one if needed.
+    fn snapshot_after(&self, block: u64) -> Arc<Snapshot> {
+        let mut slot = self.snapshot.lock().expect("snapshot lock");
+        loop {
+            if let Some(snap) = slot.as_ref().filter(|s| s.block > block) {
+                return snap.clone();
+            }
+            slot = self.new_snapshot.wait(slot).expect("snapshot lock");
+        }
+    }
+
+    fn learn(&self, gaps: &crate::ext::Gaps) {
+        let mut extra = self.extra.lock().expect("extra plan lock");
+        if extra.absorb(gaps) > 0 {
+            if let Err(err) = extra.save(&self.extra_path) {
+                log::warn!("saving {}: {err:#}", self.extra_path.display());
+            }
+        }
+    }
+}
+
+/// Load what long runs need on top of the snapshot, then run day one without
+/// the node: if it read anything that was not loaded, load all of it in one
+/// batch (and remember it) and start over. The probes cover what a few blocks
+/// touch; this covers what only shows up over time, such as the basket flush
+/// visiting one hotkey per block. Then the node is attached for whatever is
+/// still missing, so the run stays exact.
+fn start_run(
+    scenario: Scenario,
+    latest: &Snapshot,
+    rpc: &mut Rpc,
+    shared: &Shared,
+) -> (Run, BTreeMap<u16, SubnetSample>) {
+    let name = scenario.name();
+    let mut snap = latest.clone();
+    let extra = shared.extra.lock().expect("extra plan lock").clone();
+    if !extra.is_empty() {
+        if let Err(err) = snap.load(rpc, &extra.keys, &extra.prefixes) {
+            log::warn!("{name}: loading the projection plan failed ({err:#}); the node fills in");
+        }
+    }
+    for attempt in 0..=WARM_UP_RESTARTS {
+        let mut run = Run::new(&snap, scenario);
+        let day = run.advance_to(BLOCKS_PER_DAY);
+        if run.gaps().is_empty() || attempt == WARM_UP_RESTARTS {
+            run.fetch_from(snap.source(rpc));
+            return (run, day);
+        }
+        let gaps = run.take_gaps();
+        log::info!(
+            "{name}: day one read {} entries and {} prefixes that were not loaded ({}); loading them and starting over",
+            gaps.missing.len(),
+            gaps.iterated.len(),
+            names::summary(&names::tally(gaps.missing.iter().chain(&gaps.iterated)), 4)
+        );
+        shared.learn(&gaps);
+        if let Err(err) = snap.load(rpc, &gaps.missing, &gaps.iterated) {
+            log::warn!("{name}: loading failed ({err:#}); continuing with the node attached");
+            let mut run = Run::new(&snap, scenario);
+            run.fetch_from(snap.source(rpc));
+            let day = run.advance_to(BLOCKS_PER_DAY);
+            return (run, day);
+        }
+    }
+    unreachable!("the last attempt returns")
+}
+
+/// A scenario worker: runs from the newest snapshot through every horizon,
+/// publishing each, and starts again. With `once`, stops after one run.
+pub fn work(scenario: Scenario, mut rpc: Rpc, shared: Arc<Shared>, events: Sender<()>, once: bool) {
+    let mut last = 0;
+    loop {
+        let snap = shared.snapshot_after(last);
+        last = snap.block;
+        log::info!("{}: projecting from block {}", scenario.name(), snap.block);
+        let (mut run, day) = start_run(scenario, &snap, &mut rpc, &shared);
+        let start = run.start().clone();
+        for (name, blocks) in HORIZONS {
+            let end = if blocks == BLOCKS_PER_DAY { day.clone() } else { run.advance_to(blocks) };
+            let horizon = Horizon::new(snap.block, &start, &end);
+            shared
+                .projections
+                .lock()
+                .expect("projections lock")
+                .by_scenario
+                .entry(scenario.name())
+                .or_default()
+                .insert(name, horizon);
+            log::info!(
+                "{}: {name} from block {} done after {:.0} s ({} node calls while running)",
+                scenario.name(),
+                snap.block,
+                run.seconds(),
+                run.fetches()
+            );
+            if events.send(()).is_err() {
+                return;
+            }
+        }
+        shared.learn(&run.take_gaps());
+        if once {
+            return;
+        }
+    }
+}

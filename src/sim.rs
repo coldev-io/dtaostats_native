@@ -1,0 +1,357 @@
+//! Runs the subtensor runtime's own block step natively on a snapshot.
+//!
+//! Every block calls `pallet_subtensor::Pallet::block_step()` - the code the
+//! chain runs in `on_initialize` - so emission shares, the emission gate,
+//! injection, chain buys, epochs, gamma conversions and moving prices follow
+//! the runtime exactly. Nothing else happens on the simulated chain unless the
+//! scenario adds it: `SellPressure` sells the miners' liquid incentive and the
+//! root dividends of each block through the runtime's own swap.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use frame_support::storage::{StoragePrefixedMap, TransactionOutcome, with_transaction};
+use node_subtensor_runtime::Runtime;
+use pallet_subtensor::{
+    AlphaDividendsPerSubnet, AlphaV2, EmissionGateBar, EmissionIndex, LastEpochBlock, MaxEpochsPerBlock, MinerBurned,
+    PendingEpochAt, SubnetAlphaInEmission, SubnetAlphaOutEmission, SubnetExcessTao, SubnetMovingPrice, SubnetTAO,
+    SubnetTaoInEmission, TotalHotkeyAlphaLastEpoch,
+};
+use sp_runtime::{AccountId32, DispatchError};
+use subtensor_runtime_common::{AlphaBalance, NetUid, TaoBalance, Token};
+use subtensor_swap_interface::SwapHandler;
+
+use crate::ext::{Gaps, MemExt, SkippedWalk, Source};
+use crate::state::Snapshot;
+
+type Subtensor = pallet_subtensor::Pallet<Runtime>;
+type System = frame_system::Pallet<Runtime>;
+type Swap = <Runtime as pallet_subtensor::Config>::SwapInterface;
+
+const RAO: f64 = 1e9;
+pub const BLOCKS_PER_DAY: u64 = 7200;
+
+/// Map walks in `block_step` that maintain indexes for extrinsics and touch
+/// nothing reported here. They are answered as empty instead of loading the
+/// maps:
+/// - `AlphaV2` (~350k entries): `populate_root_coldkey_staking_maps_v2`
+///   pages through it every block to keep the root claimant index.
+fn skipped_walks() -> Vec<SkippedWalk> {
+    let zero = AccountId32::new([0; 32]);
+    let full_key = AlphaV2::<Runtime>::hashed_key_for((&zero, &zero, NetUid::ROOT));
+    vec![SkippedWalk { prefix: AlphaV2::<Runtime>::final_prefix().to_vec(), full_key_len: full_key.len() }]
+}
+
+/// Externalities over a snapshot, as every runtime call here uses them.
+pub fn externalities(snap: &Snapshot) -> MemExt {
+    MemExt::new(&snap.state, &snap.coverage).skipping(skipped_walks())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scenario {
+    NoTrade,
+    SellPressure { root_sell_share: f64 },
+}
+
+impl Scenario {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::NoTrade => "no_trade",
+            Self::SellPressure { .. } => "sell_pressure",
+        }
+    }
+}
+
+/// One subnet at one sample point.
+#[derive(Clone, Debug, Default)]
+pub struct SubnetSample {
+    /// Pool price in τ per α.
+    pub price: f64,
+    /// Σ ln(1 + nominator dividends / nominator stake) over the epochs so far.
+    pub staker_growth: f64,
+}
+
+const PROGRESS_EVERY: u64 = BLOCKS_PER_DAY;
+
+/// Where `block_step` time goes, between progress lines.
+#[derive(Default)]
+struct StepCost {
+    epoch_blocks: u64,
+    epochs: u64,
+    epoch_seconds: f64,
+    other_blocks: u64,
+    other_seconds: f64,
+}
+
+impl StepCost {
+    fn add(&mut self, seconds: f64, epochs: u64) {
+        if epochs > 0 {
+            self.epoch_blocks += 1;
+            self.epochs += epochs;
+            self.epoch_seconds += seconds;
+        } else {
+            self.other_blocks += 1;
+            self.other_seconds += seconds;
+        }
+    }
+
+    /// Summary since the last call.
+    fn take(&mut self) -> String {
+        let c = std::mem::take(self);
+        let ms = |s: f64, n: u64| if n == 0 { 0.0 } else { s * 1000.0 / n as f64 };
+        format!(
+            "{} epochs: {:.1} ms per epoch, {:.0} s; other blocks {:.2} ms each, {:.0} s",
+            c.epochs,
+            ms(c.epoch_seconds, c.epochs),
+            c.epoch_seconds,
+            ms(c.other_seconds, c.other_blocks),
+            c.other_seconds
+        )
+    }
+}
+
+/// What the runtime recorded for the first simulated block: the next block's
+/// emissions (reported, and compared by `verify`).
+#[derive(Clone, Debug, Default)]
+pub struct FirstBlock {
+    pub tao_in_emission: BTreeMap<u16, u64>,
+    pub alpha_in_emission: BTreeMap<u16, u64>,
+    pub alpha_out_emission: BTreeMap<u16, u64>,
+    pub excess_tao: BTreeMap<u16, u64>,
+    pub moving_price_bits: BTreeMap<u16, i128>,
+    pub gate_bar_bits: u128,
+}
+
+pub fn netuids() -> Vec<NetUid> {
+    Subtensor::get_all_subnet_netuids().into_iter().filter(|n| !n.is_root()).collect()
+}
+
+fn sample(growth: &BTreeMap<u16, f64>) -> BTreeMap<u16, SubnetSample> {
+    netuids()
+        .into_iter()
+        .map(|n| {
+            let id = u16::from(n);
+            let s = SubnetSample {
+                price: Swap::current_alpha_price(n).to_num::<f64>(),
+                staker_growth: growth.get(&id).copied().unwrap_or(0.0),
+            };
+            (id, s)
+        })
+        .collect()
+}
+
+/// Nominator yield of the epoch that just ran on `netuid`: alpha dividends
+/// credited to nominators over the stake they were credited on.
+fn epoch_growth(netuid: NetUid) -> f64 {
+    let mut dividends = 0u128;
+    let mut stake = 0u128;
+    for (hotkey, divs) in AlphaDividendsPerSubnet::<Runtime>::iter_prefix(netuid) {
+        let total = TotalHotkeyAlphaLastEpoch::<Runtime>::get(&hotkey, netuid).to_u64() as u128;
+        let divs = divs.to_u64() as u128;
+        dividends += divs;
+        stake += total.saturating_sub(divs);
+    }
+    if stake == 0 { 0.0 } else { (dividends as f64 / stake as f64).ln_1p() }
+}
+
+/// Holders sell this block's miner incentive (the part the owner does not
+/// withhold) and, if paid, root's dividends; claimed TAO is restaked on root.
+fn apply_sell_pressure(nets: &[NetUid], root_sell_share: f64) {
+    let root_paid = Subtensor::get_network_root_sell_flag(nets);
+    for &n in nets {
+        let alpha_out = SubnetAlphaOutEmission::<Runtime>::get(n).to_u64() as f64;
+        if alpha_out <= 0.0 {
+            continue;
+        }
+        let w = Subtensor::get_subnet_emission_weights(n);
+        let miner_share = Subtensor::emission_weight_to_fixed(w[EmissionIndex::Miner.position()]).to_num::<f64>();
+        let withheld = MinerBurned::<Runtime>::get(n).to_num::<f64>().min(1.0);
+        let miners = alpha_out * miner_share * (1.0 - withheld);
+        let root = if root_paid {
+            alpha_out * Subtensor::get_root_emission_share(n).to_num::<f64>() * root_sell_share
+        } else {
+            0.0
+        };
+        let alpha = (miners + root) as u64;
+        if alpha == 0 {
+            continue;
+        }
+        if let Ok(result) = Subtensor::swap_alpha_for_tao(n, AlphaBalance::from(alpha), TaoBalance::ZERO, true) {
+            let tao_root = result.amount_paid_out.to_u64() as f64 * root / (miners + root);
+            SubnetTAO::<Runtime>::mutate(NetUid::ROOT, |v| *v = v.saturating_add(TaoBalance::from(tao_root as u64)));
+        }
+    }
+}
+
+fn record_first(first: &mut FirstBlock) {
+    for n in netuids() {
+        let id = u16::from(n);
+        first.tao_in_emission.insert(id, SubnetTaoInEmission::<Runtime>::get(n).to_u64());
+        first.alpha_in_emission.insert(id, SubnetAlphaInEmission::<Runtime>::get(n).to_u64());
+        first.alpha_out_emission.insert(id, SubnetAlphaOutEmission::<Runtime>::get(n).to_u64());
+        first.excess_tao.insert(id, SubnetExcessTao::<Runtime>::get(n).to_u64());
+        first.moving_price_bits.insert(id, SubnetMovingPrice::<Runtime>::get(n).to_bits());
+    }
+    first.gate_bar_bits = EmissionGateBar::<Runtime>::get().to_bits();
+}
+
+/// One scenario in progress: the runtime state `offset` blocks after the
+/// snapshot. `advance_to` runs `block_step` block by block.
+pub struct Run {
+    ext: MemExt,
+    scenario: Scenario,
+    block0: u64,
+    offset: u64,
+    nets: Vec<NetUid>,
+    /// Per subnet: Σ ln(1 + epoch nominator yield) so far.
+    growth: BTreeMap<u16, f64>,
+    start: BTreeMap<u16, SubnetSample>,
+    first: FirstBlock,
+    cost: StepCost,
+    started: Instant,
+}
+
+impl Run {
+    pub fn new(snap: &Snapshot, scenario: Scenario) -> Self {
+        let mut ext = externalities(snap);
+        let (nets, start) = ext.execute_with(|| (netuids(), sample(&BTreeMap::new())));
+        Self {
+            ext,
+            scenario,
+            block0: snap.block,
+            offset: 0,
+            nets,
+            growth: BTreeMap::new(),
+            start,
+            first: FirstBlock::default(),
+            cost: StepCost::default(),
+            started: Instant::now(),
+        }
+    }
+
+    /// Read what the loaded state lacks from `source` from now on.
+    pub fn fetch_from(&mut self, source: Box<dyn Source>) {
+        self.ext.set_source(source);
+    }
+
+    /// Subnets at the snapshot.
+    pub fn start(&self) -> &BTreeMap<u16, SubnetSample> {
+        &self.start
+    }
+
+    /// What the runtime recorded in the first simulated block.
+    pub fn first(&self) -> &FirstBlock {
+        &self.first
+    }
+
+    /// Reads the loaded state lacked so far (filled in from the source if
+    /// one is attached; for the plan either way).
+    pub fn gaps(&self) -> &Gaps {
+        &self.ext.gaps
+    }
+
+    pub fn take_gaps(&mut self) -> Gaps {
+        std::mem::take(&mut self.ext.gaps)
+    }
+
+    /// Node calls made while running.
+    pub fn fetches(&self) -> u64 {
+        self.ext.fetches
+    }
+
+    pub fn seconds(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    /// Run blocks until `target` blocks after the snapshot; the subnets there.
+    pub fn advance_to(&mut self, target: u64) -> BTreeMap<u16, SubnetSample> {
+        let Self { ext, scenario, block0, offset, nets, growth, first, cost, started, .. } = self;
+        ext.execute_with(|| {
+            while *offset < target {
+                *offset += 1;
+                let n = *block0 + *offset;
+                System::set_block_number(n as u32);
+                System::reset_events();
+                let step = Instant::now();
+                if let Err(e) = Subtensor::block_step() {
+                    log::warn!("block_step at {n}: {e}");
+                }
+                let step = step.elapsed().as_secs_f64();
+                if let Scenario::SellPressure { root_sell_share } = *scenario {
+                    apply_sell_pressure(nets, root_sell_share);
+                }
+                let mut epochs = 0;
+                for &net in nets.iter() {
+                    if LastEpochBlock::<Runtime>::get(net) == n {
+                        epochs += 1;
+                        *growth.entry(u16::from(net)).or_default() += epoch_growth(net);
+                    }
+                }
+                cost.add(step, epochs);
+                if *offset == 1 {
+                    record_first(first);
+                }
+                if *offset % PROGRESS_EVERY == 0 {
+                    log::debug!(
+                        "{}: day {} after {:.0} s; {}",
+                        scenario.name(),
+                        *offset / BLOCKS_PER_DAY,
+                        started.elapsed().as_secs_f64(),
+                        cost.take()
+                    );
+                }
+            }
+            sample(growth)
+        })
+    }
+}
+
+/// Exercise every code path the simulation can take within a few blocks:
+/// all subnets' epochs at once (normally spread over their tempos), the
+/// emission gate update, the sell-pressure swaps and the sampling reads.
+/// Used only to discover the state to load; its results are discarded.
+pub fn probe(snap: &Snapshot) -> Gaps {
+    let mut ext = externalities(snap);
+    let gate_block = (snap.block / 360 + 1) * 360;
+    ext.execute_with(|| {
+        let nets = netuids();
+        let growth = BTreeMap::new();
+        let _ = sample(&growth);
+        MaxEpochsPerBlock::<Runtime>::put(u8::MAX);
+        for &n in &nets {
+            PendingEpochAt::<Runtime>::insert(n, snap.block + 1);
+        }
+        for n in [snap.block + 1, gate_block] {
+            System::set_block_number(n as u32);
+            System::reset_events();
+            let _ = Subtensor::block_step();
+            let _ = with_transaction(|| -> TransactionOutcome<Result<(), DispatchError>> {
+                apply_sell_pressure(&nets, 1.0);
+                TransactionOutcome::Rollback(Ok(()))
+            });
+            for &net in &nets {
+                let _ = epoch_growth(net);
+            }
+            let _ = sample(&growth);
+        }
+    });
+    ext.gaps
+}
+
+/// Pool after selling `alpha` (whole α), through the runtime's swap, undone
+/// afterwards: (TAO left in the pool, price after). Run inside `execute_with`.
+pub fn pool_after_sale(netuid: NetUid, alpha: f64) -> (f64, f64) {
+    let mut out = (SubnetTAO::<Runtime>::get(netuid).to_u64() as f64 / RAO, 0.0);
+    let _ = with_transaction(|| -> TransactionOutcome<Result<(), DispatchError>> {
+        if alpha >= 1e-9 {
+            let _ =
+                Subtensor::swap_alpha_for_tao(netuid, AlphaBalance::from((alpha * RAO) as u64), TaoBalance::ZERO, true);
+        }
+        out = (
+            SubnetTAO::<Runtime>::get(netuid).to_u64() as f64 / RAO,
+            Swap::current_alpha_price(netuid).to_num::<f64>(),
+        );
+        TransactionOutcome::Rollback(Ok(()))
+    });
+    out
+}
