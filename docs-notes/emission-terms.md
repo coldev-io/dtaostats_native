@@ -26,7 +26,9 @@ The values come only from the runtime's own public functions, run on the seed st
 
 ## Checks
 
-After the step, the step compares its values with the hook it replays. A value it cannot check is never written as a number: it is null in the file, with its reason, and the loop copies that reason to `meta.native_null_reasons.observed`.
+After the step, the step compares its values with the hook it replays. A value whose guard fails is never written as a number: it is null in the file, with its reason, and the loop copies that reason to `meta.native_null_reasons.observed`. No value is taken from a log line; the lines are only compared. Not every value has a guard of its own: the burn, recycle and gamma parts of `etao` have no hook line, so they are checked only through their base, `alpha_out`.
+
+When a failure nulls a key (no file, a bad file, a failed guard, a panic), the loop logs one WARN line naming the keys, the first block and the reason. It logs it again only when the failing keys change, and one INFO line when the terms are whole again. A null that comes from the data (a row the hook does not gate, an S0 not above 0) logs nothing.
 
 - **The hook's debug lines.** Three of them must equal the same lines made from these values:
   - "Running coinbase for block ... with block emission ...";
@@ -34,11 +36,15 @@ After the step, the step compares its values with the hook it replays. A value i
   - "Subnet emissions".
   If any line fails, every value in the file is null.
 - **alpha_out.** Each emit-set subnet's floored `alpha_out` must equal `SubnetAlphaOutEmission` after the step. If one fails, that subnet's `etao` is null.
+- **The owner, validator and miner parts.** The hook logs `owner_cut_i`, `total_validator_alpha` and `pending_server_alpha` for each emit-set subnet, in the order of the emit set. Each must equal the same line made from our unfloored part.
+  - If the number of lines is wrong, every `etao` is null.
+  - If one subnet's lines differ, that subnet's `etao` is null.
 - **a.** The hook logs `pending_validator_alpha: <U96F32>` once for each emit-set subnet, in the order of the emit set. The whole part of each line must equal that subnet's `a`.
   - If the number of lines is wrong, every `a` is null.
   - If one line differs, that subnet's `a` is null.
   - Either way, the yields on those rows are null with the same reason.
-- **Golden blocks.** On both golden blocks every guard holds: 128 of 128 `a` lines are equal, and there are no nulls. The candidate pins do not move.
+- **Golden blocks.** On both golden blocks every guard holds: 128 of 128 `alpha_out`, part and `a` lines are equal, and the only nulls are the gate's. The candidate pins do not move.
+- **Pins.** `tests/golden.sh` pins the sha12 of the terms file on both golden blocks, so the values are checked with no outside file. It also pins the step's runtime log, which the terms leave as it was because they run with the log off.
 - **The Python program's golden-2 file** (read in place, never copied). The four yields are equal on all 128 rows, along with the three keys above. The share and the gate are covered in the last section.
 
 ## Cost
