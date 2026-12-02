@@ -67,7 +67,7 @@ META_NULL_REASONS = {
     "labels": "the group labels do not fit: next here is the state of H+1 after any epoch drain",
     "rejected_lots": "the native simulation reports no rejected claim slices",
     "selfcheck": "no runtime self-check; the live next-block meter (native_meter) checks the replay instead",
-    "oracle": NO_SIM, "sim_block": NO_SIM, "sim_age_blocks": NO_SIM, "horizons_reached": NO_SIM,
+    "oracle": NO_SIM, "sim_block": NO_SIM, "sim_age_blocks": NO_SIM, "native_horizons_reached": NO_SIM,
     "native_meter": "no meter: the block before this one was not processed just before it",
     "native_step_s": NO_REPLAY, "native_seed_sha12": NO_REPLAY, "native_drained": NO_REPLAY,
     "not_started": NO_REPLAY, "alpha_held_source": NO_REPLAY,
@@ -397,7 +397,7 @@ def build_meta(*, info, counters, wall_seconds, version, horizons, sim, carried,
                step_s, binary_sha12, seed_sha12, drained, meter_now, meter_total, observed_nulls=None,
                top_nulls=None):
     """meta: the Python program's key names, with this program's value where it has one and null
-    where it has none; then keys of its own (stale, horizons_reached, native_...). Every null is
+    where it has none; then keys of its own (the stale keys and the native_ keys). Every null is
     named in native_null_reasons with its reason (or, for yield_4wpct and sim, in model_pending)."""
     sim_block = sim["sim_block"] if carried else None
     pending = set()
@@ -426,7 +426,7 @@ def build_meta(*, info, counters, wall_seconds, version, horizons, sim, carried,
         "horizons": list(horizons),
         "sim_block": sim_block,
         "sim_age_blocks": None if sim_block is None else info["block"] - sim_block,
-        "horizons_reached": list(sim["horizons_reached"]) if carried else None,
+        "native_horizons_reached": list(sim["horizons_reached"]) if carried else None,
         "native_binary_sha12": binary_sha12,
         "native_drained": drained,
         "native_meter": meter_now,

@@ -556,9 +556,9 @@
         "horizons",
         "sim_block",
         "sim_age_blocks",
-        "horizons_reached",
         "native_binary_sha12",
         "native_drained",
+        "native_horizons_reached",
         "native_meter",
         "native_meter_total",
         "native_null_reasons",
@@ -720,7 +720,7 @@
           ],
           "description": "block - sim_block."
         },
-        "horizons_reached": {
+        "native_horizons_reached": {
           "type": [
             "array",
             "null"

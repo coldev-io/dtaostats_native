@@ -1305,7 +1305,7 @@ class Simulation(unittest.TestCase):
         h.at(2)
         doc = h.latest()
         self.assertEqual((doc["meta"]["sim_block"], doc["meta"]["sim_age_blocks"]), (B, 2))
-        self.assertEqual(doc["meta"]["horizons_reached"], [7200, 50400, 201600])
+        self.assertEqual(doc["meta"]["native_horizons_reached"], [7200, 50400, 201600])
         self.assertEqual(doc["meta"]["oracle"], "maintained")
         row = doc["sn1"]
         self.assertEqual(row["sim"]["none"]["7200"], {"alpha_yield_pct": 1.5, "price_drop_pct": 0.25})
@@ -1402,14 +1402,14 @@ class Simulation(unittest.TestCase):
         self.assertTrue(wait_for(lambda: os.path.exists(result)))
         h.at(1)
         doc = h.latest()
-        self.assertEqual(doc["meta"]["horizons_reached"], [7200])
+        self.assertEqual(doc["meta"]["native_horizons_reached"], [7200])
         self.assertEqual(len(h.capture.lines("INFO", "flags=sim_updated")), 1)
         sim = doc["sn1"]["sim"]["none"]
         self.assertEqual(sim["7200"]["alpha_yield_pct"], 1.5)
         self.assertEqual(sim["50400"], {"alpha_yield_pct": None, "price_drop_pct": None, "reason": "not reached yet"})
         self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "finished"))
         h.at(2)
-        self.assertEqual(h.latest()["meta"]["horizons_reached"], [7200, 50400, 201600])
+        self.assertEqual(h.latest()["meta"]["native_horizons_reached"], [7200, 50400, 201600])
 
     def test_a_saved_simulation_is_carried_after_a_restart_only_within_7200_blocks(self):
         B = GOLDEN["golden2"]
