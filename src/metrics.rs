@@ -167,17 +167,21 @@ pub fn dry_run<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Sell `amount` alpha into the pool through the chain's own swap path, in chunks the
-/// swap engine accepts. Fees are dropped: this measures the pool, not a trader.
-fn sell_alpha(netuid: NetUid, mut amount: u64) {
+/// swap engine accepts. Returns the TAO received. Measurements drop the fees: they
+/// measure the pool, not a trader.
+pub fn sell_alpha(netuid: NetUid, mut amount: u64, drop_fees: bool) -> f64 {
     let min_price = <Swap as SwapHandler>::min_price::<TaoBalance>();
+    let mut received = 0;
     while amount > 0 {
         let cap = u64::from(<Swap as SwapHandler>::max_swap_input::<GetTaoForAlpha>(netuid));
         let chunk = amount.min(cap.max(1));
-        if SubtensorModule::swap_alpha_for_tao(netuid, chunk.into(), min_price, true).is_err() {
-            break;
+        match SubtensorModule::swap_alpha_for_tao(netuid, chunk.into(), min_price, drop_fees) {
+            Ok(r) => received += u64::from(r.amount_paid_out),
+            Err(_) => break,
         }
         amount -= chunk;
     }
+    received as f64 / UNIT
 }
 
 fn buy_alpha(netuid: NetUid, tao_amount: u64) -> u64 {
@@ -194,7 +198,7 @@ pub fn spot(netuid: NetUid) -> f64 {
 /// TAO left in the pool, and the spot price, after all alpha but the protocol's was sold.
 fn dump(netuid: NetUid, sellable: u64) -> (f64, f64) {
     dry_run(|| {
-        sell_alpha(netuid, sellable);
+        sell_alpha(netuid, sellable, true);
         (tao(st::SubnetTAO::<Runtime>::get(netuid)), spot(netuid))
     })
 }
@@ -251,7 +255,7 @@ fn equilibrium(netuid: NetUid, base: u64) -> (f64, f64) {
         // Holders sell until the price falls to the (rising) liquidation price.
         let gap_sell = |amount: u64| {
             dry_run(|| {
-                sell_alpha(netuid, amount);
+                sell_alpha(netuid, amount, true);
                 (spot(netuid) - liq(-(amount as i128)), spot(netuid))
             })
         };

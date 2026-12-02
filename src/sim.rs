@@ -181,15 +181,21 @@ impl MinerSellers {
     }
 }
 
-/// Root dividends sold as soon as they reach a beta basket. The basket flush credits
-/// one hotkey's queued dividends per block (`flush_pending_basket_deposits_block`) to the
-/// basket escrow account's stake; whatever that stake gained in the block is unstaked.
+/// Root dividends sold as they reach the beta baskets. The basket flush credits one
+/// hotkey's queued dividends per block (`flush_pending_basket_deposits_block`) to the
+/// basket escrow account's stake; whatever that stake gained is taken out of it, as an
+/// unstake would, and sold on its subnet every [`ROOT_SELL_EVERY`] blocks in one swap
+/// per subnet (one swap per credited hotkey and subnet would cost ~100 swaps a block).
 #[derive(Default)]
 struct RootSellers {
     escrow: Option<AccountId>,
     watched: Vec<(AccountId, NetUid, u64)>,
+    owed: BTreeMap<NetUid, u64>,
     sold_tao: f64,
 }
+
+/// Blocks between the root dividend sales of the `RootSell` scenarios.
+const ROOT_SELL_EVERY: u64 = 10;
 
 impl RootSellers {
     fn escrow_stake(&self, hotkey: &AccountId, netuid: NetUid) -> u64 {
@@ -216,25 +222,23 @@ impl RootSellers {
         }
     }
 
-    fn after_block(&mut self) {
-        let min_price = <Swap as SwapHandler>::min_price::<TaoBalance>();
+    fn after_block(&mut self, n: u64) {
         for (hotkey, netuid, before) in std::mem::take(&mut self.watched) {
             let now = self.escrow_stake(&hotkey, netuid);
-            if now <= before {
-                continue;
+            if now > before {
+                let escrow = self.escrow.as_ref().expect("set before use");
+                let taken = SubtensorModule::decrease_stake_for_hotkey_and_coldkey_on_subnet(
+                    &hotkey,
+                    escrow,
+                    netuid,
+                    (now - before).into(),
+                );
+                *self.owed.entry(netuid).or_default() += u64::from(taken);
             }
-            let escrow = self.escrow.as_ref().expect("set before use");
-            if let Ok(tao) = SubtensorModule::unstake_from_subnet(
-                &hotkey,
-                escrow,
-                escrow,
-                netuid,
-                (now - before).into(),
-                min_price,
-                false,
-                false,
-            ) {
-                self.sold_tao += u64::from(tao) as f64 / 1e9;
+        }
+        if n % ROOT_SELL_EVERY == 0 {
+            for (netuid, alpha) in std::mem::take(&mut self.owed) {
+                self.sold_tao += metrics::sell_alpha(netuid, alpha, false);
             }
         }
     }
@@ -290,7 +294,7 @@ pub fn simulate(mut ext: impl State, header: &Header, days: u32, scenario: Scena
                 sellers.after_block(n);
             }
             if root_sells {
-                root.after_block();
+                root.after_block(n);
             }
             header
         });
