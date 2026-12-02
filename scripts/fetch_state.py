@@ -25,10 +25,9 @@ PAGE = 1000
 
 # The storage items `dtaostats-native` leaves out of a scrape (SKIPPED in src/chain.rs):
 # large, and read neither by empty blocks nor by the metrics. twox128(pallet) ++
-# twox128(item); their key ranges are skipped without listing them.
+# twox128(item); their key ranges are skipped without listing them. The per-coldkey
+# stake shares (SubtensorModule::AlphaV2 / Alpha) are kept: the basket flush reads them.
 SKIP = [
-    "658faa385070e074c85bf6b568cf0555421d8174603a6a6036511a7619b402f0",  # SubtensorModule::AlphaV2
-    "658faa385070e074c85bf6b568cf05557261f9a8fde18018cccf70368697902f",  # SubtensorModule::Alpha
     "1da53b775b270400e7e61ed5cbc5a146ea70f53d5a3306ce02aaf97049cf181a",  # EVM::AccountCodes
     "1da53b775b270400e7e61ed5cbc5a146cb5f006a99fd48a3b9f7ba4415e5543c",  # EVM::AccountCodesMetadata
     "1da53b775b270400e7e61ed5cbc5a146ab1160471b1418779239ba8e2b847e42",  # EVM::AccountStorages

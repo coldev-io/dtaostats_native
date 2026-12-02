@@ -302,12 +302,27 @@ struct RootSellers {
     /// Last block: alpha taken out of the baskets, and (alpha, TAO) sold, per subnet.
     last_taken: BTreeMap<NetUid, u64>,
     last_sold: BTreeMap<NetUid, (u64, f64)>,
+    /// Blocks whose flush found queued root dividends, and those that credited any.
+    flushes: u32,
+    credited_flushes: u32,
+    warned: bool,
 }
 
 /// Blocks between the root dividend sales of the `RootSell` scenarios.
 const ROOT_SELL_EVERY: u64 = 10;
 
+/// Flushes of queued root dividends without a single credit after which the root-sells
+/// scenario is reported as broken: mainnet has ~60 queued validator hotkeys, so this is
+/// several full rounds of the flush cursor. The pallet re-queues a credit it cannot value
+/// (missing stake rows, for one) with a debug log only.
+pub(crate) const ROOT_FLUSH_STALL: u32 = 200;
+
 impl RootSellers {
+    /// Root dividends were queued again and again but never credited to a basket.
+    fn stalled(&self) -> bool {
+        self.flushes >= ROOT_FLUSH_STALL && self.credited_flushes == 0
+    }
+
     fn escrow_stake(&self, hotkey: &AccountId, netuid: NetUid) -> u64 {
         let escrow = self.escrow.as_ref().expect("set before use");
         u64::from(SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(hotkey, escrow, netuid))
@@ -335,6 +350,9 @@ impl RootSellers {
     fn after_block(&mut self, n: u64) {
         self.last_taken.clear();
         self.last_sold.clear();
+        if !self.watched.is_empty() {
+            self.flushes += 1;
+        }
         for (hotkey, netuid, before) in std::mem::take(&mut self.watched) {
             let now = self.escrow_stake(&hotkey, netuid);
             if now > before {
@@ -348,6 +366,18 @@ impl RootSellers {
                 *self.owed.entry(netuid).or_default() += u64::from(taken);
                 *self.last_taken.entry(netuid).or_default() += u64::from(taken);
             }
+        }
+        if !self.last_taken.is_empty() {
+            self.credited_flushes += 1;
+        }
+        if self.stalled() && !self.warned {
+            self.warned = true;
+            log::warn!(
+                "root sells: {} basket flushes of queued root dividends credited nothing; \
+                 the state is probably missing storage the flush reads (per-coldkey stake), \
+                 so this run sells no root dividends",
+                self.flushes
+            );
         }
         if n % ROOT_SELL_EVERY == 0 {
             for (netuid, alpha) in std::mem::take(&mut self.owed) {
@@ -448,6 +478,10 @@ pub struct Trajectory {
     pub tao_locked: BTreeMap<u32, f64>,
     pub blocks: u32,
     pub seconds: f64,
+    /// Root-sells scenarios: TAO the root dividend sales returned, and whether the basket
+    /// flush never credited the queued dividends (see [`ROOT_FLUSH_STALL`]).
+    pub root_sold_tao: f64,
+    pub root_stalled: bool,
 }
 
 /// Called with the trajectory so far after each checkpoint (horizon).
@@ -525,11 +559,15 @@ pub fn simulate(
         }
     }
     log::info!(
-        "sim [{}]: done; sold for {:.1} TAO by root, {:.1} TAO by miners",
+        "sim [{}]: done; sold for {:.1} TAO by root ({} of {} basket flushes credited), {:.1} TAO by miners",
         scenario.name(),
         root.sold_tao,
+        root.credited_flushes,
+        root.flushes,
         sellers.sold_tao
     );
+    traj.root_sold_tao = root.sold_tao;
+    traj.root_stalled = root.stalled();
     traj.blocks = total;
     traj.seconds = started.elapsed().as_secs_f64();
     traj

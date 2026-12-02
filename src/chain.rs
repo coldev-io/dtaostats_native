@@ -16,14 +16,18 @@ use substrate_rpc_client::{ClientT, WsClient, rpc_params, ws_client};
 
 pub type Ext = RemoteExternalities<Block>;
 
-/// Storage items left out of the scrape. They are large and never read by block
+/// Storage items left out of the scrape. They are never read by block
 /// initialisation/finalisation nor by the metrics, so they only cost node bandwidth.
 /// Everything else (including items added by future runtimes) is fetched.
+///
+/// The per-coldkey stake shares (`SubtensorModule::AlphaV2`) are NOT skipped: the
+/// per-block basket flush (`flush_pending_basket_deposits_block`) values and credits root
+/// dividends through the basket escrow coldkey's stake
+/// (`get_stake_for_hotkey_and_coldkey_on_subnet`). Without those rows every credit is
+/// re-queued (logged at debug level only) and no root dividend ever reaches a basket.
+/// (The legacy `Alpha` map is only a storage alias of a migration, read when
+/// `LegacyAlphaCompatibility` is on, which the runtime sets to false.)
 const SKIPPED: &[(&str, &str)] = &[
-    // Per-coldkey stake shares: emissions credit hotkeys, coldkeys are only touched by
-    // extrinsics, which the simulation does not run.
-    ("SubtensorModule", "AlphaV2"),
-    ("SubtensorModule", "Alpha"),
     // EVM / contracts code and storage.
     ("EVM", "AccountCodes"),
     ("EVM", "AccountCodesMetadata"),

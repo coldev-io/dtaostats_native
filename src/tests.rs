@@ -15,7 +15,7 @@ use sp_runtime::{
     traits::{Dispatchable, Header as _},
 };
 use sp_state_machine::{Backend, TestExternalities};
-use subtensor_runtime_common::{AccountId, NetUid, NetUidStorageIndex};
+use subtensor_runtime_common::{AccountId, AlphaBalance, NetUid, NetUidStorageIndex};
 
 use crate::{
     flat::{self, FlatExt, State},
@@ -380,6 +380,45 @@ fn scrape_plan_covers_storage_values() {
     assert!(keys.contains(&timestamp.prefix), "storage values are fetched as keys");
     assert!(!prefixes.contains(&timestamp.prefix));
     assert!(keys.contains(&b":code".to_vec()));
+}
+
+#[test]
+fn scrape_plan_keeps_the_stake_rows_the_basket_flush_reads() {
+    // The basket flush values root dividends through the escrow coldkey's stake
+    // (AlphaV2): a lean state without it sold no root dividends.
+    let (prefixes, _) = crate::chain::scrape_plan();
+    for item in [&b"AlphaV2"[..], b"TotalHotkeyAlpha", b"PendingBasketDeposits"] {
+        let prefix = [twox_128(b"SubtensorModule"), twox_128(item)].concat();
+        assert!(prefixes.contains(&prefix), "{} is fetched", String::from_utf8_lossy(item));
+    }
+}
+
+#[test]
+fn root_sell_scenario_sells_queued_root_dividends() {
+    // A root validator with a root dividend waiting in the basket queue: the flush credits
+    // it to the basket and the root-sells scenario sells it; the hold scenario does not.
+    let (mut ext, header, netuid) = small_chain();
+    ext.execute_with(|| {
+        // Genesis leaves staking on root disabled (mainnet has it on).
+        pallet_subtensor::SubtokenEnabled::<Runtime>::insert(NetUid::ROOT, true);
+        dispatch(&coldkey(), pallet_subtensor::Call::root_register { hotkey: hotkey() });
+        dispatch(
+            &staker(),
+            pallet_subtensor::Call::add_stake { hotkey: hotkey(), netuid: NetUid::ROOT, amount_staked: (1_000 * TAO).into() },
+        );
+        pallet_subtensor::PendingBasketDeposits::<Runtime>::insert(hotkey(), netuid, AlphaBalance::from(50 * TAO));
+    });
+    ext.commit_all().expect("commit");
+    let base = flat::base_from(&mut ext).expect("flat copy");
+    let none = &|_: &sim::Trajectory| {};
+    let sell = sim::simulate(FlatExt::new(base.clone()), &header, &[50], sim::Scenario::RootSell, none);
+    assert!(sell.root_sold_tao > 0.0, "root dividends sold: {}", sell.root_sold_tao);
+    assert!(!sell.root_stalled);
+    let hold = sim::simulate(FlatExt::new(base), &header, &[50], sim::Scenario::Hold, none);
+    assert_eq!(hold.root_sold_tao, 0.0);
+    let (p_sell, _) = sell.samples[&50][&u16::from(netuid)];
+    let (p_hold, _) = hold.samples[&50][&u16::from(netuid)];
+    assert!(p_sell < p_hold, "selling lowers the price: {p_sell} vs {p_hold}");
 }
 
 #[test]
