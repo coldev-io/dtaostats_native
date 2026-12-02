@@ -123,6 +123,9 @@ pub fn parse_args(a: &[String]) -> Result<SimArgs, String> {
     let mut i = 3;
     while i < a.len() {
         let v = a.get(i + 1).cloned().ok_or_else(|| format!("{} needs a value", a[i]))?;
+        if v.starts_with("--") {
+            return Err(format!("{} needs a value, not the option {v}", a[i]));
+        }
         match a[i].as_str() {
             "--label" => label = Some(v),
             "--blocks" => blocks = Some(v.parse::<u32>().map_err(|_| format!("--blocks {v} is not a block count"))?),
@@ -371,6 +374,7 @@ fn assumptions(oracle: Oracle, corrections: bool) -> Vec<&'static str> {
             "the miner burned ratio is held at its start-block value",
             "at a drain, the withheld miner share of the set-aside server alpha is recycled or burned per the subnet's recycle-or-burn setting (unset means burn); the rest is alpha held",
             "root dividends are alpha held, unsold",
+            "after a drain correction the stored root proportion is recomputed from the corrected alpha outstanding",
             "validator alpha credited to nobody by the empty-neuron epoch stays outstanding, as real stake would",
         ]);
     } else {
@@ -613,8 +617,21 @@ fn plan(a: &SimArgs, seed: &crate::Seed, decls: &str, at: AtB, log_path: &Path) 
     let shield = crate::prefix("MevShield", "CounterForPendingExtrinsics");
     let q_agenda = queue_status(&seed.kv, &agenda, |raw| Compact::<u32>::decode(&mut &raw[..]).ok().map(|c| u64::from(c.0)));
     let q_shield = queue_status(&seed.kv, &shield, |raw| <[u8; 4]>::try_from(raw).ok().map(|b| u64::from(u32::from_le_bytes(b))));
-    let queue_flag = [&q_agenda, &q_shield].iter().any(|q| q.as_u64().is_some_and(|c| c > 0));
-    let queues = json!({ "scheduler_agenda_next_block": q_agenda, "encrypted_extrinsics_pending": q_shield });
+    // The subnet lifecycle queues on_idle works through: dissolution clean-up and network
+    // registration (SCALE vectors: a compact length first), and a clean-up in progress.
+    let vec_len = |raw: &[u8]| Compact::<u32>::decode(&mut &raw[..]).ok().map(|c| u64::from(c.0));
+    let q_dissolve = queue_status(&seed.kv, &crate::prefix("SubtensorModule", "DissolveCleanupQueue"), vec_len);
+    let q_dissolving =
+        queue_status(&seed.kv, &crate::prefix("SubtensorModule", "CurrentDissolveCleanupStatus"), |raw| (!raw.is_empty()).then_some(1));
+    let q_register = queue_status(&seed.kv, &crate::prefix("SubtensorModule", "NetworkRegistrationQueue"), vec_len);
+    let queue_flag = [&q_agenda, &q_shield, &q_dissolve, &q_dissolving, &q_register].iter().any(|q| q.as_u64().is_some_and(|c| c > 0));
+    let queues = json!({
+        "scheduler_agenda_next_block": q_agenda,
+        "encrypted_extrinsics_pending": q_shield,
+        "dissolve_cleanup_queue": q_dissolve,
+        "dissolve_cleanup_in_progress": q_dissolving,
+        "network_registration_queue": q_register,
+    });
     // Prefixes the decls declare as read in full that hold no key: an empty read and no read
     // look the same in a seed (it records no per-prefix read), so this is noted, not refused.
     let mut paged_notes = Vec::new();
@@ -681,6 +698,13 @@ struct Run<'a> {
     kinds: BTreeMap<&'static str, u64>,
     next_h: usize,
     t_all: Instant,
+    /// Per pending (validator, server, root): the drains that moved alpha (count, rao) and the
+    /// first of them.
+    nz: [(u64, u128); 3],
+    nz_first: [Option<DrainRow>; 3],
+    /// The first block with a committed gamma conversion (a GammaEmissionMinted event).
+    gm_first: Option<u32>,
+    root_prop_refreshes: u64,
 }
 
 impl Run<'_> {
@@ -707,6 +731,8 @@ impl Run<'_> {
         m.insert("corrections".into(), self.corr.counts());
         m.insert("correction_amounts_rao".into(), self.corr.amounts());
         m.insert("oracle_writes".into(), json!(self.corr.oracle));
+        m.insert("root_prop_refreshes".into(), json!(self.root_prop_refreshes));
+        m.insert("gamma_conversions_committed".into(), json!(self.kinds.get("gamma_emission_minted").copied().unwrap_or(0)));
         m.insert("seed_sha12".into(), json!(self.shas[0]));
         m.insert("decls_sha12".into(), json!(self.shas[1]));
         m.insert("binary_sha12".into(), json!(self.shas[2]));
@@ -794,6 +820,15 @@ impl Run<'_> {
                 writeln!(self.dlog, "{},{},{item},{}", d.block, d.netuid, d.drained_rao).expect("drain log row");
             }
         }
+        for (i, res) in [&rv, &rs, &rr].into_iter().enumerate() {
+            for d in res.drains.iter().filter(|d| d.drained_rao > 0) {
+                self.nz[i].0 += 1;
+                self.nz[i].1 += u128::from(d.drained_rao);
+                if self.nz_first[i].is_none() {
+                    self.nz_first[i] = Some(*d);
+                }
+            }
+        }
         self.drains_v.extend(rv.drains.iter().copied());
         let n_drains = [rv.drains.len(), rs.drains.len(), rr.drains.len()];
         for (i, res) in [rv, rs, rr].into_iter().enumerate() {
@@ -805,6 +840,12 @@ impl Run<'_> {
         let mut bc = [0u64; 6];
         if self.a.corrections {
             self.correct(t, &evs, &stepped, &server_drained, &root_drained, &gap0, &mut bc);
+            if bc[1] > 0 || bc[3] > 0 {
+                // The chain stored RootProp in its hook from the uncorrected alpha outstanding;
+                // recompute it from the corrected state (block_step.rs update_root_prop).
+                SubtensorModule::update_root_prop();
+                self.root_prop_refreshes += 1;
+            }
         }
         if self.a.oracle == Oracle::Maintained {
             self.feed(t);
@@ -852,6 +893,9 @@ impl Run<'_> {
                     _ => {}
                 }
             }
+        }
+        if gm > 0 && self.gm_first.is_none() {
+            self.gm_first = Some(t);
         }
         for (k, v) in [("events", events), ("gamma_emission_minted", gm), ("epoch_deferred", def), ("epoch_skipped", skip)] {
             *self.kinds.entry(k).or_default() += v;
@@ -1127,7 +1171,7 @@ pub fn cmd_simulate(argv: &[String]) {
         p.emit.len(),
         shas[0]
     );
-    debug(&format!("queues at the start block: {} flag={}", p.queues, p.queue_flag));
+    println!("INFO queues at start {} flag={}", p.queues, p.queue_flag);
     for n in &p.paged_notes {
         debug(n);
     }
@@ -1212,6 +1256,10 @@ pub fn cmd_simulate(argv: &[String]) {
         kinds: BTreeMap::new(),
         next_h: 0,
         t_all,
+        nz: [(0, 0); 3],
+        nz_first: [None; 3],
+        gm_first: None,
+        root_prop_refreshes: 0,
     };
     let t_loop = Instant::now();
     {
@@ -1239,8 +1287,9 @@ impl Run<'_> {
         self.csv.flush().expect("csv flush");
         self.dlog.flush().expect("drain log flush");
         log::logger().flush();
-        if self.chk.n_errors > 0 {
-            println!("INFO checkpoint horizon={h} block={t} skipped: {} check error(s) so far", self.chk.n_errors);
+        let so_far = self.errors_so_far();
+        if so_far > 0 {
+            println!("INFO checkpoint horizon={h} block={t} skipped: {so_far} check error(s) so far");
             return;
         }
         let path = self.outd.join(format!("sim-{}.upto-{h}.json", self.label));
@@ -1252,6 +1301,34 @@ impl Run<'_> {
             path.display(),
             crate::sha12(&body)
         );
+    }
+
+    /// The check errors found so far: the harness checks and the per-item drain checks.
+    fn errors_so_far(&self) -> u64 {
+        self.chk.n_errors + self.tots.iter().map(|t| t.n_errors).sum::<u64>()
+    }
+
+    /// What the run exercised: per pending, the drains and those that moved alpha (with the
+    /// first), the committed gamma conversions and the correction amounts.
+    fn coverage_line(&self) -> String {
+        let mut parts = Vec::new();
+        for (i, name) in ["validator", "server", "root"].iter().enumerate() {
+            let first = self.nz_first[i].map(|d| format!("netuid{}@{}:{}", d.netuid, d.block, d.drained_rao)).unwrap_or_else(|| "none".into());
+            parts.push(format!(
+                "{name}_drains={} {name}_nonzero={} {name}_nonzero_rao={} {name}_first_nonzero={first}",
+                self.tots[i].drains, self.nz[i].0, self.nz[i].1
+            ));
+        }
+        format!(
+            "INFO coverage epochs={} {} gamma_conversions_committed={} first_gamma_block={} root_prop_refreshes={} correction_counts={} correction_amounts_rao={}",
+            self.epochs.values().sum::<u64>(),
+            parts.join(" "),
+            self.kinds.get("gamma_emission_minted").copied().unwrap_or(0),
+            self.gm_first.map(|b| b.to_string()).unwrap_or_else(|| "none".into()),
+            self.root_prop_refreshes,
+            self.corr.counts(),
+            self.corr.amounts()
+        )
     }
 
     /// The run-level checks, the logs and the final file.
@@ -1326,6 +1403,7 @@ impl Run<'_> {
         if let Some(p) = &self.a.state_dump {
             crate::dump_state(ext, Path::new(p));
         }
+        println!("{}", self.coverage_line());
         let ok = self.chk.n_errors == 0;
         if ok {
             let body = self.result(&self.a.horizons, true, self.a.blocks);
@@ -1408,6 +1486,18 @@ mod tests {
         assert!(parse_args(&args(&v)).is_ok());
         let e = parse_args(&args(&["s.json", "d.txt", "o", "--label", "x", "--blocks", "10", "--horizons", "10", "--oracle", "held"]));
         assert!(e.unwrap_err().contains("maintained|frozen"));
+    }
+
+    #[test]
+    fn an_option_is_not_taken_as_a_value() {
+        let base = ["s.json", "d.txt", "o", "--label", "x", "--blocks", "10", "--horizons", "10"];
+        let mut v = base.to_vec();
+        v.extend(["--state-dump", "--scenario", "none"]);
+        let e = parse_args(&args(&v)).unwrap_err();
+        assert!(e.contains("--state-dump needs a value, not the option --scenario"), "{e}");
+        let mut v = base.to_vec();
+        v.extend(["--state-dump", "out/state.txt"]);
+        assert_eq!(parse_args(&args(&v)).unwrap().state_dump.as_deref(), Some("out/state.txt"));
     }
 
     #[test]
