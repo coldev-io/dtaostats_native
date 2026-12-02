@@ -1,8 +1,8 @@
 """The one-command start and its fake nodes, checked as files: no docker, no network.
 
-  - docker-compose.yml passes every setting of tools/loop/config.py to the loop, in config.py's order,
-    and nothing else;
-  - every setting there is a bare name (passed only when the shell sets it, so config.py's default
+  - docker-compose.yml passes every setting of tools/loop/config.py (DEFAULTS), then its eight
+    modelling choices (CHOICES), to the loop, in config.py's order, and nothing else;
+  - every name there is a bare name (passed only when the shell sets it, so config.py's default
     applies otherwise) except OUT_DIR and BIN, which are ${NAME:-<the Dockerfile's ENV value>}: the
     image's own path when the shell leaves them unset or empty;
   - both fake nodes (tools/drill/fake_node.py for the compose drill, tools/loop/fake_node.py for the
@@ -114,8 +114,9 @@ class ComposeEnvironment(unittest.TestCase):
         cls.env = environment_block(read(COMPOSE))
         cls.image_env = dockerfile_env(read(DOCKERFILE))
 
-    def test_every_setting_is_passed_in_config_order_and_nothing_else(self):
-        self.assertEqual(list(self.env), list(config.DEFAULTS))
+    def test_every_setting_and_choice_is_passed_in_config_order_and_nothing_else(self):
+        self.assertEqual(len(config.CHOICES), 8)
+        self.assertEqual(list(self.env), list(config.DEFAULTS) + list(config.CHOICES))
 
     def test_every_setting_but_the_image_paths_is_a_bare_name(self):
         for name, value in self.env.items():

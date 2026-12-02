@@ -15,11 +15,12 @@ services:
     # Nothing listens here, so no port is published.
     network_mode: host
     environment:
-      # Every setting of tools/loop/config.py, in its order there, passed in only when set in the
-      # shell; otherwise the loop's own default applies. A name set to nothing (NAME= in the shell or
-      # an .env file) reaches the loop as an empty value, which config.py also treats as unset.
-      # config.py holds every default in one place, the node address included. OUT_DIR and BIN are
-      # paths inside the image (the Dockerfile sets them). tests/test_compose.py checks this block.
+      # Every setting of tools/loop/config.py, then its eight modelling choices, in its order there,
+      # each passed in only when set in the shell or an .env file; otherwise the loop's own default
+      # applies. A name set to nothing (NAME= in the shell or an .env file) reaches the loop as an
+      # empty value, which config.py also treats as unset. config.py holds every default in one
+      # place, the node address included. OUT_DIR and BIN are paths inside the image (the Dockerfile
+      # sets them). tests/test_compose.py checks this block.
       # (The deploy values chosen for these settings come later from another branch; they go here.)
       NODE_URL:
       REQUEST_SPACING:
@@ -39,6 +40,16 @@ services:
       LOG_LEVEL:
       MAX_BLOCKS:
       MAX_CALLS:
+      # The Python program's eight modelling choices (config.CHOICES): their values and defaults are
+      # in config.py, and meta.choices records the ones in force.
+      ALPHA_OUT:
+      ALPHA_HELD:
+      ALPHA_BURNED:
+      ROOT_PROP:
+      BURN_PCT:
+      YIELD_BASE:
+      ROOT_SELL:
+      MINER_SELL:
     volumes:
       - data:/data
     read_only: true  # the loop writes only to the /data volume, and to /tmp in memory
