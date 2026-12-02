@@ -487,6 +487,26 @@ class InfoValues(unittest.TestCase):
                 document.info_values({**absent, **bad})
 
 
+class TopKeys(unittest.TestCase):
+    def test_the_observed_root_sell_counts_root_once_and_every_other_added_subnet(self):
+        seed = golden_seed("golden2")
+        sv = document.SeedValues(seed)
+        self.assertTrue(0 in seed["netuids"] and sv.flag("NetworksAdded", 0))  # root is an added netuid too
+
+        def key(n):
+            return seeder.map_key("SubtensorModule", "SubnetRootSellTao", "Identity", n)
+
+        self.assertTrue(all(seed["kv"].get(key(n)) in (None, "0x" + "00" * 8) for n in seed["netuids"]))
+        seed["kv"][key(0)] = "0x" + (7 * RAO).to_bytes(8, "little").hex()
+        seed["kv"][key(1)] = "0x" + (3).to_bytes(8, "little").hex()
+        api = fake_node.api_answers()
+        info = {"refund_block_raw": None, "block_emission_raw": api[seeder.BLOCK_EMISSION_API],
+                "subnet_to_prune_raw": api[seeder.SUBNET_TO_PRUNE_API]}
+        parts, _, _ = document.rows_at_h(seed)
+        totals = document.top_at_h(seed, parts, info)["totals"]
+        self.assertEqual(totals["root_sell_tao_observed_rao"], str(7 * RAO + 3))
+
+
 class DrainNote(unittest.TestCase):
     def test_the_rows_of_null_consensus_subnets_get_the_note(self):
         seed = golden_seed("golden2")

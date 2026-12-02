@@ -227,7 +227,7 @@ def top_at_h(seed, parts, info):
     """The Python program's top-level keys at H, in its order: the stored emission gate bar and bar
     rank; the block emission and the subnet to prune, from the two runtime API answers of the info
     post; and the totals (tao_in_total over the rows; root_sell_tao_observed_rao, SubnetRootSellTao
-    summed as that program sums it: root, then every added subnet, root included when added).
+    summed as that program sums it: over root and every added subnet, each netuid once).
     totals.root_sell_tao_per_block is null (meta.model_pending names it)."""
     kv, sv = seed["kv"], SeedValues(seed)
 
@@ -244,7 +244,7 @@ def top_at_h(seed, parts, info):
 
     bar = value("EmissionGateBar", 16)
     _, emission, prune = info_values(info)
-    added = [n for n in seed["netuids"] if sv.flag("NetworksAdded", n)]
+    added = [n for n in seed["netuids"] if n != 0 and sv.flag("NetworksAdded", n)]  # root is counted once, above
     root_sell = sv.uint("SubnetRootSellTao", 0, 8) + sum(sv.uint("SubnetRootSellTao", n, 8) for n in added)
     top = {
         "emission_gate_bar": bar / FRAC64,
