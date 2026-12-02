@@ -3,8 +3,8 @@
 //! Every simulated block goes through `Executive::initialize_block` (all `on_initialize`
 //! hooks: coinbase, epochs, basket flush, moving prices, ...), the timestamp inherent,
 //! and `Executive::finalize_block` (`on_idle`, `on_finalize`). No signed extrinsics are
-//! applied. On top of that, a scenario may sell alpha after each block through the same
-//! pallet function `remove_stake` uses:
+//! applied. On top of that, a scenario may sell alpha after each block through the
+//! pallet's swap (`swap_alpha_for_tao`, which `remove_stake` uses):
 //!
 //! * `Hold`: nobody trades; root dividends stay in the validators' beta baskets.
 //! * `RootSell`: every root dividend is claimed and sold as soon as it is credited to a
@@ -24,8 +24,7 @@ use node_subtensor_runtime::{
 use pallet_subtensor as st;
 use sp_consensus_aura::{AURA_ENGINE_ID, Slot};
 use sp_runtime::{Digest, DigestItem, traits::Header as _};
-use subtensor_runtime_common::{AccountId, NetUid, NetUidStorageIndex, TaoBalance};
-use subtensor_swap_interface::SwapHandler;
+use subtensor_runtime_common::{AccountId, NetUid, NetUidStorageIndex};
 
 use crate::{flat::State, metrics};
 
@@ -194,30 +193,31 @@ impl MinerSellers {
     }
 
     /// After block `n`: every miner on a subnet whose epoch ran sells what it gained.
+    /// The gains are taken out of the miners' stakes (as `remove_stake` would) and sold
+    /// in one swap per subnet: the same alpha into the same pool in the same block, so
+    /// the price path differs only by the fee rounding of one swap versus several,
+    /// while dozens of swaps per epoch were the most expensive part of this scenario.
     fn after_block(&mut self, n: u64) {
-        let min_price = <Swap as SwapHandler>::min_price::<TaoBalance>();
         for (netuid, stakes) in std::mem::take(&mut self.before) {
             if st::LastEpochBlock::<Runtime>::get(netuid) != n {
                 continue;
             }
+            let mut taken = 0u64;
             for (hotkey, before) in self.miners[&netuid].iter().zip(stakes) {
                 let now = u64::from(st::TotalHotkeyAlpha::<Runtime>::get(hotkey, netuid));
                 if now <= before {
                     continue;
                 }
                 let coldkey = st::Owner::<Runtime>::get(hotkey);
-                if let Ok(tao) = SubtensorModule::unstake_from_subnet(
+                taken += u64::from(SubtensorModule::decrease_stake_for_hotkey_and_coldkey_on_subnet(
                     hotkey,
-                    &coldkey,
                     &coldkey,
                     netuid,
                     (now - before).into(),
-                    min_price,
-                    false,
-                    false,
-                ) {
-                    self.sold_tao += u64::from(tao) as f64 / 1e9;
-                }
+                ));
+            }
+            if taken > 0 {
+                self.sold_tao += metrics::sell_alpha(netuid, taken, false);
             }
         }
     }
