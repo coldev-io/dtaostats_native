@@ -1,0 +1,175 @@
+"""Tests of the emission terms (the step's s3-terms-<label>.json and tools/loop/terms.py), offline.
+
+The reader's own tests need nothing. The tests marked needs_bin run the replay binary that
+LOOP_TEST_REAL_BIN names (tests/run.sh passes it) on the golden fixtures. The comparison with the
+Python program's own file on the golden-2 block also needs P2_GOLDEN2_JSON: the path of that file,
+which is read only (never copied into this repo) and must have the sha12 below; without it that
+test is skipped.
+Run: LOOP_TEST_REAL_BIN=<binary> unshare -rn python3 -I -B -m unittest discover -s tests -p test_terms.py
+"""
+import atexit
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from test_loop import FIX, GOLDEN, Harness, fake_node, golden_seed, legacy, needs_bin, read_json
+
+import terms  # noqa: E402  (tools/loop is on the path through test_loop)
+
+# The candidate pins of tests/golden.sh: the terms must not move them.
+PINS = {"golden1": "6a52e26f4cc1", "golden2": "028e3f96d663"}
+P2_FILE = os.environ.get("P2_GOLDEN2_JSON")
+P2_SHA12 = "f82439ca9add"  # the Python program's file on the golden-2 block, at its commit 8c40dc8c0c49
+needs_p2 = unittest.skipUnless(P2_FILE and os.path.isfile(P2_FILE), "P2_GOLDEN2_JSON names no file")
+
+GOOD = {"null_reasons": {}, "per_netuid": {
+    "1": {"in_emit_set": True, "tao_emission_rao": "464349",
+          "etao_rao": {"burn": "0", "recycle": "0", "owner": "179995422", "validator": "410002288",
+                       "miner": "410002288", "gamma": "0"}},
+    "2": {"in_emit_set": False, "tao_emission_rao": "0", "etao_rao": dict.fromkeys(terms.ETAO_PARTS, "0")}}}
+
+
+def write(d, doc):
+    path = os.path.join(d, "s3-terms-b1.json")
+    with open(path, "w") as f:
+        f.write(doc if isinstance(doc, str) else json.dumps(doc))
+    return path
+
+
+def rows(*netuids):
+    return {n: {"observed": dict.fromkeys(legacy.OBSERVED_KEYS)} for n in netuids}
+
+
+class Reader(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="terms-test-", dir=os.environ.get("TMPDIR"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def test_a_good_file_fills_the_three_keys_in_the_python_programs_form(self):
+        parts = rows(1, 2)
+        self.assertEqual(terms.fill(parts, write(self.dir, GOOD)), {})
+        o = parts[1]["observed"]
+        self.assertEqual((o["tao_emission"], o["tao_emission_rao"]), (464349 / 10**9, "464349"))
+        self.assertEqual(list(o["etao"]), [*terms.ETAO_PARTS, *(f"{p}_rao" for p in terms.ETAO_PARTS)])
+        self.assertEqual(o["etao"]["owner"], 0.179995422)
+        self.assertEqual(o["etao"]["validator_rao"], "410002288")
+        self.assertEqual(tuple(o), legacy.OBSERVED_KEYS)  # the order of the group is kept
+        o2 = parts[2]["observed"]
+        self.assertEqual((o2["tao_emission"], o2["etao"]["miner"], o2["etao"]["miner_rao"]), (0.0, 0.0, "0"))
+        # the keys this build does not give stay as they were
+        self.assertIsNone(o["emission_share"])
+
+    def test_no_file_leaves_the_keys_null_with_a_reason(self):
+        parts = rows(1)
+        why = terms.fill(parts, os.path.join(self.dir, "none.json"))
+        self.assertEqual(sorted(why), sorted(terms.KEYS))
+        self.assertTrue(all(v.startswith("the step wrote no emission-terms file") for v in why.values()))
+        self.assertTrue(all(parts[1]["observed"][k] is None for k in terms.KEYS))
+
+    def test_a_malformed_file_gives_no_value(self):
+        bad_rao = json.loads(json.dumps(GOOD))
+        bad_rao["per_netuid"]["1"]["tao_emission_rao"] = "12a"
+        bad_parts = json.loads(json.dumps(GOOD))
+        del bad_parts["per_netuid"]["1"]["etao_rao"]["gamma"]
+        too_big = json.loads(json.dumps(GOOD))
+        too_big["per_netuid"]["1"]["etao_rao"]["burn"] = str(1 << 64)
+        for doc in ("{not json", {"per_netuid": {}}, bad_rao, bad_parts, too_big):
+            with self.subTest(doc=str(doc)[:40]):
+                parts = rows(1, 2)
+                why = terms.fill(parts, write(self.dir, doc))
+                self.assertEqual(sorted(why), sorted(terms.KEYS))
+                self.assertTrue(all(parts[n]["observed"][k] is None for n in (1, 2) for k in terms.KEYS))
+
+    def test_the_files_own_nulls_keep_their_reasons_and_a_missing_row_is_named(self):
+        doc = json.loads(json.dumps(GOOD))
+        doc["per_netuid"]["2"]["etao_rao"] = None
+        doc["null_reasons"] = {"etao_rao": "guard: the floored alpha_out is not SubnetAlphaOutEmission at B+1 on sn2"}
+        parts = rows(1, 2, 3)
+        why = terms.fill(parts, write(self.dir, doc))
+        self.assertIsNone(parts[2]["observed"]["etao"])
+        self.assertEqual(parts[2]["observed"]["tao_emission_rao"], "0")
+        self.assertEqual(parts[1]["observed"]["etao"]["owner_rao"], "179995422")
+        self.assertEqual(why["etao"], doc["null_reasons"]["etao_rao"])
+        self.assertEqual(why["tao_emission"], "the step's emission-terms file has no row for this subnet")  # sn3
+
+
+_STEPS = {}
+
+
+def step(name):
+    """(the step's terms file, its s3-step file, the candidate's sha12) on one golden seed, run once."""
+    if name not in _STEPS:
+        out = tempfile.mkdtemp(prefix=f"terms-{name}-", dir=os.environ.get("TMPDIR"))
+        atexit.register(shutil.rmtree, out, True)
+        seed = os.path.join(FIX, name, f"seed-{GOLDEN[name]}.json")
+        p = subprocess.run([os.environ["LOOP_TEST_REAL_BIN"], "step", seed, name, out], capture_output=True,
+                           stdin=subprocess.DEVNULL, timeout=300)
+        assert p.returncode == 0, p.stderr.decode()[-500:]
+        with open(os.path.join(out, f"s3-terms-{name}.json"), "rb") as f:
+            data = f.read()
+        with open(os.path.join(out, f"candidate-{name}.json"), "rb") as f:
+            cand = hashlib.sha256(f.read()).hexdigest()[:12]
+        meta = read_json(os.path.join(out, f"s3-step-{name}.json"))
+        _STEPS[name] = (json.loads(data), hashlib.sha256(data).hexdigest()[:12], meta, cand)
+    return _STEPS[name]
+
+
+@needs_bin
+class Step(unittest.TestCase):
+    def test_every_guard_holds_on_both_golden_blocks_and_the_candidate_pins_hold(self):
+        for name in GOLDEN:
+            with self.subTest(name=name):
+                doc, sha, meta, cand = step(name)
+                self.assertEqual(cand, PINS[name])
+                self.assertEqual(meta["terms_sha12"], sha)
+                self.assertEqual((doc["block_b"], doc["block_b1"]), (GOLDEN[name], GOLDEN[name] + 1))
+                self.assertEqual(doc["guards"]["hook_lines"], {"Running coinbase for block": "equal",
+                                                               "Subnets to emit to": "equal",
+                                                               "Subnet emissions": "equal"})
+                aoe = doc["guards"]["alpha_out_emission"]
+                self.assertEqual((aoe["checked"], aoe["equal"], aoe["differ"]), (128, 128, []))
+                self.assertEqual(doc["null_reasons"], {})
+                # a row for every subnet of the seed but root; the 128 of the emit set are the ones
+                # the hook pays, every other row is 0
+                seed = golden_seed(name)
+                self.assertEqual(sorted(map(int, doc["per_netuid"])), sorted(n for n in seed["netuids"] if n != 0))
+                self.assertEqual(len(doc["emit_set"]), 128)
+                outside = {n: r for n, r in doc["per_netuid"].items() if int(n) not in doc["emit_set"]}
+                self.assertEqual(len(outside), len(doc["per_netuid"]) - 128)
+                for n, r in outside.items():
+                    self.assertEqual((r["in_emit_set"], r["tao_emission_rao"], set(r["etao_rao"].values())),
+                                     (False, "0", {"0"}), n)
+                total = sum(int(r["tao_emission_rao"]) for r in doc["per_netuid"].values())
+                self.assertTrue(0 < total <= int(doc["block_emission_rao"]), total)
+
+
+@needs_bin
+@needs_p2
+class PythonProgram(unittest.TestCase):
+    def test_the_loop_gives_the_python_programs_three_keys_on_the_golden2_block(self):
+        with open(P2_FILE, "rb") as f:
+            data = f.read()
+        self.assertEqual(hashlib.sha256(data).hexdigest()[:12], P2_SHA12)
+        p2 = json.loads(data)
+        self.assertEqual(p2["block"], GOLDEN["golden2"])
+        h = Harness(self, [fake_node.block_from_seed(golden_seed("golden2"))]).start()
+        doc = read_json(h.at(0))
+        ours = {k: v for k, v in doc.items() if k.startswith("sn")}
+        theirs = {k: v for k, v in p2.items() if k.startswith("sn")}
+        self.assertEqual(sorted(ours), sorted(theirs))
+        differ = {name: {k: (ours[name]["observed"][k], theirs[name]["observed"][k]) for k in terms.KEYS
+                         if ours[name]["observed"][k] != theirs[name]["observed"][k]}
+                  for name in theirs}
+        differ = {name: d for name, d in differ.items() if d}
+        self.assertEqual(differ, {})
+        nonzero = [name for name, row in theirs.items() if row["observed"]["tao_emission_rao"] != "0"]
+        self.assertEqual((len(theirs), len(nonzero)), (128, 102))
+        self.assertTrue(all(k not in doc["meta"]["native_null_reasons"]["observed"] for k in terms.KEYS))
+
+
+if __name__ == "__main__":
+    unittest.main()
