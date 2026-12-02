@@ -1107,6 +1107,47 @@ class SimResultFile(unittest.TestCase):
         self.assertEqual(runner._partial(), "updated")  # the size read (40) is kept, so the whole file is read
         self.assertEqual(runner.current["sim_block"], 5)
 
+    def test_a_checkpoint_holds_the_horizons_reached_and_the_others_are_not_reached_yet(self):
+        cell = {"alpha_yield_pct": 1.0, "price_drop_pct": 0.5}
+        doc = {"meta": {"complete": False, "sim_block": 5, "horizons": [10]}, "subnets": {"1": {"none": {"10": cell}}}}
+        sim = simrunner.parse_result(doc, (10, 20))
+        self.assertEqual(sim["horizons_reached"], [10])
+        self.assertEqual(sim["subnets"]["1"]["none"], {
+            "10": cell, "20": {"alpha_yield_pct": None, "price_drop_pct": None, "reason": "not reached yet"}})
+        for bad in ([], [15], [True], None, [10, 30], [10, 20]):  # [10, 20]: it lists 20 but does not hold it
+            with self.subTest(horizons=bad), self.assertRaises(simrunner.BadResult):
+                simrunner.parse_result(dict(doc, meta=dict(doc["meta"], horizons=bad)), (10, 20))
+        whole = {"meta": {"complete": True, "sim_block": 5, "horizons": [10, 20]},
+                 "subnets": {"1": {"none": {"10": cell, "20": cell}}}}
+        self.assertEqual(simrunner.parse_result(whole, (10, 20))["horizons_reached"], [10, 20])
+
+    def test_the_newest_whole_checkpoint_is_carried_and_a_temporary_name_is_never_read(self):
+        runner, path = self.runner()
+        out = os.path.dirname(path)
+        runner.run["upto"] = [os.path.join(out, f"sim-b5.upto-{h}.json") for h in (20, 10)]
+        cell = {"alpha_yield_pct": 1.0, "price_drop_pct": 0.5}
+
+        def put(name, horizons, complete=False):
+            doc = {"meta": {"complete": complete, "sim_block": 5, "horizons": horizons},
+                   "subnets": {"1": {"none": {str(h): cell for h in horizons}}}}
+            with open(os.path.join(out, name), "w") as f:
+                json.dump(doc, f)
+
+        self.assertIsNone(runner._partial())  # nothing yet
+        put("sim-b5.upto-10.json", [10])
+        self.assertEqual(runner._partial(), "updated")
+        self.assertEqual(runner.current["horizons_reached"], [10])
+        self.assertIsNone(runner._partial())  # the same file: not carried again
+        with open(os.path.join(out, "sim-b5.upto-20.json.tmp"), "w") as f:
+            f.write('{"meta": {"complete": fal')  # being written under its temporary name
+        self.assertIsNone(runner._partial())
+        put("sim-b5.upto-20.json", [10, 20])
+        self.assertEqual(runner._partial(), "updated")
+        self.assertEqual(runner.current["horizons_reached"], [10, 20])
+        put("sim-b5.json", [10, 20], complete=True)
+        self.assertEqual(runner._partial(), "updated")  # the final file wins over the checkpoints
+        self.assertEqual(runner.current["subnets"]["1"]["none"]["20"], cell)
+
     def test_a_result_whose_sim_block_is_not_a_block_number_is_refused(self):
         by_h = {h: {"alpha_yield_pct": 1.0, "price_drop_pct": 0.5} for h in ("10", "20")}
         for bad in (True, False, -1, 1.5, "5", None):
@@ -1659,6 +1700,37 @@ class Simulation(unittest.TestCase):
         self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "finished"))
         h.at(2)
         self.assertEqual(h.latest()["meta"]["native_horizons_reached"], [7200, 50400, 201600])
+
+    def test_each_checkpoint_is_published_in_the_next_block_file_before_the_run_ends(self):
+        gates = tempfile.mkdtemp(prefix="sim-gate-")
+        self.addCleanup(shutil.rmtree, gates, True)
+        set_env(self, FAKE_SIM_UPTO="1", FAKE_SIM_GATE=gates)
+        h = self.harness()
+        B, hs = GOLDEN["golden2"], [7200, 50400, 201600]
+        h.at(0)
+        proc = h.loop.sims.proc
+        out = os.path.join(h.out, "sim", f"run-{B}", "out")
+        h.at(1)  # no checkpoint yet: no forecast
+        self.assertIsNone(h.latest()["meta"]["sim_block"])
+        for i, x in enumerate(hs):
+            open(os.path.join(gates, f"go-{x}"), "w").close()  # the run passes horizon x
+            self.assertTrue(wait_for(lambda: os.path.exists(os.path.join(out, f"sim-b{B}.upto-{x}.json"))))
+            h.at(2 + i)
+            self.assertIsNone(proc.poll())  # the run is still going
+            doc = h.latest()
+            self.assertEqual((doc["meta"]["sim_block"], doc["meta"]["native_horizons_reached"]), (B, hs[:i + 1]))
+            for y in hs:
+                cell = doc["sn1"]["sim"]["none"][str(y)]
+                if y in hs[:i + 1]:
+                    self.assertEqual(cell, {"alpha_yield_pct": 1.5 + y / 1e6, "price_drop_pct": 0.25})
+                else:
+                    self.assertEqual(cell, {"alpha_yield_pct": None, "price_drop_pct": None, "reason": "not reached yet"})
+        self.assertEqual(len(h.capture.lines("INFO", "flags=sim_updated")), 3)
+        open(os.path.join(gates, "go-final"), "w").close()
+        self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "finished"))
+        h.at(5)
+        self.assertEqual(h.latest()["meta"]["native_horizons_reached"], hs)
+        self.assertEqual(proc.returncode, 0)
 
     def test_a_saved_simulation_is_carried_after_a_restart_only_within_7200_blocks(self):
         B = GOLDEN["golden2"]

@@ -4,17 +4,25 @@ At most one simulation process runs at a time, in the background, on a copy of t
 (kept under OUT_DIR/sim/run-<block>/ until that process ends). Its command is SIM_CMD followed by
   <seed.json> <decls.txt> <out_dir> --label b<block> --blocks <max horizon> --horizons <h1,h2,...>
   --scenario none --oracle maintained --corrections on
-and it writes <out_dir>/sim-b<block>.json:
-  {"meta": {..., "sim_block": B, ...},
+and it writes, at the end, <out_dir>/sim-b<block>.json:
+  {"meta": {..., "sim_block": B, "complete": true, "horizons": [h1, h2, ...], ...},
    "subnets": {"<netuid>": {"<scenario>": {"<h>": {"alpha_yield_pct": number or null,
                                                    "price_drop_pct": number or null,
                                                    "reason": text, only when a value is null}}}}}
-The process may rewrite that file as each horizon is reached: a horizon not reached yet has both
-values null with the reason "not reached yet", and meta.horizons_reached lists the reached ones.
-Whenever the file changes (its modification time, size or inode, read after its bytes) and holds
-every configured horizon in this shape, the loop carries it; when the process exits 0, its final
-file is carried. The carried result is saved as OUT_DIR/sim/latest.json and loaded again at start,
-so a restart keeps publishing it. A failed run logs one WARN line with its exit code and the end of
+Before that, as the run passes each horizon h, it writes a checkpoint <out_dir>/sim-b<block>.upto-<h>.json
+in the same shape with meta.complete false and meta.horizons the horizons reached so far (the
+cells of those only). `simulate` writes each file once, under a temporary name first, then links it
+into place, and writes no checkpoint once a check has failed: a checkpoint present under its own
+name is whole and safe to publish. While the process runs, the loop carries the newest of these
+files present (the final one, else the checkpoint of the highest horizon), read whole with its
+signature (modification time, size and inode, of the open file once read), never a temporary name;
+a horizon the carried file has not reached gets both values null with the reason "not reached
+yet", and meta.native_horizons_reached lists the reached ones. So each horizon is published at the
+first block after the run passes it, long before the whole run ends. A final file may also be
+rewritten in place as horizons are reached (with those reasons and meta.horizons_reached); each
+change is carried. When the process exits 0, its final file is carried. The carried result is saved
+as OUT_DIR/sim/latest.json and loaded again at start, so a restart keeps publishing it. A failed run
+logs one WARN line with its exit code and the end of
 its error output; the block files never wait for a simulation.
 A run still going after SIM_MAX_SECONDS is stopped (its whole process group) and counts as failed.
 After a failed run (an exit code not 0, an unusable result, a start that failed, the time limit)
@@ -73,8 +81,11 @@ def _number_or_null(x):
 
 
 def parse_result(doc, horizons):
-    """{"sim_block": B, "subnets": {...}} keeping the configured horizons only; BadResult if the
-    result does not hold every configured horizon in the agreed shape."""
+    """{"sim_block": B, "subnets": {...}, "horizons_reached": [...]} keeping the configured horizons
+    only; BadResult if the result does not hold every configured horizon in the agreed shape. A
+    checkpoint (meta.complete false) holds only the horizons its meta.horizons lists, each a
+    configured one: those are the reached ones, and every other configured horizon is filled in with
+    both values null and the reason "not reached yet"."""
     if not isinstance(doc, dict) or not isinstance(doc.get("meta"), dict):
         raise BadResult("no meta object")
     b = doc["meta"].get("sim_block")
@@ -83,6 +94,13 @@ def parse_result(doc, horizons):
     subnets = doc.get("subnets")
     if not isinstance(subnets, dict):
         raise BadResult("no subnets object")
+    upto = None  # the horizons a checkpoint holds
+    if doc["meta"].get("complete") is False:
+        hs = doc["meta"].get("horizons")
+        if not (isinstance(hs, list) and hs
+                and all(isinstance(h, int) and not isinstance(h, bool) and h in horizons for h in hs)):
+            raise BadResult("a checkpoint's meta.horizons is not a list of configured horizons")
+        upto = set(hs)
     out = {}
     for netuid, per in subnets.items():
         if not netuid.isdigit() or not isinstance(per, dict):
@@ -93,6 +111,10 @@ def parse_result(doc, horizons):
                 raise BadResult(f"subnet {netuid}: scenario {scenario[:20]!r} is unknown or malformed")
             out[netuid][scenario] = {}
             for h in horizons:
+                if upto is not None and h not in upto:
+                    out[netuid][scenario][str(h)] = {"alpha_yield_pct": None, "price_drop_pct": None,
+                                                     "reason": NOT_REACHED}
+                    continue
                 obj = by_h.get(str(h))
                 if not isinstance(obj, dict):
                     raise BadResult(f"subnet {netuid} {scenario}: horizon {h} is missing")
@@ -107,7 +129,7 @@ def parse_result(doc, horizons):
                 out[netuid][scenario][str(h)] = kept
     if not out:
         raise BadResult("no subnet results")
-    reached = doc["meta"].get("horizons_reached")
+    reached = sorted(upto) if upto is not None else doc["meta"].get("horizons_reached")
     if not (isinstance(reached, list) and all(isinstance(h, int) and h in horizons for h in reached)):
         reached = [h for h in horizons
                    if not any(obj.get("reason") == NOT_REACHED for per in out.values()
@@ -203,7 +225,8 @@ class SimRunner:
             out.close()
             err.close()
         run = {"dir": run_dir, "label": label, "block": block, "t0": self.clock(), "t1": None, "out": out_dir,
-               "result": os.path.join(out_dir, f"sim-{label}.json"), "seen": None}
+               "result": os.path.join(out_dir, f"sim-{label}.json"), "seen": None,
+               "upto": [os.path.join(out_dir, f"sim-{label}.upto-{h}.json") for h in sorted(self.horizons, reverse=True)]}
 
         def wait():
             proc.wait()
@@ -215,7 +238,8 @@ class SimRunner:
         return True
 
     def poll(self):
-        """'finished', 'failed', 'updated' (a running process rewrote its result) or None."""
+        """'finished', 'failed', 'updated' (a running process wrote a newer result: a checkpoint, or
+        its final file rewritten) or None."""
         if self.proc is None:
             return None
         if self.proc.poll() is None or self.run["t1"] is None:
@@ -253,25 +277,34 @@ class SimRunner:
         finally:
             shutil.rmtree(run["dir"], ignore_errors=True)
 
+    def _newest(self, run):
+        """(path, stat) of the newest result file of the running process: its final file, else the
+        checkpoint of the highest horizon present; (None, None) when there is none yet. Only these
+        exact names are looked at, never a temporary one."""
+        for path in [run["result"], *run.get("upto", ())]:
+            try:
+                return path, os.stat(path)
+            except OSError:
+                continue
+        return None, None
+
     def _partial(self):
-        """Carry the running process's result file when it changed since it was last read and it
-        parses. The file's bytes are read first and their signature (modification time, size and
-        inode, of the open file once read) is kept, parsed or not: a file being written is read again
-        as soon as it changes, and a file read whole is not parsed twice."""
+        """Carry the running process's newest result file (_newest) when it changed since it was last
+        read and it parses. The file's bytes are read first and their signature (path, modification
+        time, size and inode, of the open file once read) is kept, parsed or not: a file being written
+        is read again as soon as it changes, a new checkpoint is read as soon as it lands, and a file
+        read whole is not parsed twice."""
         run = self.run
-        try:
-            st = os.stat(run["result"])
-        except OSError:
-            return None
-        if (st.st_mtime_ns, st.st_size, st.st_ino) == run["seen"]:
+        path, st = self._newest(run)
+        if path is None or (path, st.st_mtime_ns, st.st_size, st.st_ino) == run["seen"]:
             return None
         try:
-            with open(run["result"], "rb") as f:
+            with open(path, "rb") as f:
                 data = f.read()
                 after = os.fstat(f.fileno())
         except OSError:
             return None
-        run["seen"] = (after.st_mtime_ns, len(data), after.st_ino)
+        run["seen"] = (path, after.st_mtime_ns, len(data), after.st_ino)
         try:
             sim = parse_result(_strict_bytes(data), self.horizons)
         except (ValueError, BadResult) as e:
