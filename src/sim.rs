@@ -46,7 +46,9 @@
 //! The run-level checks run only at the end: an upto file's meta.run_checks_pending names them
 //! (drains against epochs; with the corrections on, bucket conservation), and in the final file,
 //! written only after they pass, the list is empty.
-//! Exit 0 only after the final file; a failed check exits 3 with no final file. A seed that is
+//! Exit 0 only after the final file. A failed check exits 3 with no further result file: no final
+//! file, and no upto file once a check has failed (one written before stays); the log and both
+//! CSVs stay. A seed that is
 //! missing, unreadable or not a seed file, or that fails a seed check (SA09 among them), exits 2
 //! before any file is created; so does an output path that already exists, that names another
 //! output (--state-dump and --unseeded-log are checked against every output name, the temporary
@@ -1803,6 +1805,7 @@ mod tests {
         let q = |v: &[Value]| queued_work(&v.iter().collect::<Vec<_>>());
         assert_eq!(q(&[json!(0), json!(0), json!(0)]), json!(false));
         assert_eq!(q(&[json!(0), json!(2), json!("not read")]), json!(true));
+        assert_eq!(q(&[json!(1), json!(0)]), json!(true));
         assert_eq!(q(&[json!(0), json!("not read"), json!(0)]), json!("unknown"));
         assert_eq!(q(&[json!(0), json!("undecodable")]), json!("unknown"));
         // The golden-2 merged seed's queues at B: three of five not read.
@@ -1872,7 +1875,8 @@ mod tests {
     /// The version line: one JSON line with these four keys, and its spec_version the one the
     /// pinned runtime source declares, a value found apart from the compiled VERSION. The
     /// upgrade-marker check wants the same number. A runtime bump moves Cargo.lock and so the
-    /// source this reads, so a bump needs no edit here.
+    /// source this reads, so a bump needs no edit here. The test needs cargo and the pinned
+    /// subtensor checkout in CARGO_HOME (cargo metadata --offline); elsewhere it fails, not skips.
     #[test]
     fn version_line_is_the_pinned_runtime_source() {
         let line = crate::version_line();
