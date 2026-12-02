@@ -1,0 +1,43 @@
+{
+  "source_block": 9631241,
+  "source_hash": "0x0a15dade93105b2b0b81a2514bf8c692819e312054baba052ab9add522ecb9ad",
+  "final_block": 9631243,
+  "final_hash": "0xa97b2a62e708ff1d5da1a95e7067ecb3109d409540e6ef1c65b272cc6c2c87b6",
+  "runtime_wasm_sha256": "a335ac30eeadb3829486179a3162387d167984efff4ae3ee787de1b4e9da1e21",
+  "blocks": 2,
+  "warm_execution_seconds": 11.768760024999999,
+  "warm_rpc": {
+    "http_requests": 0,
+    "response_bytes": 0,
+    "cache_hits": 19194,
+    "storage_keys": 0
+  },
+  "deterministic_final_state": true,
+  "python_snapshot_parity": "all fields across 131 subnets",
+  "full_horizon_benchmark_performed": false,
+  "partially_warmed_execution_seconds": 229.67343320300003,
+  "partially_warmed_rpc": {
+    "http_requests": 315,
+    "response_bytes": 2192864,
+    "cache_hits": 18927,
+    "storage_keys": 251
+  },
+  "initial_neuron_prefetch": {
+    "records": 32839,
+    "http_requests": 353,
+    "response_bytes": 23438660,
+    "included_in_execution_timing": false
+  },
+  "timestamp_advance_seconds": 24,
+  "reference_position_api_verified": true,
+  "reference_positions": [
+    {
+      "netuid": 72,
+      "hotkey": "0xbefb4b2b719c0dc08273b9293fa8166180fe3c0e6e0fc9f4cb224f429dc8163c",
+      "coldkey": "0x4aec8e4c8cc25fa8ea48b9178e92ec1bdab963696fbc8581dd15a0bb420ef528",
+      "stake_rao": "148649111186",
+      "initial_stake_rao": "148649111186",
+      "final_stake_rao": "148649111186"
+    }
+  ]
+}
