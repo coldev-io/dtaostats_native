@@ -291,9 +291,9 @@ def read_head(rpc):
     return head
 
 
-def read_best_spec(rpc):
-    """The runtime spec version of the node's best block (one post, no block hash)."""
-    version = rpc.batch([("state_getRuntimeVersion", [])])[0]
+def read_spec(rpc, block_hash):
+    """The runtime spec version at a block hash (one post)."""
+    version = rpc.batch([("state_getRuntimeVersion", [block_hash])])[0]
     try:
         return int(version["specVersion"])
     except (KeyError, TypeError, ValueError):

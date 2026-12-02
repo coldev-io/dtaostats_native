@@ -811,7 +811,8 @@ class SpecChange(unittest.TestCase):
         seed = golden_seed("golden2")
         B, ours = seed["block"], seed["spec_version"]
         other = ours + 1
-        h = Harness(self, spec_chain(seed, [ours, ours, other, other, ours, ours])).start()
+        chain = spec_chain(seed, [ours, ours, other, other, ours, ours])
+        h = Harness(self, chain).start()
         latest = os.path.join(h.out, "dtaostats.json")
         h.at(0)
         h.at(1)
@@ -835,16 +836,21 @@ class SpecChange(unittest.TestCase):
         self.assertEqual(len(h.capture.lines("WARN", "output frozen")), 1)
         with open(latest, "rb") as f:
             frozen = f.read()
-        # while frozen: one call a poll, nothing written, the process stays up
-        for i in (2, 3, 3):
+        # while frozen: the head every poll, and at a new finalized head its runtime version (at that
+        # hash, not the best block's); nothing written, the process stays up
+        head = [("chain_getFinalizedHead", [])]
+        for i, expect in ((2, [head]), (3, [head, [("state_getRuntimeVersion", [chain[3]["hash"]])]]), (3, [head])):
             n = len(h.node.posts)
             self.assertIsNone(h.at(i))
-            self.assertEqual(h.node.posts[n:], [[("state_getRuntimeVersion", [])]])
+            self.assertEqual(h.node.posts[n:], expect)
             with open(latest, "rb") as f:
                 self.assertEqual(f.read(), frozen)
         self.assertEqual(len(h.capture.lines("WARN", "output frozen")), 1)
-        # the node is back on our spec: output resumes with one line, and no gap warning
+        # the node is back on our spec at its finalized head: output resumes with one line, no gap warning
+        n = len(h.node.posts)
         path = h.at(4)
+        self.assertEqual(h.node.posts[n + 1], [("state_getRuntimeVersion", [chain[4]["hash"]])])
+        self.assertEqual(len(h.node.posts) - n, 4)  # the head, its runtime version, the info, the storage
         self.assertEqual(os.path.basename(path), f"dtaostats-{B + 4}.json")
         resumed = h.capture.lines("INFO", "output resumes")
         self.assertEqual(len(resumed), 1)
@@ -854,7 +860,12 @@ class SpecChange(unittest.TestCase):
         self.assertEqual((meta["stale"], meta["stale_reason"], meta["stale_fix"], meta["stale_since"]),
                          (False, None, None, None))
         self.assertEqual(health.check(h.out)[0], 0)
+        self.assertIsNone(h.loop.stale)  # resumed for good: the next block reads as any block does
+        n = len(h.node.posts)
         h.at(5)
+        self.assertEqual([[m for m, _ in post][:1] for post in h.node.posts[n:]],
+                         [["chain_getFinalizedHead"], ["chain_getHeader"], ["state_queryStorageAt"]])
+        self.assertEqual(len(h.capture.lines("INFO", "output resumes")), 1)
         self.assertEqual(h.latest()["meta"]["native_meter"]["predicted_at"], B + 4)
         self.assertEqual(h.block_files(), [f"dtaostats-{b}.json" for b in (B, B + 1, B + 4, B + 5)])
         self.assertEqual(h.bin_calls().count("step"), 4)

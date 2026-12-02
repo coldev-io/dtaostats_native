@@ -15,8 +15,9 @@ reading starts with one INFO line once it answers. Then, again and again:
      behind, jump to the head: one WARN line names the missed blocks, which are never read later;
   c. if the node's spec version at that hash is not the binary's, freeze: no replay, no new block
      file; dtaostats.json is rewritten once, the last good content with meta.stale true and the
-     reason, the fix and the block since when. The loop stays up, checks the node's version once a
-     poll (one call) and resumes with one INFO line when the node is back on the compiled spec;
+     reason, the fix and the block since when. The loop stays up, reads the head every poll and
+     the runtime version at each new finalized head (one more call), and resumes with one INFO
+     line when the node runs the compiled spec at its finalized head;
   d. read the seed at that hash and run `BIN step` on it in a fresh temp dir, inside a new network
      namespace (unshare -rn) when the kernel allows it; the binary has no network code either way;
   e. decode the 13 counters of H+1 from the step's candidate into the `next` groups;
@@ -289,13 +290,14 @@ class Loop:
     def _poll(self):
         counters = self.rpc.new_block()
         try:
-            if self.stale is not None:
-                # Frozen: one call a poll, the runtime version of the node's best block.
-                if seeder.read_best_spec(self.rpc) != self.spec:
+            head = seeder.read_head(self.rpc)
+            if self.stale is not None and head != self.last_hash:
+                # Frozen: one more call at a new finalized head, its runtime version. Output resumes
+                # only once the node runs the compiled spec at its finalized head.
+                if seeder.read_spec(self.rpc, head) != self.spec:
+                    self.last_hash = head
                     self._node_ok()
                     return None, self.cfg.poll_seconds
-                counters = self.rpc.new_block()
-            head = seeder.read_head(self.rpc)
         except seeder.NodeRefused:
             raise
         except seeder.NodeError as e:
@@ -587,7 +589,8 @@ class Loop:
 
     def _freeze(self, info, counters, t0, flags):
         """The node runs another runtime spec: no step, no new block file; dtaostats.json is rewritten
-        once, the last good content marked stale. The loop stays up and checks again every poll."""
+        once, the last good content marked stale. The loop stays up and checks the runtime version
+        again at each new finalized head."""
         H, theirs = info["block"], info["spec_version"]
         reason = f"the node runs runtime spec {theirs}; this build is spec {self.spec}"
         if self.stale is not None and self.stale["reason"] == reason:
@@ -611,10 +614,13 @@ class Loop:
             data = document.stale_bytes(previous, reason=reason, fix=STALE_FIX, since=H, info=info, version=VERSION,
                                         horizons=self.cfg.horizons, binary_sha12=self.bin_sha12,
                                         meter_total=self.meter_total, counters=counters, now=self.wall())
-            document.replace_file(self.latest, data)
+            try:
+                document.replace_file(self.latest, data)
+            except OSError as e:
+                log.warning("%s could not be marked stale: %s", self.latest, e)
             flags.append("stale")
-            log.warning("%s (block %d): output frozen, dtaostats.json marked stale; checking again every poll",
-                        reason, H)
+            log.warning("%s (block %d): output frozen, dtaostats.json marked stale; checking again at each new "
+                        "finalized head", reason, H)
         self.stale = {"reason": reason, "since": since}
         total = self.clock() - t0
         log.info("block=%d rows=0 calls=%d MB=%.3f s=%.3f read_s=%.3f compute_s=0.000 sim_age=- meter=- flags=%s",
