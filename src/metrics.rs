@@ -4,7 +4,7 @@
 //! the runtime's typed storage items and getters, prices come from the swap pallet, and
 //! "what if everybody sold / bought" questions are answered by executing the swap in a
 //! storage transaction that is rolled back afterwards. No AMM math is re-implemented.
-//! Metric definitions follow `CHAIN-LOGIC.md` / the Python backend (Part 2).
+//! Metric definitions follow the Python backend (dtaostats_python, DESIGN.md "Metrics").
 
 use std::collections::BTreeMap;
 

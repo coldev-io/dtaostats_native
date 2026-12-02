@@ -2,8 +2,9 @@
 
 ## Goal
 
-Part 2 of this project re-implements the chain logic behind every dtaostats metric in
-Python (`CHAIN-LOGIC.md` maps each metric to the subtensor code it follows). That works,
+The Python backend of this project (dtaostats_python) re-implements the chain logic
+behind every dtaostats metric (its DESIGN.md, section "Metrics", maps each metric to the
+subtensor code it follows). That works,
 but every subtensor release can silently change what the chain does, and the Python
 model has to be kept in step by hand. This tool removes the re-implementation: it runs
 the deployed runtime itself.
@@ -85,7 +86,7 @@ Every number is read through the runtime. Pool questions are answered by the swa
 pallet: `tao_locked`/`low_price` sell all alpha held except protocol alpha (never sold),
 `tao_dereg_excess` and `eq_price` bisect over rolled-back purchases (or sales) for the
 point where the spot price meets the liquidation price, `takeover_tao` bisects for the
-TAO that buys the takeover amount. The definitions are those of Part 2 / CHAIN-LOGIC.md;
+TAO that buys the takeover amount. The definitions are those of the Python backend (its DESIGN.md, "Metrics");
 the code paths are named in comments next to each.
 
 ### Forecasting
@@ -125,7 +126,7 @@ identical pallet storage.
 
 ## Timings
 
-Measured on the rented build box (32 vCPU AMD EPYC, 125 GB RAM), finney block ~9.63 M.
+Measured on a 32 vCPU AMD EPYC (Milan) machine with 125 GB RAM, finney block ~9.63 M.
 
 | step | time |
 | --- | --- |
@@ -174,7 +175,7 @@ spec_version N, this build embeds 497: run `python3 scripts/bump_subtensor.py vN
 
 ## Accuracy
 
-### Current metrics against Part 2 (same block)
+### Current metrics against the Python backend (same block)
 
 `scripts/compare.py` on both outputs, 128 subnets, at blocks 9630369 and 9630693:
 
@@ -182,12 +183,12 @@ spec_version N, this build embeds 497: run `python3 scripts/bump_subtensor.py vN
 | --- | --- |
 | price, tao_in, alpha_in, alpha_out, alpha_held, alpha_burned, alpha_ratio, alpha_staked, alpha_protocol, alpha_pending, alpha_burned_counter, root_prop, burnpct, moving_price, balancer_weight_tao, emission columns and shares, dividend_stake, validator_take, dereg_rank, immune, owner, ... (45 keys) | identical |
 | trading_price, liq_price, takeover_alpha | ≤ 6e-16 relative |
-| tao_locked, low_price, eq_price, tao_dereg_excess, takeover_tao | ≤ 3e-11 (Part 2 uses closed-form balancer math, we run the swap pallet) |
-| root_share (and yield_per_year through it) | median 2e-9, worst 2e-6 (sn130): we take the chain's U96F32 result, Part 2 recomputes it in float |
+| tao_locked, low_price, eq_price, tao_dereg_excess, takeover_tao | ≤ 3e-11 (the Python backend uses closed-form balancer math, we run the swap pallet) |
+| root_share (and yield_per_year through it) | median 2e-9, worst 2e-6 (sn130): we take the chain's U96F32 result, the Python backend recomputes it in float |
 | summary scalars, dereg_next | identical except root_selling_per_block (2e-9, root_share) |
 
-Two independent implementations agree, so the Part 2 comparison against dtaostats.io
-(Part 2 DESIGN.md, "Accuracy against dtaostats.io") carries over unchanged.
+Two independent implementations agree, so the Python backend's comparison against dtaostats.io
+(its DESIGN.md, "Accuracy against dtaostats.io") carries over unchanged.
 
 ### Current metrics against dtaostats.io (same block, 9630693)
 
@@ -196,10 +197,10 @@ Two independent implementations agree, so the Part 2 comparison against dtaostat
 | price, tao_in, alpha_in | identical, 128/128 |
 | trading_price, liq_price | ≤ 4e-15 relative |
 | tao_dereg_excess | within 0.01 τ on all 104 subnets with the old dissolution rule; 0 = 0 on 19 of the other 24 |
-| alpha_out | identical on 63 subnets; the original adds a fixed per-netuid offset (2,003 / 4,950 / 17,473 α) that the chain already applied once (Part 2 DESIGN.md explains it) |
+| alpha_out | identical on 63 subnets; the original adds a fixed per-netuid offset (2,003 / 4,950 / 17,473 α) that the chain already applied once (the Python backend's DESIGN.md explains it) |
 | alpha_held, tao_locked, low_price | median 1.5e-4 / 8e-5: we count pending alpha as held |
 
-The same pattern, subnet for subnet, as Part 2 found at block 9630140.
+The same pattern, subnet for subnet, as the Python backend found at block 9630140.
 
 ### Forecast against Part 2 (1 day from block 9630693)
 
@@ -229,6 +230,8 @@ blocks of a 15-minute `serve` run all reproduced.
 
 * The forecast refresh interval (hours) is bounded by the runtime's own per-block cost;
   see Timings.
-* The takeover-simulation columns of the original CSV are not reproduced (as in Part 2).
+* The takeover-simulation columns `TH` .. `underwater` use the Python backend's
+  reconstruction of the original page's stylised model (arithmetic on the pool, not chain
+  logic); the original's `F` and `gain*` columns are not reproduced by either backend.
 * The root-sells scenario sells basket credits every 10 blocks rather than at each
   claim; real claims are user actions the chain does not schedule.
