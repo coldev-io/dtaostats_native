@@ -51,8 +51,9 @@ enum Cmd {
     Report {
         #[command(flatten)]
         state: chain::StateArgs,
-        /// Days to simulate forward (0: current metrics only).
-        #[arg(long, env = "DTAOSTATS_DAYS", default_value_t = 28)]
+        /// Days to simulate forward (0: current metrics only; 28 takes hours, the
+        /// output is rewritten as each horizon completes).
+        #[arg(long, default_value_t = 0)]
         days: u32,
         /// Output directory ("-": JSON to stdout).
         #[arg(long, env = "DTAOSTATS_OUT", default_value = "out")]
