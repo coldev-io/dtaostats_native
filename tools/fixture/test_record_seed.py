@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -111,6 +112,7 @@ class Items(unittest.TestCase):
 class Recording(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
         self.out = os.path.join(self.dir, "child.json")
 
     def run_main(self, argv):
