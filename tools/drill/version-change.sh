@@ -146,8 +146,10 @@ python3 -I -B "$ROOT/tools/drill/fake_node.py" --seed "$ROOT/tests/fixtures/gold
   --block-seconds "$BS" --spec-file "$SPEC_FILE" --port 0 > "$WORK/node.log" 2>&1 &
 NODE_PID=$!
 wait_until 30 grep -q '^LISTEN ' "$WORK/node.log" || { sed 's/^/    /' "$WORK/node.log"; fail "the fake node did not start"; }
-PORT=$(sed -n 's/^LISTEN 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$WORK/node.log")
-NODE_URL=http://127.0.0.1:$PORT
+# The fake node's own address (host:port) from its LISTEN line, so that no address is written here.
+NODE_ADDR=$(sed -n 's/^LISTEN \([^ ]*\) .*/\1/p' "$WORK/node.log")
+[ -n "$NODE_ADDR" ] || fail "no address in the fake node's LISTEN line"
+NODE_URL=http://$NODE_ADDR
 say "fake node: $(head -n 1 "$WORK/node.log")"
 
 # The service, with no build and no pull. The settings pass through docker-compose.yml.
