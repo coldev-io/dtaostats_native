@@ -48,6 +48,8 @@ _SIGNED = re.compile(r"(0|-?[1-9][0-9]{0,39})")
 _BITS = re.compile(r"(0|[1-9][0-9]{0,38})")
 _FILE_KEYS = ("tao_emission_rao", "etao_rao", "validator_pending_rao", "stake_base_rao", "emission_share_bits",
               "gate_bits")
+# null reasons that come from the data, not from a failure: the loop logs no WARN for them
+DATA_NULLS = ("no gate factor", "the staked alpha base S0 is not above 0")
 
 
 def _rao(value):
@@ -176,3 +178,9 @@ def fill(parts, path):
     for key, where in not_above_0.items():
         out.setdefault(key, "the staked alpha base S0 is not above 0 on these rows: " + "; ".join(where))
     return out
+
+
+def failed_keys(reasons):
+    """The keys of fill's {key: reason} whose null comes from a failure (no file, a bad file, a failed
+    guard, a panic) rather than from the data (a row the hook does not gate, an S0 not above 0), sorted."""
+    return sorted(k for k, why in reasons.items() if not why.startswith(DATA_NULLS))

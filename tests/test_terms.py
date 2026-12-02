@@ -167,6 +167,15 @@ class Reader(unittest.TestCase):
         self.assertEqual(why["etao"], doc["null_reasons"]["etao_rao"])
         self.assertEqual(why["tao_emission"], "the step's emission-terms file has no row for this subnet")  # sn3
 
+    def test_only_a_failure_counts_for_the_loops_warning(self):
+        why = {"gate": "no gate factor on these rows: sn3 not in the emit set",
+               "yield_per_day": "the staked alpha base S0 is not above 0 on these rows: sn2 S0 0",
+               "tao_emission": "the step wrote no emission-terms file (FileNotFoundError)",
+               "etao": "guard: the hook's etao part lines (owner_cut_i, ...) differ on these rows: sn2",
+               "emission_share": "the share port panicked: x"}
+        self.assertEqual(terms.failed_keys(why), ["emission_share", "etao", "tao_emission"])
+        self.assertEqual(terms.failed_keys({}), [])
+
 
 _STEPS = {}
 
@@ -203,6 +212,8 @@ class Step(unittest.TestCase):
                                                                "Subnet emissions": "equal"})
                 aoe = doc["guards"]["alpha_out_emission"]
                 self.assertEqual((aoe["checked"], aoe["equal"], aoe["differ"]), (128, 128, []))
+                parts = doc["guards"]["etao_parts"]
+                self.assertEqual((parts["checked"], parts["equal"], parts["differ"]), (128, 128, []))
                 pva = doc["guards"]["pending_validator_alpha"]
                 self.assertEqual((pva["checked"], pva["equal"], pva["differ"]), (128, 128, []))
                 self.assertEqual(doc["guards"]["emission_shares"], {"hook_line": "equal", "emissions": "equal"})
