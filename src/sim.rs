@@ -43,6 +43,9 @@
 //! state before any step and p_{B+h} read after block B+h's on_initialize and harness writes.
 //! At each horizon the pass writes <out_dir>/sim-<label>.upto-<h>.json (complete = false) under
 //! a temporary name and links it into place; at the end, sim-<label>.json (complete = true).
+//! The run-level checks run only at the end: an upto file's meta.run_checks_pending names them
+//! (drains against epochs; with the corrections on, bucket conservation), and in the final file,
+//! written only after they pass, the list is empty.
 //! Exit 0 only after the final file; a failed check exits 3 with no final file. A seed that is
 //! missing, unreadable or not a seed file, or that fails a seed check (SA09 among them), exits 2
 //! before any file is created; so does an output path that already exists, that names another
@@ -369,6 +372,21 @@ fn queue_status(kv: &Map<String, Value>, key: &[u8], count: impl Fn(&[u8]) -> Op
         Some(Value::String(s)) => count(&crate::unhex(s)).map(|c| json!(c)).unwrap_or_else(|| json!("undecodable")),
         Some(_) => json!("undecodable"),
     }
+}
+
+/// The run-level checks still to run when a result is written. They run only at the end of the
+/// pass (Run::finish), after the last upto file: the drains of each pending against the epochs
+/// of each subnet, and with the corrections on, the conservation of the harness buckets. An
+/// upto file lists them; the final file is written only after they pass, so its list is empty.
+fn checks_pending(complete: bool, corrections: bool) -> Vec<&'static str> {
+    if complete {
+        return Vec::new();
+    }
+    let mut v = vec!["drains_vs_epochs"];
+    if corrections {
+        v.push("bucket_conservation");
+    }
+    v
 }
 
 /// The queued-work flag from the queues at B: true when a queue read from the seed holds work;
@@ -793,6 +811,7 @@ impl Run<'_> {
         let v = &node_subtensor_runtime::VERSION;
         let mut m = Map::new();
         m.insert("complete".into(), json!(complete));
+        m.insert("run_checks_pending".into(), json!(checks_pending(complete, self.a.corrections)));
         m.insert("sim_block".into(), json!(self.p.b0));
         m.insert("horizons".into(), json!(hs));
         m.insert("blocks".into(), json!(self.a.blocks));
@@ -1442,7 +1461,8 @@ impl Run<'_> {
         )
     }
 
-    /// The run-level checks, the logs and the final file.
+    /// The run-level checks (an upto file lists them as pending: checks_pending), the logs and
+    /// the final file.
     fn finish(mut self, ext: &mut sp_io::TestExternalities, final_path: &Path, loop_s: f64) {
         let names = ["PendingValidatorEmission", "PendingServerEmission", "PendingRootAlphaDivs"];
         for (i, name) in names.iter().enumerate() {
@@ -1768,6 +1788,14 @@ mod tests {
         assert!(err(&[(lru_key, json!(lru(want))), ("0xab", json!(7))], want).contains("kv value not hex or null"));
         let aura_hex = crate::tohex(&crate::prefix("Aura", "Authorities"));
         assert!(err(&[(lru_key, json!(lru(want))), (aura_hex.as_str(), json!("0x00"))], want).contains("Aura Authorities unexpectedly in the seed"));
+    }
+
+    #[test]
+    fn upto_files_name_the_run_checks_still_pending() {
+        assert_eq!(checks_pending(false, true), ["drains_vs_epochs", "bucket_conservation"]);
+        assert_eq!(checks_pending(false, false), ["drains_vs_epochs"]);
+        assert!(checks_pending(true, true).is_empty());
+        assert!(checks_pending(true, false).is_empty());
     }
 
     #[test]
