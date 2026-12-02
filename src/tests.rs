@@ -109,31 +109,58 @@ fn simulation_runs_all_scenarios() {
     let (mut ext, header, netuid) = small_chain();
     let base = flat::base_from(&mut ext).expect("flat copy");
     let published = std::sync::Mutex::new(vec![]);
-    let runs = crate::follow::run_scenarios(&base, &header, 1, &|runs: &[sim::Trajectory]| {
-        published.lock().unwrap().push(sim::forecast(0, 1, runs).from_block)
+    // Two horizons: 12 hours, then 1 day (only the first 7200 blocks are simulated).
+    let horizons = sim::parse_horizons("1d,12h").unwrap();
+    assert_eq!(horizons.iter().map(|h| h.blocks).collect::<Vec<_>>(), [3600, 7200]);
+    let runs = crate::follow::run_scenarios(&base, &header, &horizons, &|runs: &[sim::Trajectory]| {
+        published.lock().unwrap().push(sim::forecast(0, &horizons, runs).from_block)
     });
-    assert_eq!(*published.lock().unwrap(), vec![[Some(0), None, None]], "day 1 published once");
+    assert_eq!(
+        *published.lock().unwrap(),
+        vec![vec![Some(0), None], vec![Some(0), Some(0)]],
+        "each horizon published once"
+    );
     assert_eq!(runs.len(), 3);
     for run in &runs {
         assert_eq!(run.blocks, sim::BLOCKS_PER_DAY);
         let (p0, y0) = run.samples[&0][&u16::from(netuid)];
-        let (p1, _) = run.samples[&1][&u16::from(netuid)];
+        let (p1, _) = run.samples[&sim::BLOCKS_PER_DAY][&u16::from(netuid)];
         assert!(p0 > 0.0 && p1 > 0.0, "{:?}", run.scenario);
         assert!(y0.abs() < 1e-12 || y0.is_nan());
     }
-    let forecast = sim::forecast(u64::from(header.number), 1, &runs);
+    let from = u64::from(header.number);
+    let forecast = sim::forecast(from, &horizons, &runs);
     let f = &forecast.subnets[&u16::from(netuid)];
-    assert!(f.price_drop_d[0].is_some());
-    assert!(f.net_yield_4w.is_none(), "no 4-week values from a 1-day run");
-    assert_eq!(forecast.from_block, [Some(u64::from(header.number)), None, None]);
+    assert!(f.price_drop_h[0].is_some() && f.net_yield.is_some());
+    assert!(f.est_yield_4w.is_none(), "no 4-week values from a 1-day run");
+    assert_eq!(forecast.from_block, [Some(from), Some(from)]);
 
-    // A later run that reached only day 1 replaces day 1 and keeps the older 4-week values.
-    let mut merged = sim::Forecast { from_block: [Some(1), Some(1), Some(1)], ..forecast.clone() };
-    merged.subnets.get_mut(&u16::from(netuid)).unwrap().net_yield_4w = Some(0.5);
-    let newer = sim::Forecast { from_block: [Some(9), None, None], ..forecast.clone() };
+    // A later run that reached only 12 h replaces that and keeps the older 1-day values.
+    let mut merged = sim::Forecast { from_block: vec![Some(1), Some(1)], ..forecast.clone() };
+    merged.subnets.get_mut(&u16::from(netuid)).unwrap().net_yield = Some(0.5);
+    let newer = sim::Forecast { from_block: vec![Some(9), None], ..forecast.clone() };
     merged.update(&newer);
-    assert_eq!(merged.from_block, [Some(9), Some(1), Some(1)]);
-    assert_eq!(merged.subnets[&u16::from(netuid)].net_yield_4w, Some(0.5));
+    assert_eq!(merged.from_block, [Some(9), Some(1)]);
+    assert_eq!(merged.subnets[&u16::from(netuid)].net_yield, Some(0.5));
+}
+
+#[test]
+fn horizons_are_named_like_the_python_backend() {
+    let h = sim::parse_horizons(" 4w,1D,7d,3d,28d").unwrap();
+    let names: Vec<(String, String)> = h.iter().map(|h| (h.yield_name(), h.drop_name())).collect();
+    let want = [("day", "one_day"), ("3d", "3d"), ("week", "one_week"), ("4week", "four_weeks")];
+    assert_eq!(names, want.map(|(a, b)| (a.to_string(), b.to_string())), "4w and 28d are one horizon");
+    assert_eq!(sim::parse_horizons("none").unwrap(), []);
+    assert!(sim::parse_horizons("7x").is_err() && sim::parse_horizons("0d").is_err());
+    assert!(sim::parse_horizons("366d").is_err());
+    let days = |d| sim::horizons_for_days(d).into_iter().map(|h| h.label).collect::<Vec<_>>();
+    assert_eq!(days(28), ["1d", "7d", "28d"]);
+    assert_eq!(days(3), ["1d", "3d"]);
+    assert!(days(0).is_empty());
+    for key in ["yield_per_3d", "price_drop_12h", "net_yield_per_4week_no_root_sell", "yield_4wpct"] {
+        assert!(report::is_forecast_key(key), "{key}");
+    }
+    assert!(!report::is_forecast_key("yield_per_year"));
 }
 
 #[test]
@@ -234,6 +261,7 @@ fn json_has_the_python_backend_layout() {
         spec_version: 1,
         forecast_running_from: vec![],
         json_extras: true,
+        horizons: sim::parse_horizons(sim::DEFAULT_HORIZONS).unwrap(),
     };
     let doc = report::dtaostats_json(&snap, None, &meta);
     let top: Vec<&str> = doc.as_object().unwrap().keys().map(String::as_str).collect();
@@ -264,6 +292,23 @@ fn json_has_the_python_backend_layout() {
     let mut lines = csv.lines();
     assert!(lines.next().unwrap().starts_with("sn,registered_at,price,low_price,low_price/price%"));
     assert_eq!(lines.count(), snap.subnets.len());
+    assert_eq!(doc["meta"]["horizons"], serde_json::json!(["1d", "7d", "28d"]));
+    assert_eq!(doc["meta"]["forecast_from_block"], serde_json::json!({"1d": null, "7d": null, "28d": null}));
+
+    // Other horizons: keys named by label, still core; 4-week-only keys gone.
+    let meta = report::Meta { horizons: sim::parse_horizons("1d,3d").unwrap(), ..meta };
+    let doc = report::dtaostats_json(&snap, None, &meta);
+    let sn = doc.as_object().unwrap().iter().find(|(k, _)| k.starts_with("sn")).unwrap().1;
+    for key in ["yield_per_day", "yield_per_3d", "price_drop_3d", "net_yield_per_3d_no_root_sell"] {
+        assert!(sn.get(key).is_some(), "{key}");
+    }
+    assert!(sn.get("yield_4wpct").is_none() && sn.get("yield_per_week").is_none());
+    let core = report::json_view(&serde_json::json!({ "sn1": sn, "meta": { "json_extras": false } }));
+    assert!(core["sn1"].get("est_yield_per_3d").is_some());
+    let csv = report::dtaostats_csv(&doc);
+    let header = csv.lines().next().unwrap();
+    assert!(header.contains(",yield_per_day%,") && header.ends_with(",net_yield_per_3d_no_root_sell%"), "{header}");
+    assert!(!header.contains("yield_per_week%") && !header.contains("yield_4wpct"), "{header}");
 }
 
 #[test]
@@ -275,6 +320,7 @@ fn stale_output_fails_the_health_check() {
         spec_version: 1,
         forecast_running_from: vec![],
         json_extras: false,
+        horizons: vec![],
     };
     let dir = std::env::temp_dir().join(format!("dtaostats-health-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -302,6 +348,27 @@ fn stale_output_fails_the_health_check() {
     // A fresh output clears the mark.
     report::write(&dir, &report::dtaostats_json(&snap, None, &meta)).unwrap();
     assert!(report::health(&dir, 50, time).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn per_block_archive_keeps_the_last_blocks() {
+    let dir = std::env::temp_dir().join(format!("dtaostats-archive-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let output = report::Output { dir: dir.clone(), json_extras: false, archive: Some(dir.join("blocks")), keep: 3 };
+    for block in 100..106 {
+        let doc = serde_json::json!({ "time": 0.0, "block": block, "sn1": { "price": 1.0, "TH": 2.0 }, "meta": {} });
+        output.write(&doc).unwrap();
+    }
+    let mut kept: Vec<String> = std::fs::read_dir(dir.join("blocks"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["103.json", "104.json", "105.json"]);
+    let archived = std::fs::read_to_string(dir.join("blocks/105.json")).unwrap();
+    assert_eq!(archived, std::fs::read_to_string(dir.join("dtaostats.json")).unwrap(), "same as the current file");
+    assert!(!archived.contains("TH"), "core keys only, as the current file");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

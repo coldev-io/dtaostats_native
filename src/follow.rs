@@ -139,6 +139,8 @@ pub async fn verify(state: StateArgs, blocks: u32) -> Result<(), String> {
 /// the running simulation started from.
 #[derive(Default)]
 pub struct ForecastSlot {
+    /// The configured horizons (they name the forecast keys, filled or not).
+    pub horizons: Vec<sim::Horizon>,
     pub forecast: Option<Forecast>,
     pub running_from: std::collections::BTreeSet<u64>,
 }
@@ -147,7 +149,7 @@ pub struct ForecastSlot {
 /// checkpoint is published (and saved to `saved`) as soon as all scenarios reach it.
 fn start_forecast(
     ext: &mut Ext,
-    days: u32,
+    horizons: Vec<sim::Horizon>,
     slot: Arc<Mutex<ForecastSlot>>,
     saved: PathBuf,
 ) -> Result<JoinHandle<()>, String> {
@@ -160,17 +162,18 @@ fn start_forecast(
     Ok(std::thread::spawn(move || {
         let t = Instant::now();
         let publish = |runs: &[sim::Trajectory]| {
-            let newer = sim::forecast(from, days, runs);
+            let newer = sim::forecast(from, &horizons, runs);
             let mut slot = slot.lock().expect("not poisoned");
             let merged = slot.forecast.get_or_insert_with(Default::default);
             merged.update(&newer);
             if let Err(e) = save_forecast(&saved, merged) {
                 log::warn!("{e}");
             }
-            let day = runs.iter().filter_map(|r| r.samples.keys().max()).min().copied().unwrap_or(0);
-            log::info!("forecast from #{from}: {day}-day horizon published after {:.0?}", t.elapsed());
+            let reached = runs.iter().filter_map(|r| r.samples.keys().max()).min().copied().unwrap_or(0);
+            let label = horizons.iter().find(|h| h.blocks == reached).map_or("?", |h| h.label.as_str());
+            log::info!("forecast from #{from}: {label} horizon published after {:.0?}", t.elapsed());
         };
-        run_scenarios(&base, &header, days, &publish);
+        run_scenarios(&base, &header, &horizons, &publish);
         slot.lock().expect("not poisoned").running_from.remove(&from);
         log::info!("forecast from #{from} done in {:.0?}", t.elapsed());
     }))
@@ -199,9 +202,10 @@ fn load_forecast(path: &std::path::Path, head: u32) -> Option<Forecast> {
 pub fn run_scenarios(
     base: &flat::Base,
     header: &Header,
-    days: u32,
+    horizons: &[sim::Horizon],
     publish: &(dyn Fn(&[sim::Trajectory]) + Sync),
 ) -> Vec<sim::Trajectory> {
+    let marks: Vec<u32> = horizons.iter().map(|h| h.blocks).collect();
     let latest: Mutex<std::collections::BTreeMap<Scenario, sim::Trajectory>> = Default::default();
     let published = Mutex::new(0u32);
     let on_checkpoint = |t: &sim::Trajectory| {
@@ -222,8 +226,8 @@ pub fn run_scenarios(
         let jobs: Vec<_> = Scenario::ALL
             .iter()
             .map(|&sc| {
-                let on_checkpoint = &on_checkpoint;
-                s.spawn(move || sim::simulate(FlatExt::new(base.clone()), header, days, sc, on_checkpoint))
+                let (on_checkpoint, marks) = (&on_checkpoint, &marks);
+                s.spawn(move || sim::simulate(FlatExt::new(base.clone()), header, marks, sc, on_checkpoint))
             })
             .collect();
         jobs.into_iter().filter_map(|j| j.join().ok()).collect()
@@ -378,7 +382,7 @@ async fn stay_stale(rpc: &str, out: &std::path::Path, mut spec: u64) {
 }
 
 /// Compute the metrics on the current state and write the output files.
-fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, out: &std::path::Path, json_extras: bool) {
+fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, output: &report::Output) {
     let t = Instant::now();
     let snapshot = ext.execute_with(metrics::collect);
     let slot = slot.lock().expect("not poisoned");
@@ -386,11 +390,12 @@ fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, out: &st
         block_hash: format!("{block_hash:?}"),
         spec_version: VERSION.spec_version,
         forecast_running_from: slot.running_from.iter().copied().collect(),
-        json_extras,
+        json_extras: output.json_extras,
+        horizons: slot.horizons.clone(),
     };
     let doc = report::dtaostats_json(&snapshot, slot.forecast.as_ref(), &meta);
     drop(slot);
-    match report::write(out, &doc) {
+    match output.write(&doc) {
         Ok(()) => log::info!("#{}: metrics in {:.0?}", snapshot.block, t.elapsed()),
         Err(e) => log::error!("#{}: {e}", snapshot.block),
     }
@@ -411,10 +416,9 @@ pub struct Schedule {
 /// block that does not reproduce stops the process.
 pub async fn serve(
     state: StateArgs,
-    out: PathBuf,
-    days: u32,
+    output: report::Output,
+    horizons: Vec<sim::Horizon>,
     schedule: Schedule,
-    json_extras: bool,
 ) -> Result<(), String> {
     loop {
         let mut wait = Duration::from_secs(2);
@@ -431,10 +435,10 @@ pub async fn serve(
         let spec = match started {
             Started::Upgrade(spec) => spec,
             Started::Ready(client, ext) => {
-                follow(&state, client, *ext, &out, days, &schedule, json_extras).await?
+                follow(&state, client, *ext, &output, &horizons, &schedule).await?
             }
         };
-        stay_stale(&state.rpc, &out, spec).await;
+        stay_stale(&state.rpc, &output.dir, spec).await;
     }
 }
 
@@ -443,42 +447,45 @@ async fn follow(
     state: &StateArgs,
     mut client: WsClient,
     mut ext: Ext,
-    out: &std::path::Path,
-    days: u32,
+    output: &report::Output,
+    horizons: &[sim::Horizon],
     schedule: &Schedule,
-    json_extras: bool,
 ) -> Result<u64, String> {
     let saved = state.cache_dir.join("forecast.json");
-    let slot: Arc<Mutex<ForecastSlot>> = Default::default();
-    if days > 0 {
-        slot.lock().expect("not poisoned").forecast = load_forecast(&saved, ext.header.number);
+    let slot: Arc<Mutex<ForecastSlot>> =
+        Arc::new(Mutex::new(ForecastSlot { horizons: horizons.to_vec(), ..Default::default() }));
+    if !horizons.is_empty() {
+        slot.lock().expect("not poisoned").forecast =
+            load_forecast(&saved, ext.header.number).filter(|f| f.horizons == horizons);
     }
     // Publish the loaded state at once, unless the output already shows a newer block
     // (a cached state is older than the head): then catching up publishes.
-    match report::published_block(out) {
+    match report::published_block(&output.dir) {
         Some(b) if b > ext.header.number => {
             log::info!("output already at #{b}: next written once caught up past it")
         }
         _ => {
             let loaded_hash = sp_runtime::traits::Header::hash(&ext.header);
-            publish(&mut ext, loaded_hash, &slot, out, json_extras);
+            publish(&mut ext, loaded_hash, &slot, output);
         }
     }
 
-    let mut jobs: Vec<(Instant, JoinHandle<()>)> = vec![];
+    let mut jobs: Vec<JoinHandle<()>> = vec![];
+    // (Kept apart from `jobs`: a run that ends early must not make the next one due.)
+    let mut last_start: Option<Instant> = None;
     let mut wait = Duration::from_secs(2);
     loop {
         match follow_round(&client, &mut ext).await {
             Ok(None) => tokio::time::sleep(Duration::from_secs(2)).await,
             Ok(Some(hash)) => {
                 wait = Duration::from_secs(2);
-                jobs.retain(|(_, j)| !j.is_finished());
-                let due = jobs.last().is_none_or(|(t, _)| t.elapsed() >= schedule.every);
-                if days > 0 && due && jobs.len() < schedule.jobs {
-                    let job = start_forecast(&mut ext, days, slot.clone(), saved.clone())?;
-                    jobs.push((Instant::now(), job));
+                jobs.retain(|j| !j.is_finished());
+                let due = last_start.is_none_or(|t| t.elapsed() >= schedule.every);
+                if !horizons.is_empty() && due && jobs.len() < schedule.jobs {
+                    jobs.push(start_forecast(&mut ext, horizons.to_vec(), slot.clone(), saved.clone())?);
+                    last_start = Some(Instant::now());
                 }
-                publish(&mut ext, hash, &slot, out, json_extras);
+                publish(&mut ext, hash, &slot, output);
             }
             Err(Failure::Upgrade(spec)) => return Ok(spec),
             Err(Failure::Fatal(e)) => return Err(e),

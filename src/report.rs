@@ -1,7 +1,11 @@
 //! Output: dtaostats.json / dtaostats.csv in the shared schema (SCHEMA.md of the Python
 //! backend: same keys, order and units) and diagnostics.
 
-use std::{collections::BTreeMap, io::Write, path::Path};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use frame_support::traits::StorageInfoTrait;
 use node_subtensor_runtime::AllPalletsWithSystem;
@@ -9,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     metrics::{BLOCKS_PER_DAY, Snapshot, Subnet},
-    sim::Forecast,
+    sim::{Forecast, Horizon},
 };
 
 const DAYS_PER_YEAR: f64 = 365.25;
@@ -25,6 +29,8 @@ pub struct Meta {
     pub forecast_running_from: Vec<u64>,
     /// Every per-subnet key in dtaostats.json, not only [`JSON_CORE`].
     pub json_extras: bool,
+    /// The configured forecast horizons (they name the forecast keys).
+    pub horizons: Vec<Horizon>,
 }
 
 /// Per-subnet keys of dtaostats.json by default, in this order (the shared output
@@ -47,13 +53,13 @@ pub const JSON_CORE: &[&str] = &[
     "takeover_possible",
 ];
 
-/// Simulated values: written with 7 significant digits in the JSON (model error is far
-/// larger), as the schema says.
-const FORECAST_KEYS: &[&str] = &[
-    "yield_4wpct", "yield_per_day", "yield_per_week", "yield_per_4week", "price_drop_one_day",
-    "price_drop_one_week", "price_drop_four_weeks", "net_yield_per_4week", "est_yield_per_4week",
-    "price_drop_four_weeks_no_root_sell", "net_yield_per_4week_no_root_sell",
-];
+/// Simulated values (of any horizon): core keys, written with 7 significant digits in
+/// the JSON (model error is far larger), as the schema says.
+pub fn is_forecast_key(key: &str) -> bool {
+    key == "yield_4wpct"
+        || (key != "yield_per_year"
+            && ["yield_per_", "price_drop_", "net_yield_per_", "est_yield_per_"].iter().any(|p| key.starts_with(p)))
+}
 
 /// 7 significant digits, like Python's `float(f"{v:.7g}")`.
 fn round7(v: f64) -> f64 {
@@ -70,13 +76,18 @@ pub fn json_view(doc: &Value) -> Value {
             out.insert(k.clone(), v.clone());
             continue;
         };
-        let keys: Vec<&str> =
-            if extras { sn.keys().map(String::as_str).collect() } else { JSON_CORE.to_vec() };
+        // Core: JSON_CORE in its order, then the forecast keys of other horizons.
+        let keys: Vec<&str> = if extras {
+            sn.keys().map(String::as_str).collect()
+        } else {
+            let other = sn.keys().map(String::as_str).filter(|k| is_forecast_key(k) && !JSON_CORE.contains(k));
+            JSON_CORE.iter().copied().chain(other).collect()
+        };
         let mut m = Map::new();
         for key in keys {
             let Some(v) = sn.get(key) else { continue };
             let v = match v.as_f64() {
-                Some(f) if FORECAST_KEYS.contains(&key) && !v.is_i64() && !v.is_u64() => num(round7(f)),
+                Some(f) if is_forecast_key(key) && !v.is_i64() && !v.is_u64() => num(round7(f)),
                 _ => v.clone(),
             };
             m.insert(key.to_string(), v);
@@ -148,7 +159,13 @@ fn ratio(a: f64, b: f64) -> f64 {
 
 /// The per-subnet object. Keys and order follow the Python backend: the 15 keys of the
 /// original site first (same names and units), then the additions.
-fn subnet_json(n: &Subnet, f: Option<&crate::sim::SubnetForecast>, block: u64) -> Map<String, Value> {
+fn subnet_json(
+    n: &Subnet,
+    f: Option<&crate::sim::SubnetForecast>,
+    horizons: &[Horizon],
+    block: u64,
+) -> Map<String, Value> {
+    let four_weeks = horizons.iter().any(|h| h.blocks == 28 * crate::sim::BLOCKS_PER_DAY);
     let held = n.alpha_held();
     let [burn, recycle, owner, validator, miner] = n.split;
     let mut o = Map::new();
@@ -168,7 +185,9 @@ fn subnet_json(n: &Subnet, f: Option<&crate::sim::SubnetForecast>, block: u64) -
     put("tao_dereg_excess", num(n.tao_dereg_excess));
     put("liq_price", num(ratio(n.tao_in, n.dereg_base)));
     put("root_prop", num(n.root_prop));
-    put("yield_4wpct", pct(f.and_then(|f| f.est_yield_4w)));
+    if four_weeks {
+        put("yield_4wpct", pct(f.and_then(|f| f.est_yield_4w)));
+    }
     put("burnpct", num(n.burn_fraction()));
     // --- additions ---
     put("registered_at", json!(n.registered_at));
@@ -199,19 +218,23 @@ fn subnet_json(n: &Subnet, f: Option<&crate::sim::SubnetForecast>, block: u64) -
     put("miner_burn", num(100.0 * n.miner_burned));
     put("dividend_stake", num(n.dividend_stake));
     put("validator_take", num(n.validator_take));
-    let yd = |i: usize| f.and_then(|f| f.yield_d[i]);
-    let dd = |i: usize| f.and_then(|f| f.price_drop_d[i]);
-    put("yield_per_day", pct(yd(0)));
-    put("yield_per_week", pct(yd(1)));
-    put("yield_per_4week", pct(yd(2)));
+    // Forecast keys, named after the horizons (SCHEMA.md of the Python backend).
+    let yd = |i: usize| f.and_then(|f| *f.yield_h.get(i)?);
+    let dd = |i: usize| f.and_then(|f| *f.price_drop_h.get(i)?);
+    for (i, h) in horizons.iter().enumerate() {
+        put(&format!("yield_per_{}", h.yield_name()), pct(yd(i)));
+    }
     put("yield_per_year", num(100.0 * n.yield_per_block() * BLOCKS_PER_DAY * DAYS_PER_YEAR));
-    put("price_drop_one_day", pct(dd(0)));
-    put("price_drop_one_week", pct(dd(1)));
-    put("price_drop_four_weeks", pct(dd(2)));
-    put("net_yield_per_4week", pct(f.and_then(|f| f.net_yield_4w)));
-    put("est_yield_per_4week", pct(f.and_then(|f| f.est_yield_4w)));
-    put("price_drop_four_weeks_no_root_sell", pct(f.and_then(|f| f.price_drop_4w_hold)));
-    put("net_yield_per_4week_no_root_sell", pct(f.and_then(|f| f.net_yield_4w_hold)));
+    for (i, h) in horizons.iter().enumerate() {
+        put(&format!("price_drop_{}", h.drop_name()), pct(dd(i)));
+    }
+    if let Some(l) = horizons.last() {
+        let (y, d) = (l.yield_name(), l.drop_name());
+        put(&format!("net_yield_per_{y}"), pct(f.and_then(|f| f.net_yield)));
+        put(&format!("est_yield_per_{y}"), pct(f.and_then(|f| f.est_yield)));
+        put(&format!("price_drop_{d}_no_root_sell"), pct(f.and_then(|f| f.price_drop_hold)));
+        put(&format!("net_yield_per_{y}_no_root_sell"), pct(f.and_then(|f| f.net_yield_hold)));
+    }
     put("emitting", json!(n.emitting));
     put("immune", json!(n.dereg_rank.is_none()));
     put("immune_days_left", num(n.immunity_left.max(0) as f64 / BLOCKS_PER_DAY));
@@ -269,7 +292,7 @@ pub fn dtaostats_json(s: &Snapshot, forecast: Option<&Forecast>, meta: &Meta) ->
     doc.insert("dereg_next".into(), json!(s.dereg_next));
     for n in &s.subnets {
         let f = forecast.and_then(|f| f.subnets.get(&n.netuid));
-        doc.insert(format!("sn{}", n.netuid), Value::Object(subnet_json(n, f, s.block)));
+        doc.insert(format!("sn{}", n.netuid), Value::Object(subnet_json(n, f, &meta.horizons, s.block)));
     }
     doc.insert(
         "meta".into(),
@@ -278,14 +301,15 @@ pub fn dtaostats_json(s: &Snapshot, forecast: Option<&Forecast>, meta: &Meta) ->
             "block_hash": meta.block_hash,
             "spec_version": meta.spec_version,
             "simulation_step_blocks": 1,
-            "simulation_days": forecast.map(|f| f.days),
-            "simulation_from_block": forecast.and_then(|f| f.from_block[2]),
+            "simulation_days": meta.horizons.last().map(|h| f64::from(h.blocks) / BLOCKS_PER_DAY),
+            "simulation_from_block": forecast.and_then(|f| *f.from_block.last()?),
+            "horizons": meta.horizons.iter().map(|h| h.label.as_str()).collect::<Vec<_>>(),
+            // the Python backend's single start block: here the oldest one in use
+            "forecast_block": forecast.and_then(|f| f.from_block.iter().flatten().min().copied()),
             // per horizon: the block its columns were simulated from; null = pending
-            "forecast_from_block": {
-                "1d": forecast.and_then(|f| f.from_block[0]),
-                "7d": forecast.and_then(|f| f.from_block[1]),
-                "28d": forecast.and_then(|f| f.from_block[2]),
-            },
+            "forecast_from_block": meta.horizons.iter().enumerate().map(|(i, h)| {
+                (h.label.clone(), json!(forecast.and_then(|f| *f.from_block.get(i)?)))
+            }).collect::<Map<String, Value>>(),
             "forecast_running_from_blocks": meta.forecast_running_from,
             // true once the chain runs a runtime this build does not embed (see mark_stale)
             "stale": false,
@@ -392,7 +416,6 @@ fn float_text(v: f64) -> String {
 
 /// dtaostats.csv from the JSON document: one row per subnet, columns as above.
 pub fn dtaostats_csv(doc: &Value) -> String {
-    let mut out = CSV_COLUMNS.iter().map(|c| c.0).collect::<Vec<_>>().join(",") + "\n";
     let mut rows: Vec<(u16, &Map<String, Value>)> = doc
         .as_object()
         .into_iter()
@@ -400,11 +423,27 @@ pub fn dtaostats_csv(doc: &Value) -> String {
         .filter_map(|(k, v)| Some((k.strip_prefix("sn")?.parse().ok()?, v.as_object()?)))
         .collect();
     rows.sort_by_key(|(n, _)| *n);
+    // Forecast columns of horizons not configured are dropped, those of other horizons
+    // appended as percentages (as the Python backend does).
+    let first = rows.first().map(|(_, m)| *m);
+    let present = |k: &str| first.is_none_or(|m| m.contains_key(k));
+    let mut columns: Vec<(String, String, &str)> = CSV_COLUMNS
+        .iter()
+        .filter(|(_, key, _)| !is_forecast_key(key) || present(key))
+        .map(|&(h, k, kind)| (h.to_string(), k.to_string(), kind))
+        .collect();
+    for key in first.into_iter().flat_map(|m| m.keys()) {
+        if is_forecast_key(key) && !CSV_COLUMNS.iter().any(|c| c.1 == key) {
+            columns.push((format!("{key}%"), key.clone(), "pct"));
+        }
+    }
+    let mut out = columns.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join(",") + "\n";
     for (netuid, m) in rows {
         let f = |k: &str| m.get(k).and_then(Value::as_f64);
-        let cells: Vec<String> = CSV_COLUMNS
+        let cells: Vec<String> = columns
             .iter()
-            .map(|&(_, key, kind)| match kind {
+            .map(|(_, key, kind)| (key.as_str(), *kind))
+            .map(|(key, kind)| match kind {
                 "netuid" => netuid.to_string(),
                 "ratio" => {
                     let (a, b) = key.split_once('/').expect("a/b");
@@ -455,6 +494,50 @@ pub fn write(dir: &Path, doc: &Value) -> Result<(), String> {
     write_text(&dir.join("dtaostats.csv"), &dtaostats_csv(doc))?;
     log::info!("wrote {}/dtaostats.{{json,csv}} (block #{})", dir.display(), doc["block"]);
     Ok(())
+}
+
+/// Where `serve` writes: the current files, and optionally one JSON per block.
+pub struct Output {
+    pub dir: PathBuf,
+    pub json_extras: bool,
+    /// Also keep `<block>.json` here for every block written.
+    pub archive: Option<PathBuf>,
+    /// Blocks the archive keeps (older files are deleted); 0 = all.
+    pub keep: u64,
+}
+
+impl Output {
+    pub fn write(&self, doc: &Value) -> Result<(), String> {
+        write(&self.dir, doc)?;
+        let (Some(dir), Some(block)) = (&self.archive, doc["block"].as_u64()) else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        let json = serde_json::to_string(&json_view(doc)).map_err(|e| e.to_string())?;
+        write_text(&dir.join(format!("{block}.json")), &json)?;
+        if self.keep > 0 {
+            prune_archive(dir, block.saturating_sub(self.keep));
+        }
+        Ok(())
+    }
+}
+
+/// Delete archived `<block>.json` files of blocks up to `upto`.
+fn prune_archive(dir: &Path, upto: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let old = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".json"))
+            .and_then(|n| n.parse::<u64>().ok())
+            .is_some_and(|b| b <= upto);
+        if old {
+            if let Err(e) = std::fs::remove_file(entry.path()) {
+                log::warn!("cannot remove {}: {e}", entry.path().display());
+            }
+        }
+    }
 }
 
 /// The block of the output in `dir`, if there is one.

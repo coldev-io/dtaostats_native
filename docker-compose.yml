@@ -1,11 +1,13 @@
 # dtaostats computed by the subtensor runtime itself.
 #
 #   docker compose up -d             -> ./out/dtaostats.{json,csv}, rewritten after every finalized block
+#   NODE_URL=ws://my-node:9944 docker compose up -d dtaostats
+#                                    -> the same against your own node; the bundled one is not started
 #   docker compose --profile web up -d   -> also serve ./out on http://localhost:8083
 #   docker compose run --rm test     -> unit tests
 #
 # Services:
-#   node        subtensor lite node (official image, warp sync: a few minutes)
+#   node        subtensor lite node (official image, warp sync: a few minutes); optional
 #   dtaostats   follows the node: executes every block natively, writes the output
 #   web         optional nginx serving ./out
 #
@@ -37,14 +39,20 @@ services:
     build: .
     image: dtaostats-native
     restart: unless-stopped
-    depends_on: [node]
+    # No depends_on: with NODE_URL set, `up -d dtaostats` leaves the bundled node out.
+    # Until a node answers, serve retries with backoff.
     command: ["serve"]
+    # network_mode: host     # then NODE_URL=ws://127.0.0.1:9944 and delete extra_hosts (docker refuses both)
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # NODE_URL=ws://host.docker.internal:9944 for a node on this machine
     environment:
-      DTAOSTATS_RPC: ${DTAOSTATS_RPC:-ws://node:9944}
-      DTAOSTATS_DAYS: ${DTAOSTATS_DAYS:-28}
+      DTAOSTATS_RPC: ${NODE_URL:-ws://node:9944}
+      DTAOSTATS_HORIZONS: ${DTAOSTATS_HORIZONS:-1d,7d,28d}       # forecast horizons; "none": metrics only
       DTAOSTATS_JSON_EXTRAS: ${DTAOSTATS_JSON_EXTRAS:-0}
       DTAOSTATS_FORECAST_EVERY: ${DTAOSTATS_FORECAST_EVERY:-60}   # minutes between forecast starts
       DTAOSTATS_FORECAST_JOBS: ${DTAOSTATS_FORECAST_JOBS:-0}      # overlapping runs, 3 cores each; 0 = fit the CPU limit
+      DTAOSTATS_ARCHIVE_DIR: ${DTAOSTATS_PER_BLOCK:+/out/blocks}  # DTAOSTATS_PER_BLOCK=1: also ./out/blocks/<block>.json
+      DTAOSTATS_ARCHIVE_KEEP: ${DTAOSTATS_ARCHIVE_KEEP:-7200}    # blocks kept there (0 = all)
       DTAOSTATS_OUT: /out
       DTAOSTATS_CACHE: /cache
       RUST_LOG: ${RUST_LOG:-info,runtime=warn,frame_executive=warn,remote-ext=warn}
