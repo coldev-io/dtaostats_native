@@ -1,5 +1,9 @@
 //! dtaostats-native: dtaostats.json produced by the subtensor runtime itself.
 
+/// See Cargo.toml: the allocator is a large part of a simulated block's cost.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod chain;
 mod flat;
 mod follow;
