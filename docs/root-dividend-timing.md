@@ -43,9 +43,18 @@ or was recycled.
 
 So within a day the chain puts about 70 % of the accrued root dividends on the market,
 not 100 %. A model that sells each block's root dividend at accrual sells about
-1.4× as much alpha in the first day, and its 1-day price drop is larger. In native
-1-day runs from block 9630693, `price_drop_one_day` came out at a median 0.83× the
-Python backend's at-accrual model.
+1.4× as much alpha in the first day, and its 1-day price drop is larger.
+
+`price_drop_one_day`, native 1-day run against the Python backend from the same block
+9631100 (128 subnets, median ratio native / Python, p10-p90 in brackets):
+
+| Python backend version | root dividends sold | median ratio |
+| --- | --- | --- |
+| fb01466 | at accrual | 0.758 (0.733-1.074) |
+| 0c19b22 (epoch drain, take withheld, basket flush rate, 2 % price check) | as the chain credits them | 0.842 (0.798-1.053) |
+
+The Python backend's own change moved its drop by a median 0.925×. `yield_per_day` agrees
+in both cases (median ratio 1.000).
 
 The flush serves one hotkey per block. With more queued hotkeys than blocks per
 cycle, the queue is a growing backlog over these 6 hours.
