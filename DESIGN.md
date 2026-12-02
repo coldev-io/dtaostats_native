@@ -100,6 +100,13 @@ state:
 | root sells | `yield_per_*`, `price_drop_*`, `net_yield_per_4week`, `locked_increase_per_block` | each root dividend credited to a basket (the escrow stake on the validator's hotkey) is taken out and sold on its subnet, every 10 blocks |
 | root and miners sell | `est_yield_per_4week`, `yield_4wpct` | additionally, after every epoch, each miner unstakes what it just earned (`unstake_from_subnet`, the `remove_stake` path) |
 
+What empty blocks lack is the validators' `set_weights`: after `ActivityCutoff` (5000
+blocks on most subnets) every validator would count as inactive and the epoch would
+pay a completely different set of neurons (on sn119 the dividends grew 400-fold at
+block +5000 in a first version). So in every scenario the neurons that were active at
+the start keep their weights and their cadence: before each block their `LastUpdate`
+is moved forward so its age stays what it was (`WeightSetters` in `sim.rs`).
+
 Yields are measured, not modelled: the stake-weighted growth of the alpha value of one
 share of the hotkeys that earned dividends at the last epoch (`TotalHotkeyAlpha /
 TotalHotkeySharesV2`). This includes compounding, validator takes, child/parent splits
@@ -122,7 +129,8 @@ Measured on the rented build box (32 vCPU AMD EPYC, 125 GB RAM), finney block ~9
 
 | step | time |
 | --- | --- |
-| first build (cold cargo cache) | 12 min |
+| first build, native (cold cargo cache, incl. git checkouts) | 12 min |
+| `docker compose build` from scratch (official rust image) | 3 min 44 s compile, 179 MB image |
 | rebuild after a change in this crate | 1 min |
 | full state fetch from a local lite node (3.56 M keys) | 2 min 39 s |
 | snapshot load (full state) | 7-9 s |
@@ -132,8 +140,8 @@ Measured on the rented build box (32 vCPU AMD EPYC, 125 GB RAM), finney block ~9
 | copy of the state for the forecast | 6 s |
 | simulated block, trie backend | 110 ms (init 85, finalize 22.5, commit 2.6) |
 | simulated block, flat backend | 55 ms (init 52, finalize 0.3, commit 2) |
-| forecast, 1 day, 3 scenarios in parallel | TBD |
-| forecast, 28 days | TBD |
+| forecast, 1 day, 3 scenarios in parallel (flat backend) | 634 s (hold 520 s, root sells 576 s, root+miners 634 s) |
+| forecast, 28 days | ~4.9 h, extrapolated from the 1-day run (not yet run end to end) |
 
 What remains in a simulated block is the runtime's own work: about half of it is the
 balancer's fixed-point power function (`safe_bigmath` `ln`/`exp`) in the coinbase chain
@@ -166,24 +174,50 @@ spec_version N, this build embeds 497: run `python3 scripts/bump_subtensor.py vN
 
 ## Accuracy
 
-### Current metrics against Part 2 (same block, 9630369)
+### Current metrics against Part 2 (same block)
 
-`scripts/compare.py` on both outputs, 128 subnets:
+`scripts/compare.py` on both outputs, 128 subnets, at blocks 9630369 and 9630693:
 
 | keys | agreement |
 | --- | --- |
 | price, tao_in, alpha_in, alpha_out, alpha_held, alpha_burned, alpha_ratio, alpha_staked, alpha_protocol, alpha_pending, alpha_burned_counter, root_prop, burnpct, moving_price, balancer_weight_tao, emission columns and shares, dividend_stake, validator_take, dereg_rank, immune, owner, ... (45 keys) | identical |
 | trading_price, liq_price, takeover_alpha | ≤ 6e-16 relative |
 | tao_locked, low_price, eq_price, tao_dereg_excess, takeover_tao | ≤ 3e-11 (Part 2 uses closed-form balancer math, we run the swap pallet) |
-| root_share (and yield_per_year through it) | ≤ 5e-9: we take the chain's U96F32 result, Part 2 recomputes it in float |
+| root_share (and yield_per_year through it) | median 2e-9, worst 2e-6 (sn130): we take the chain's U96F32 result, Part 2 recomputes it in float |
 | summary scalars, dereg_next | identical except root_selling_per_block (2e-9, root_share) |
 
 Two independent implementations agree, so the Part 2 comparison against dtaostats.io
 (Part 2 DESIGN.md, "Accuracy against dtaostats.io") carries over unchanged.
 
-### Forecast against Part 2
+### Current metrics against dtaostats.io (same block, 9630693)
 
-TBD
+| keys | agreement |
+| --- | --- |
+| price, tao_in, alpha_in | identical, 128/128 |
+| trading_price, liq_price | ≤ 4e-15 relative |
+| tao_dereg_excess | within 0.01 τ on all 104 subnets with the old dissolution rule; 0 = 0 on 19 of the other 24 |
+| alpha_out | identical on 63 subnets; the original adds a fixed per-netuid offset (2,003 / 4,950 / 17,473 α) that the chain already applied once (Part 2 DESIGN.md explains it) |
+| alpha_held, tao_locked, low_price | median 1.5e-4 / 8e-5: we count pending alpha as held |
+
+The same pattern, subnet for subnet, as Part 2 found at block 9630140.
+
+### Forecast against Part 2 (1 day from block 9630693)
+
+Part 2 integrates the same chain logic in Python with 20-block steps; here the runtime
+executes every block. Both from the same state:
+
+| key | agreement |
+| --- | --- |
+| `yield_per_day` | median ratio 1.000 (p10 0.993, p90 1.000); median difference 0.0001 pp. Largest: sn58 0.52 % vs 0.17 %, sn120 0.21 % vs 0.09 % (subnets whose epoch result moves within the day) |
+| `price_drop_one_day` | median ratio 0.83 (p10 0.79, p90 1.08); median difference 0.009 pp. Largest on young, thin subnets (sn78 22.5 % vs 36.0 %, sn35 20.6 % vs 26.9 %) |
+| `locked_increase_per_block` | -0.0281 vs -0.0275 τ |
+
+The price drops are smaller here mainly because root dividends reach the market only
+when the chain credits them: they accrue until the subnet's epoch, are queued as basket
+deposits, and the basket flush processes one validator hotkey per block
+(`PendingBasketFlushCursor`). Part 2 sells each block's root dividends at accrual, so
+within one day it has sold more of them. The 7- and 28-day columns follow the
+same mechanics; a full 28-day comparison is a 5-hour run (see Timings).
 
 ### Against the chain
 

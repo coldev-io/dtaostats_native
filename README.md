@@ -45,7 +45,8 @@ docker compose logs -f dtaostats
   its data directory at `./out`).
 * `docker compose run --rm test` runs the test suite in the official Rust image.
 
-Building the image compiles the runtime: about 15 minutes on 32 cores, 45+ on 4.
+Building the image compiles the runtime natively (no wasm build): 3 min 44 s from scratch
+on 32 cores, expect 30+ minutes on 4. The image is 179 MB (debian-slim + one binary).
 
 Settings (environment or `.env`):
 
