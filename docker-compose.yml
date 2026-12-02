@@ -1,7 +1,7 @@
 # dtaostats computed by the subtensor runtime itself.
 #
 #   docker compose up -d             -> ./out/dtaostats.{json,csv}, rewritten after every finalized block
-#   docker compose --profile web up -d   -> also serve ./out on http://localhost:8081
+#   docker compose --profile web up -d   -> also serve ./out on http://localhost:8083
 #   docker compose run --rm test     -> unit tests
 #
 # Services:
@@ -25,6 +25,7 @@ services:
       - --rpc-cors=all
       - --no-mdns
       - --sync=warp
+      - --history-backfill=skip   # no download of old blocks after warp sync
       - --database=paritydb
       - --state-pruning=2000
       - --blocks-pruning=2000
@@ -61,7 +62,7 @@ services:
     profiles: ["web"]
     restart: unless-stopped
     ports:
-      - "${DTAOSTATS_PORT:-8081}:80"
+      - "${DTAOSTATS_PORT:-8083}:80"
     volumes:
       - ${DTAOSTATS_OUT_DIR:-./out}:/usr/share/nginx/html:ro
 
