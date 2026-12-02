@@ -7,7 +7,7 @@ items (decls.txt), the same keys and the same seed file layout. What differs:
   - there is no default node and no built-in spacing: the caller passes both (config.py);
   - every post is counted: calls (HTTP posts), requests, bytes up, bytes down, seconds in HTTP; a
     block stops at its call cap;
-  - HTTP 403 or 429 raises NodeRefused (the loop stops, no retry); no answer at all raises
+  - HTTP 403 or 429 raises NodeRefused (reading stops until a restart; no retry); no answer at all raises
     NodeUnreachable; anything else wrong raises NodeError (the loop retries the block a few times).
 
 Every key is built from the item's declared hasher, so the node is only paged for NetworksAdded
@@ -258,6 +258,9 @@ def build_keys(decls, netuids, accounts, block=0):
 
 NETWORKS_ADDED = "0x" + prefix("SubtensorModule", "NetworksAdded").hex()
 TIMESTAMP_NOW = "0x" + prefix("Timestamp", "Now").hex()
+REFUND_BLOCK = "0x" + prefix("SubtensorModule", "TaoInRefundDeploymentBlock").hex()
+BLOCK_EMISSION_API = "SubnetInfoRuntimeApi_get_block_emission"
+SUBNET_TO_PRUNE_API = "SubnetInfoRuntimeApi_get_subnet_to_prune"
 
 
 # ---- reads ---------------------------------------------------------------------------------------
@@ -299,14 +302,31 @@ def _pages(rpc, prefixes, head, first):
     return keys
 
 
-def read_info(rpc, head, decls):
-    """Header, runtime version, Timestamp.Now and the first key pages at the head (one post)."""
+def read_block_hash(rpc, number):
+    """The hash of block `number` (one post)."""
+    h = rpc.batch([("chain_getBlockHash", [number])])[0]
+    if not isinstance(h, str) or not h.startswith("0x"):
+        raise NodeError(f"no hash for block {number}")
+    return h
+
+
+def read_info(rpc, head, decls, hash_of=None):
+    """At the hash `head`, in one post: the header, the runtime version, Timestamp.Now,
+    TaoInRefundDeploymentBlock, the two runtime API answers (block emission, subnet to prune) and
+    the first key pages; plus the hash of block number `hash_of` when one is given (next_hash, None
+    when the node has no such block)."""
     dmaps = ["0x" + p.hex() for p in build_keys(decls, [], [])[1]]
     paged = [NETWORKS_ADDED] + dmaps
+    tail = [] if hash_of is None else [("chain_getBlockHash", [hash_of])]
     res = rpc.batch([("chain_getHeader", [head]), ("state_getRuntimeVersion", [head]),
-                     ("state_getStorage", [TIMESTAMP_NOW, head])]
-                    + [("state_getKeysPaged", [p, PAGE, None, head]) for p in paged])
+                     ("state_getStorage", [TIMESTAMP_NOW, head]), ("state_getStorage", [REFUND_BLOCK, head]),
+                     ("state_call", [BLOCK_EMISSION_API, "0x", head]),
+                     ("state_call", [SUBNET_TO_PRUNE_API, "0x", head])]
+                    + [("state_getKeysPaged", [p, PAGE, None, head]) for p in paged] + tail)
+    next_hash = res.pop() if tail else None
     header, version, now = res[0], res[1], res[2]
+    refund, emission, prune = res[3], res[4], res[5]
+    res = res[:3] + res[6:]
     if not isinstance(header, dict) or not isinstance(version, dict):
         raise NodeError("no header or runtime version for the head")
     try:
@@ -320,6 +340,13 @@ def read_info(rpc, head, decls):
     if not all(isinstance(page, list) for page in res[3:]):
         raise NodeError("a key page is not a list")
     info["first_pages"] = (paged, res[3:])
+    for name, raw in (("refund_block_raw", refund), ("block_emission_raw", emission),
+                      ("subnet_to_prune_raw", prune)):
+        if raw is not None and not (isinstance(raw, str) and raw.startswith("0x")):
+            raise NodeError(f"a malformed answer for {name[:-4]}")
+        info[name] = raw
+    if tail:
+        info["next_hash"] = next_hash if isinstance(next_hash, str) and next_hash.startswith("0x") else None
     return info
 
 

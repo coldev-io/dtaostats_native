@@ -6,9 +6,11 @@ environment)
 At start it asks the binary for its compiled runtime spec version (`BIN version`, one JSON line);
 without an answer it stops. Then, again and again:
   a. read the finalized head hash; a hash already seen means no new block yet;
-  b. read the block number at that hash (with the runtime version and Timestamp.Now, one post); if
-     it is not the last block + 1, jump to it: one WARN line names the missed blocks, which are
-     never read later;
+  b. read the block number at that hash (with the runtime version, Timestamp.Now and the other
+     values of the info post, one post). If blocks were missed since the last one read: when the
+     head is at most CATCHUP_MAX_BLOCKS past it, read and write every missed block first, in
+     order, each at its own hash (the hash of the next one comes in each info post); further
+     behind, jump to the head: one WARN line names the missed blocks, which are never read later;
   c. if the node's spec version at that hash is not the binary's, freeze: no replay, no new block
      file; dtaostats.json is rewritten once, the last good content with meta.stale true and the
      reason, the fix and the block since when. The loop stays up, checks the node's version once a
@@ -27,8 +29,12 @@ A block that takes longer than the next one to come just leads to a jump at (b):
 Logs go to stdout: one INFO line per block (block, rows, calls, MB, seconds, the forecast age, the
 meter, flags), WARN lines, a few INFO lines at start, and stage lines at DEBUG.
 SIGTERM or SIGINT ends the loop between blocks. Exit codes: 0 after a stop signal or MAX_BLOCKS
-files; 2 a bad setting or a binary that cannot tell its spec version; 3 the node refused us (HTTP 403
-or 429; no retry); 4 the next reads would pass MAX_CALLS (not sent).
+files; 2 a bad setting or a binary that cannot tell its spec version; 4 the next reads would pass
+MAX_CALLS (not sent).
+When the node refuses requests (HTTP 403 or 429), reading stops at once: one ERROR line, the
+latest file is rewritten once marked stale (so the health check fails), and the process stays up
+with no further node call until it is restarted. It never exits on a refusal, so a container
+restart policy cannot turn a rate limit into a loop of restarts.
 """
 import hashlib
 import json
@@ -54,13 +60,19 @@ import simrunner  # noqa: E402
 import verify  # noqa: E402
 
 VERSION = "0.1.0"
+
+
+def n_blocks(n):
+    return f"{n} block" if n == 1 else f"{n} blocks"
+
 STEP_TIMEOUT = 120  # seconds; the step takes well under one
 VERSION_TIMEOUT = 30
 BLOCK_ATTEMPTS = 3  # tries of one block on a node error, at the same hash
 BACKOFF_CAP = 60.0  # seconds, the longest wait between tries while the node does not answer
-EXIT_STOPPED, EXIT_SETUP, EXIT_REFUSED, EXIT_RUN_CAP = 0, 2, 3, 4
+EXIT_STOPPED, EXIT_SETUP, EXIT_RUN_CAP = 0, 2, 4
 SAVED_SIM_MAX_AGE = 7_200  # blocks: at start, a saved simulation result older than this is not carried
 STALE_FIX = "rebuild for the node's release: tools/bump.sh <that release's subtensor commit>"
+REFUSED_FIX = "check the node's rate limit, then restart this process"
 
 log = logging.getLogger("dtaostats.loop")
 
@@ -141,6 +153,7 @@ class Loop:
         self.prev = None  # the last processed block and its predicted next values, for the meter
         self.meter_total = {"blocks": 0, "subnet_blocks": 0, "equal": 0}
         self.stale = None  # set while the node runs another runtime spec: the output is frozen
+        self.refused = None  # set once the node refused us (HTTP 403 / 429): no node call until a restart
         self.node_down = False
         self.backoff = 0.0
         self.pending_flags = []
@@ -197,9 +210,6 @@ class Loop:
         except Stop as e:
             log.error("STOP %s", e)
             return e.code
-        except seeder.NodeRefused as e:
-            log.error("STOP NODE_REFUSED: %s; not retrying", e)
-            return EXIT_REFUSED
         except seeder.RunCap as e:
             log.error("STOP RUN_CALL_CAP: %s (posts sent: %d)", e, self.rpc.run_calls)
             return EXIT_RUN_CAP
@@ -213,10 +223,42 @@ class Loop:
     # ---- one poll ----
 
     def iterate(self):
-        """One poll: (the written block file or None, seconds to wait before the next poll)."""
+        """One poll: (the last written block file or None, seconds to wait before the next poll)."""
         ended = self.sims.poll() if self.sims else None
         if ended in ("finished", "updated"):
             self.pending_flags.append(f"sim_{ended}")
+        if self.refused is not None:
+            return None, self.cfg.poll_seconds  # no node call until the process is restarted
+        try:
+            return self._poll()
+        except seeder.NodeRefused as e:
+            self._refuse(e)
+            return None, self.cfg.poll_seconds
+
+    def _refuse(self, err):
+        """The node refused us: stop reading for good (until a restart), say so once, and mark the
+        latest file stale once so that the health check fails."""
+        self.refused = {"status": err.status}
+        log.error("the node refused requests with HTTP %d; reading has stopped; check the node's rate limit, "
+                  "then restart (NODE_URL=%s)", err.status, self.endpoint)
+        reason = f"the node refused requests with HTTP {err.status}; reading has stopped"
+        try:
+            with open(self.latest, "rb") as f:
+                previous = f.read()
+            shown = json.loads(previous)["meta"]["block"]
+        except (OSError, ValueError, KeyError, TypeError):
+            log.warning("no readable %s to mark stale: the health check fails on its absence", self.latest)
+            return
+        since = shown + 1 if isinstance(shown, int) else None  # the first block the file does not show
+        data = document.stale_bytes(previous, reason=reason, fix=REFUSED_FIX, since=since, info=None,
+                                    version=VERSION, horizons=self.cfg.horizons, binary_sha12=self.bin_sha12,
+                                    meter_total=self.meter_total, counters=self.rpc.counters)
+        try:
+            document.replace_file(self.latest, data)
+        except OSError as e:
+            log.warning("%s could not be marked stale: %s", self.latest, e)
+
+    def _poll(self):
         counters = self.rpc.new_block()
         try:
             if self.stale is not None:
@@ -275,25 +317,73 @@ class Loop:
     # ---- one block ----
 
     def process(self, head, counters):
-        """Read, replay and write the block at the head; the block file path, or None when skipped."""
+        """Read, replay and write the block at the head, and first every missed block when the head
+        is at most CATCHUP_MAX_BLOCKS past the last one read; the last block file written, or None."""
         t0 = self.clock()
         flags, self.pending_flags = self.pending_flags, []
-        # The block needs at least the info post and one storage post, plus the add-on post when a
-        # simulation will start: stop before any of them if they would pass the run cap.
+        # Stop before the info post and one storage post (and the add-on post when a simulation
+        # will start) if they would pass the run cap.
         self.rpc.ensure(2 + (1 if self._sim_will_start() else 0))
-        info = self._tries(f"the block info at head {head[:12]}", lambda: seeder.read_info(self.rpc, head, self.decls))
+        want = self.last_block + 1 if self.last_block is not None and self.stale is None else None
+        info = self._tries(f"the block info at head {head[:12]}",
+                           lambda: seeder.read_info(self.rpc, head, self.decls, hash_of=want))
         if info is None:
             self.last_hash, self.prev = head, None
             return None
         H = info["block"]
-        if self.last_block is not None and H > self.last_block + 1 and self.stale is None:
-            first, last = self.last_block + 1, H - 1
-            log.warning("gap: blocks %d to %d were not read (%d blocks); jumping to block %d",
-                        first, last, last - first + 1, H)
-            flags.append("gap")
+        written = None
+        if want is not None and H > want:
+            first, last = want, H - 1
+            if H - self.last_block <= self.cfg.catchup_max_blocks:
+                written = self._catch_up(first, last, info.get("next_hash"))
+                self.rpc.counters = counters  # the head's posts so far belong to the head block
+                t0 = self.clock()
+                if self.stopping.is_set() or self.refused is not None:
+                    return written
+            else:
+                log.warning("gap: blocks %d to %d were not read (%s, more than CATCHUP_MAX_BLOCKS=%d "
+                            "behind); jumping to block %d", first, last, n_blocks(last - first + 1),
+                            self.cfg.catchup_max_blocks, H)
+                flags.append("gap")
+        return self._block(head, info, counters, t0, flags) or written
+
+    def _catch_up(self, first, last, first_hash):
+        """Read and write blocks first..last in order, each at its own hash; the last file written."""
+        log.info("catching up: blocks %d to %d (%s) before the head", first, last, n_blocks(last - first + 1))
+        written, block_hash = None, first_hash
+        for n in range(first, last + 1):
+            if self.stopping.is_set():
+                break
+            counters = self.rpc.new_block()
+            t0 = self.clock()
+            if block_hash is None:
+                block_hash = self._tries(f"the hash of block {n}", lambda: seeder.read_block_hash(self.rpc, n))
+                if block_hash is None:
+                    self.prev = None
+                    continue
+            self.rpc.ensure(2 + (1 if self._sim_will_start() else 0))
+            ask = n + 1 if n < last else None
+            info = self._tries(f"the block info of block {n}",
+                               lambda: seeder.read_info(self.rpc, block_hash, self.decls, hash_of=ask))
+            block_hash = None if info is None else info.get("next_hash")
+            if info is None:
+                self.prev = None
+                continue
+            if info["block"] != n:
+                log.warning("the hash given for block %d is block %d; the catch-up stops", n, info["block"])
+                self.prev = None
+                break
+            written = self._block(info["hash"], info, counters, t0, ["catch_up"]) or written
+            if self.stale is not None:
+                break
+        return written
+
+    def _block(self, block_hash, info, counters, t0, flags):
+        """Replay and write one block whose info is read; the block file path, or None when skipped."""
+        H = info["block"]
         prev = self.prev
         contiguous = prev is not None and H == prev["block"] + 1 and info["parent"] == prev["hash"]
-        self.last_block, self.last_hash, self.prev = H, head, None
+        self.last_block, self.last_hash, self.prev = H, block_hash, None
         if info["spec_version"] != self.spec:
             self._freeze(info, counters, t0, flags)
             return None
@@ -326,7 +416,9 @@ class Loop:
         if cand is None:
             return None
         document.check_candidate(cand, seed)
-        parts, not_started, undefined = document.rows_at_h(seed)
+        refund_block = document.info_values(info)[0]
+        parts, not_started, undefined = document.rows_at_h(seed, refund_block)
+        top_keys = document.top_at_h(seed, parts, info)
         netuids = sorted(parts)
         nxt, top = document.counter_values(cand["kv"], netuids, "candidate")
         meter_now = None
@@ -349,9 +441,10 @@ class Loop:
             horizons=self.cfg.horizons, sim=self.sims.current, carried=carried, has_rows=True,
             not_started_list=not_started, step_s=step_s, binary_sha12=self.bin_sha12, seed_sha12=seed_sha12,
             drained=drained, meter_now=meter_now, meter_total=self.meter_total,
-            observed_nulls=document.observed_null_reasons(parts, undefined))
+            observed_nulls=document.observed_null_reasons(parts, undefined),
+            top_nulls=document.top_null_reasons(top_keys))
         t_render = self.clock()
-        data = document.render(document.build_doc(self.wall(), H, rows, top, meta, document.top_at_h(seed, parts)))
+        data = document.render(document.build_doc(self.wall(), H, rows, top, meta, top_keys))
         t_write = self.clock()
         path = document.write_block(self.cfg.out_dir, H, data)
         document.prune(self.cfg.out_dir, self.cfg.retention_blocks)

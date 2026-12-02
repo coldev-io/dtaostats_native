@@ -18,6 +18,10 @@ Every setting has a default below and can be changed by an environment variable 
                        "off" = never start a simulation.
   POLL_SECONDS         seconds between two reads of the finalized head. Default 3.
   MAX_CALLS_PER_BLOCK  HTTP posts allowed for one block; reaching it skips that block. Default 10.
+  CATCHUP_MAX_BLOCKS   when the new finalized head is at most this many blocks past the last block
+                       read, every block in between is read and written, in order, each at its own
+                       hash; further behind, the loop jumps to the head with one WARN line naming the
+                       missed blocks. Default 100; 0 = always jump.
   BATCH_REQUESTS       JSON-RPC requests in one HTTP post at most. Default 32.
   LOG_LEVEL            DEBUG, INFO, WARN or ERROR. Default INFO: one line per block plus warnings.
   MAX_BLOCKS           exit cleanly after writing this many block files. Default 0 = no limit.
@@ -35,13 +39,9 @@ import urllib.parse
 DEFAULT_NODE_URL = "http://127.0.0.1:9944"
 
 # Known public endpoints: the main network's entrypoint and its archive host, by exact host name.
-# The names are joined from parts so that the repository test that bans public node names in every
-# file still holds; this list only ever slows the loop down, it is never a default.
-_DOMAIN = "opentensor" + ".ai"
-PUBLIC_HOSTS = frozenset({
-    "entrypoint-" + "fin" + "ney." + _DOMAIN,
-    "archive.chain." + _DOMAIN,
-})
+# This list only ever slows the loop down; it is never a default. The repository test that bans
+# public node names everywhere allows this one line, here, and nothing else.
+PUBLIC_HOSTS = frozenset({"entrypoint-finney.opentensor.ai", "archive.chain.opentensor.ai"})
 PUBLIC_SPACING_FLOOR = 2.0
 
 DEFAULTS = {
@@ -54,6 +54,7 @@ DEFAULTS = {
     "SIM_CMD": "",
     "POLL_SECONDS": "3",
     "MAX_CALLS_PER_BLOCK": "10",
+    "CATCHUP_MAX_BLOCKS": "100",
     "BATCH_REQUESTS": "32",
     "LOG_LEVEL": "INFO",
     "MAX_BLOCKS": "0",
@@ -81,6 +82,7 @@ class Config:
     log_level: str
     max_blocks: int = 0
     max_calls: int = 0
+    catchup_max_blocks: int = 100
     warnings: tuple = ()  # WARN lines the loop prints once at start
 
 
@@ -174,5 +176,6 @@ def load(env):
         log_level=level,
         max_blocks=_number(env, "MAX_BLOCKS", int, 0),
         max_calls=_number(env, "MAX_CALLS", int, 0),
+        catchup_max_blocks=_number(env, "CATCHUP_MAX_BLOCKS", int, 0),
         warnings=(warning,) if warning else (),
     )

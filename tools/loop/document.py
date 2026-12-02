@@ -52,13 +52,8 @@ FRAC64 = 1 << 64  # U64F64 fraction bits
 # The Python program's top-level keys between the rows and next, in its order.
 TOP_KEYS = ("emission_gate_bar", "emission_gate_bar_bits", "emission_bar_rank", "block_emission",
             "block_emission_rao", "dereg_next", "totals")
-_API = ("a runtime API answer at H, not storage: it needs one more request a block, which this build "
-        "does not make ({})")
-TOP_NULL_REASONS = {
-    "block_emission": _API.format("SubnetInfoRuntimeApi_get_block_emission"),
-    "block_emission_rao": _API.format("SubnetInfoRuntimeApi_get_block_emission"),
-    "dereg_next": _API.format("SubnetInfoRuntimeApi_get_subnet_to_prune"),
-}
+# dereg_next is null when the runtime API answers that no subnet would be deregistered.
+NO_DEREG = "the runtime API (SubnetInfoRuntimeApi_get_subnet_to_prune) names no subnet to deregister at H"
 META_ORDER = ("block", "hash", "time", "spec_version", "calls", "requests", "bytes_up", "bytes_down",
               "http_seconds", "wall_seconds", "sim_s", "step", "sell_scenario", "oracle", "version", "labels",
               "not_started", "model_pending", "rejected_lots", "alpha_held_source", "selfcheck",
@@ -143,9 +138,54 @@ def null_consensus(seed):
     return out
 
 
-def rows_at_h(seed):
+def _compact(b, i):
+    """(value, next index) of a SCALE compact integer at b[i]."""
+    mode = b[i] & 3
+    if mode == 0:
+        return b[i] >> 2, i + 1
+    if mode == 1:
+        return int.from_bytes(b[i:i + 2], "little") >> 2, i + 2
+    if mode == 2:
+        return int.from_bytes(b[i:i + 4], "little") >> 2, i + 4
+    n = (b[i] >> 2) + 4
+    return int.from_bytes(b[i + 1:i + 1 + n], "little"), i + 1 + n
+
+
+def emission_weights(sv, netuid):
+    """SubnetEmissionWeights of one subnet: a tuple of at most five u64 parts, or None when absent."""
+    b = sv.raw("SubnetEmissionWeights", netuid)
+    if b is None:
+        return None
+    count, i = _compact(b, 0)
+    if count > 5 or len(b) != i + 8 * count:
+        raise BadSeed(f"SubnetEmissionWeights[{netuid}] is not a vector of at most 5 u64")
+    return tuple(int.from_bytes(b[i + 8 * k:i + 8 * k + 8], "little") for k in range(count))
+
+
+def info_values(info):
+    """(TaoInRefundDeploymentBlock, the block emission in rao, the subnet to prune or None) from the
+    raw answers of the info post; the chain's defaults where a value is absent."""
+    def hexbytes(name):
+        raw = info.get(name)
+        return None if raw is None else bytes.fromhex(raw[2:])
+
+    refund = hexbytes("refund_block_raw")
+    emission = hexbytes("block_emission_raw")
+    prune = hexbytes("subnet_to_prune_raw")
+    if refund is not None and len(refund) != 8:
+        raise BadSeed("TaoInRefundDeploymentBlock is not a u64")
+    if emission is None or len(emission) != 8:
+        raise BadSeed("the block emission answer is not a u64")
+    if prune not in (b"\x00",) and (prune is None or len(prune) != 3 or prune[0] != 1):
+        raise BadSeed("the subnet to prune answer is not an optional u16")
+    return (0 if refund is None else int.from_bytes(refund, "little"), int.from_bytes(emission, "little"),
+            None if prune == b"\x00" else int.from_bytes(prune[1:], "little"))
+
+
+def rows_at_h(seed, refund_block=0):
     """({netuid: row parts}, not-started netuids, {netuid: undefined outputs}) of the started non-root
-    subnets. Row parts: legacy (the 15 keys), observed, drain_note (or None)."""
+    subnets. Row parts: legacy (the 15 keys), observed, drain_note (or None). refund_block is
+    TaoInRefundDeploymentBlock at H (a value of the info post, not of the seed)."""
     sv = SeedValues(seed)
     skip = set(not_started(seed))
     nulls = set(null_consensus(seed))
@@ -171,6 +211,10 @@ def rows_at_h(seed):
             "chain_buy_tao": sv.uint("SubnetExcessTao", n, 8),
             "tao_reservoir": sv.uint("BalancerTaoReservoir", n, 8, **swap),
             "alpha_reservoir": sv.uint("BalancerAlphaReservoir", n, 8, **swap),
+            "mechanism": sv.uint("SubnetMechanism", n, 2),
+            "miner_burned": sv.uint("MinerBurned", n, 16),
+            "emission_weights": emission_weights(sv, n),
+            "refund_block": refund_block,
         }
         values, observed, why = legacy.subnet_row(raw)
         rows[n] = {"legacy": values, "observed": observed, "drain_note": DRAIN_NOTE if n in nulls else None}
@@ -179,12 +223,12 @@ def rows_at_h(seed):
     return rows, sorted(skip), undefined
 
 
-def top_at_h(seed, parts):
+def top_at_h(seed, parts, info):
     """The Python program's top-level keys at H, in its order: the stored emission gate bar and bar
-    rank, and the totals (tao_in_total over the rows; root_sell_tao_observed_rao, SubnetRootSellTao
+    rank; the block emission and the subnet to prune, from the two runtime API answers of the info
+    post; and the totals (tao_in_total over the rows; root_sell_tao_observed_rao, SubnetRootSellTao
     summed as that program sums it: root, then every added subnet, root included when added).
-    block_emission, block_emission_rao and dereg_next are null (TOP_NULL_REASONS); so is
-    totals.root_sell_tao_per_block (meta.model_pending names it)."""
+    totals.root_sell_tao_per_block is null (meta.model_pending names it)."""
     kv, sv = seed["kv"], SeedValues(seed)
 
     def value(item, size, default=0):
@@ -199,15 +243,16 @@ def top_at_h(seed, parts):
         return int.from_bytes(b, "little")
 
     bar = value("EmissionGateBar", 16)
+    _, emission, prune = info_values(info)
     added = [n for n in seed["netuids"] if sv.flag("NetworksAdded", n)]
     root_sell = sv.uint("SubnetRootSellTao", 0, 8) + sum(sv.uint("SubnetRootSellTao", n, 8) for n in added)
     top = {
         "emission_gate_bar": bar / FRAC64,
         "emission_gate_bar_bits": str(bar),
         "emission_bar_rank": value("EmissionBarRank", 2, EMISSION_BAR_RANK_DEFAULT),
-        "block_emission": None,
-        "block_emission_rao": None,
-        "dereg_next": None,
+        "block_emission": emission / legacy.RAO,
+        "block_emission_rao": str(emission),
+        "dereg_next": prune,
         "totals": {
             "tao_in_total": sum(int(p["observed"]["tao_in_rao"]) for p in parts.values()) / legacy.RAO,
             "root_sell_tao_observed_rao": str(root_sell),
@@ -349,7 +394,8 @@ def iso_ms(ms):
 
 
 def build_meta(*, info, counters, wall_seconds, version, horizons, sim, carried, has_rows, not_started_list,
-               step_s, binary_sha12, seed_sha12, drained, meter_now, meter_total, observed_nulls=None):
+               step_s, binary_sha12, seed_sha12, drained, meter_now, meter_total, observed_nulls=None,
+               top_nulls=None):
     """meta: the Python program's key names, with this program's value where it has one and null
     where it has none; then keys of its own (stale, horizons_reached, native_...). Every null is
     named in native_null_reasons with its reason (or, for yield_4wpct and sim, in model_pending)."""
@@ -392,13 +438,18 @@ def build_meta(*, info, counters, wall_seconds, version, horizons, sim, carried,
         "stale_reason": None,
         "stale_since": None,
     }
-    values["native_null_reasons"] = null_reasons(values, has_rows, observed_nulls)
+    values["native_null_reasons"] = null_reasons(values, has_rows, observed_nulls, top_nulls)
     meta = {k: values[k] for k in META_ORDER}
     meta.update((k, values[k]) for k in sorted(values) if k not in meta)
     return meta
 
 
-def null_reasons(meta, has_rows, observed_nulls=None):
+def top_null_reasons(top):
+    """{key: reason} for the null top-level keys (dereg_next when no subnet would go)."""
+    return {"dereg_next": NO_DEREG} if top.get("dereg_next", 0) is None else {}
+
+
+def null_reasons(meta, has_rows, observed_nulls=None, top_nulls=None):
     """{"meta", "rows", "observed", "top": {key: reason}} for every null this file holds (rows: today's
     keys; observed: the keys of the rows' observed groups; top: the top-level keys). totals.root_sell_tao_per_block
     is named in meta.model_pending instead."""
@@ -406,7 +457,7 @@ def null_reasons(meta, has_rows, observed_nulls=None):
                      if meta[k] is None},
             "rows": dict(sorted(legacy.NULL_REASONS.items())) if has_rows else {},
             "observed": dict(sorted((observed_nulls or {}).items())) if has_rows else {},
-            "top": dict(sorted(TOP_NULL_REASONS.items())) if has_rows else {}}
+            "top": dict(sorted((top_nulls or {}).items())) if has_rows else {}}
 
 
 def render(doc):
@@ -415,8 +466,9 @@ def render(doc):
 
 
 def stale_bytes(previous, *, reason, fix, since, info, version, horizons, binary_sha12, meter_total, counters):
-    """The latest file while the node runs another runtime spec: the last good content with meta.stale
-    true and the stale reason, fix and since; a file with meta only when there is no good content."""
+    """The latest file marked stale (the node runs another runtime spec, or it refused requests): the
+    last good content with meta.stale true and the stale reason, fix and since; a file with meta only
+    when there is no good content (then info must be given)."""
     doc = None
     if previous:
         try:
