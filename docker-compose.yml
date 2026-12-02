@@ -69,13 +69,14 @@ services:
       - ${DTAOSTATS_OUT_DIR:-./out}:/usr/share/nginx/html:ro
 
   test:
-    image: rust:1.89-bookworm
+    # the Dockerfile's build stage: official Rust image plus clang and protoc
+    build: { context: ., target: build }
+    image: dtaostats-native-build
     profiles: ["test"]
     working_dir: /src
     environment:
-      SKIP_WASM_BUILD: "1"
       CARGO_TARGET_DIR: /target
-    command: ["sh", "-c", "apt-get update -qq && apt-get install -y -qq clang libclang-dev protobuf-compiler >/dev/null && cargo test --release --locked"]
+    command: ["cargo", "test", "--release", "--locked"]
     volumes:
       - .:/src
       - cargo:/usr/local/cargo/registry
