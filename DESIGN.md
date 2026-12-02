@@ -66,10 +66,11 @@ kept.
 
 For every new finalized block: fetch the body (`chain_getBlock`), drop the author's seal
 from the digest (the node does the same before import), `Executive::execute_block`,
-commit. After the batch, `metrics::collect` and the output files are rewritten. If the
-chain's spec version differs from the embedded one, the tool exits with the command to
-run (`bump_subtensor.py`). On restart, a cached full state at most 1500 blocks old is
-caught up by importing blocks (a lite node keeps the last 2000 bodies), else refetched.
+commit. After the batch, `metrics::collect` and the output files are rewritten. Blocks
+of a runtime other than the embedded one are never executed (Runtime upgrades, below).
+On restart, a cached full state at most 1500 blocks old is caught up by importing blocks
+(a lite node keeps the last 2000 bodies), else refetched; the output is not rewritten
+until the import has passed the block it already shows.
 
 One subtlety: wallets sign with `CheckMetadataHash` enabled, which puts the hash of the
 runtime metadata into the signed payload. The extension takes the hash from the
@@ -248,8 +249,42 @@ went back, built twice (metadata hash in between) and passed the tests, 6.5 minu
 all with a warm cargo cache. The tree came back identical except one crate in
 `Cargo.lock` (`scale-decode` 0.16.0, the release's version, instead of 0.16.2).
 
-When the chain upgrades before the tool does, `serve` stops with "chain runs
-spec_version N, this build embeds 497: run `python3 scripts/bump_subtensor.py vN`".
+### Runtime upgrades
+
+The chain can enact a new runtime before this tool is rebuilt. Block N runs on the
+runtime stored in the state after N−1, so the block holding `set_code` is the last one
+the old runtime executes. `serve` checks the spec version of every block before it
+imports it and stops importing at the first block with another version. It then:
+
+* keeps the last good output and marks it stale: `meta.stale = true`,
+  `meta.stale_reason` ("chain runs spec_version 498, this build embeds 497"),
+  `meta.stale_command` (`python3 scripts/bump_subtensor.py v498`, then
+  `docker compose up -d --build`), `meta.stale_since` (unix time). Only the JSON is
+  rewritten; numbers and the CSV stay as they were;
+* stays up instead of exiting, so compose does not restart it in a loop. It checks
+  the node's version every minute and repeats the error with the command every 10
+  minutes. If the node goes back to the embedded version, it resumes;
+* fails the health check: `dtaostats-native health` (the compose healthcheck) exits 1
+  when the output is marked stale, or when its block is more than `--max-behind` blocks
+  (default 50, 10 minutes) older than the clock, whatever the cause.
+
+A restart on an upgraded chain checks the version first and loads no state. Before this
+change, the process exited, compose restarted it, it reloaded the cached old state and
+rewrote the JSON with an older block, and the healthcheck stayed green.
+
+Drill (`scripts/upgrade_drill.py`: a proxy in front of the node that reports spec
+version 498 from a given time on), on the bench box against its lite node:
+
+| step | observed |
+| --- | --- |
+| proxy switches to 498 at 07:25:51 | last import `#9632688` at 07:25:50 |
+| 07:26:03 | `ERROR chain runs spec_version 498, this build embeds 497: output frozen at #9632688 and marked stale; run python3 scripts/bump_subtensor.py v498, then rebuild (docker compose up -d --build)` |
+| `health --out out` | exit 1: `output frozen at #9632688: chain runs spec_version 498, this build embeds 497` |
+| process | still running; JSON block 9632688, `stale: true`, CSV unchanged |
+| restart `serve` against the 498 proxy | same error within 1 s, no state loaded, output still 9632688 and stale, health exit 1 |
+| proxy back to 497 (07:28:08) | 07:31:10 `the node runs spec_version 497 again: resuming`; cached state #9632638 loaded; `output already at #9632688: next written once caught up past it`; first write #9632715 with `stale: false`; health ok |
+
+No block older than the frozen one was written at any point.
 
 ## Accuracy
 
