@@ -5,6 +5,8 @@
 #   verify           tests/test_verify.py
 #   loop             tests/test_loop.py (the block loop; the tests that run the binary skip without $1)
 #   parity           tests/test_schema_parity.py (the keys of the Python program's file; as loop)
+#   terms            tests/test_terms.py (the step's emission terms and their reader; as loop, and the
+#                    comparison with the Python program's golden-2 file when P2_GOLDEN2_JSON names it)
 #   bump             tests/test_bump.py (the tools that move to a new subtensor release)
 #   compose          tests/test_compose.py (docker-compose.yml, the Dockerfile's paths and the fake
 #                    nodes' address, read as files: no docker)
@@ -64,6 +66,8 @@ suite loop "tests/test_loop.py" $NONET env LOOP_TEST_REAL_BIN="$LOOPBIN" \
   python3 -I -B -m unittest discover -s "$ROOT/tests" -p test_loop.py
 suite parity "tests/test_schema_parity.py" $NONET env LOOP_TEST_REAL_BIN="$LOOPBIN" \
   python3 -I -B -m unittest discover -s "$ROOT/tests" -p test_schema_parity.py
+suite terms "tests/test_terms.py" $NONET env LOOP_TEST_REAL_BIN="$LOOPBIN" \
+  python3 -I -B -m unittest discover -s "$ROOT/tests" -p test_terms.py
 if [ $# -ge 1 ]; then
   suite golden "tests/golden.sh, fixtures as tests" sh "$ROOT/tests/golden.sh" "$1"
   grep -E '^GOLDEN ' "$LOGS/golden.log" | sed 's/^/  /'
