@@ -234,6 +234,9 @@ struct RootSellers {
     watched: Vec<(AccountId, NetUid, u64)>,
     owed: BTreeMap<NetUid, u64>,
     sold_tao: f64,
+    /// Last block: alpha taken out of the baskets, and (alpha, TAO) sold, per subnet.
+    last_taken: BTreeMap<NetUid, u64>,
+    last_sold: BTreeMap<NetUid, (u64, f64)>,
 }
 
 /// Blocks between the root dividend sales of the `RootSell` scenarios.
@@ -265,6 +268,8 @@ impl RootSellers {
     }
 
     fn after_block(&mut self, n: u64) {
+        self.last_taken.clear();
+        self.last_sold.clear();
         for (hotkey, netuid, before) in std::mem::take(&mut self.watched) {
             let now = self.escrow_stake(&hotkey, netuid);
             if now > before {
@@ -276,14 +281,96 @@ impl RootSellers {
                     (now - before).into(),
                 );
                 *self.owed.entry(netuid).or_default() += u64::from(taken);
+                *self.last_taken.entry(netuid).or_default() += u64::from(taken);
             }
         }
         if n % ROOT_SELL_EVERY == 0 {
             for (netuid, alpha) in std::mem::take(&mut self.owed) {
-                self.sold_tao += metrics::sell_alpha(netuid, alpha, false);
+                let tao = metrics::sell_alpha(netuid, alpha, false);
+                self.sold_tao += tao;
+                self.last_sold.insert(netuid, (alpha, tao));
             }
         }
     }
+}
+
+/// Per-block trace of the root dividends of one subnet (`None`: summed over all
+/// subnets) in the root-sells scenario, as CSV: when the chain accrues them
+/// (`PendingRootAlphaDivs`, every block), moves them at the subnet's epoch into the basket
+/// queue (`PendingBasketDeposits`), credits them to the baskets (the flush walks one
+/// validator hotkey per block), and when this scenario sells them. `*_alpha` columns are
+/// alpha (mixed subnets in the totals), `*_tao` columns their spot value in TAO;
+/// `sold_tao` is what the sales returned.
+pub fn trace_root_dividends(
+    mut ext: impl State,
+    header: &Header,
+    netuid: Option<NetUid>,
+    blocks: u32,
+) -> String {
+    let rao = |a: u64| a as f64 / 1e9;
+    let ours = move |n: NetUid| netuid.is_none_or(|m| m == n);
+    let pending = || -> BTreeMap<NetUid, u64> {
+        st::PendingRootAlphaDivs::<Runtime>::iter()
+            .filter(|(n, _)| ours(*n))
+            .map(|(n, a)| (n, u64::from(a)))
+            .collect()
+    };
+    let spot = |n: NetUid| Swap::current_price(n).to_num::<f64>();
+    let weights = ext.execute_with(WeightSetters::new);
+    let mut root = RootSellers::default();
+    let mut out = String::from(
+        "block,pending_alpha,accrued_alpha,to_queue_alpha,queued_alpha,credited_alpha,sold_alpha,\
+         accrued_tao,credited_tao,sold_tao\n",
+    );
+    let mut parent = header.clone();
+    let mut before = ext.execute_with(pending);
+    for _ in 0..blocks {
+        let row = ext.execute_with(|| {
+            let n = u64::from(parent.number) + 1;
+            weights.before_block(n);
+            root.before_block();
+            parent = next_block(&parent);
+            root.after_block(n);
+            let now = pending();
+            // Per subnet: an epoch drains the pending amount into the queue.
+            let (mut accrued, mut accrued_tao, mut to_queue) = (0, 0.0, 0);
+            for (&m, &p) in &now {
+                let p0 = before.get(&m).copied().unwrap_or(0);
+                let (acc, drained) = if p >= p0 { (p - p0, 0) } else { (p, p0) };
+                accrued += acc;
+                to_queue += drained;
+                accrued_tao += rao(acc) * spot(m);
+            }
+            before = now;
+            let pending_sum: u64 = before.values().sum();
+            let queued: u64 = st::PendingBasketDeposits::<Runtime>::iter()
+                .filter(|(_, m, _)| ours(*m))
+                .map(|(_, _, a)| u64::from(a))
+                .sum();
+            let (mut credited, mut credited_tao) = (0, 0.0);
+            for (&m, &a) in root.last_taken.iter().filter(|(m, _)| ours(**m)) {
+                credited += a;
+                credited_tao += rao(a) * spot(m);
+            }
+            let (sold, sold_tao) = root
+                .last_sold
+                .iter()
+                .filter(|(m, _)| ours(**m))
+                .fold((0, 0.0), |(a, t), (_, (sa, st))| (a + sa, t + st));
+            format!(
+                "{n},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{accrued_tao:.9},{credited_tao:.9},{sold_tao:.9}\n",
+                rao(pending_sum),
+                rao(accrued),
+                rao(to_queue),
+                rao(queued),
+                rao(credited),
+                rao(sold),
+            )
+        });
+        ext.commit();
+        out += &row;
+    }
+    out
 }
 
 /// Spot prices and staker yields along one simulated trajectory.

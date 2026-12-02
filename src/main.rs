@@ -84,6 +84,17 @@ enum Cmd {
         #[arg(long, env = "DTAOSTATS_FORECAST_JOBS", default_value_t = 4)]
         forecast_jobs: usize,
     },
+    /// Per-block trace of one subnet's root dividends (accrual, epoch, basket queue,
+    /// basket credit, sale) in the root-sells scenario, as CSV on stdout.
+    TraceRoot {
+        #[command(flatten)]
+        state: chain::StateArgs,
+        /// Subnet to trace (default: totals over all subnets).
+        #[arg(long)]
+        netuid: Option<u16>,
+        #[arg(long, default_value_t = 720)]
+        blocks: u32,
+    },
     /// Print the runtime's metadata hash (for `RUNTIME_METADATA_HASH`).
     MetadataHash,
     /// Load the full state at a block and re-execute the next blocks, checking that every
@@ -180,6 +191,13 @@ async fn run(cmd: Cmd) -> Result<(), String> {
         Cmd::Verify { state, blocks } => {
             metadata_hash::check()?;
             follow::verify(state, blocks).await?
+        }
+        Cmd::TraceRoot { state, netuid, blocks } => {
+            let (mut ext, _) = chain::load(&state).await?;
+            let header = ext.header.clone();
+            let flat = flat::FlatExt::new(flat::base_from(&mut ext)?);
+            drop(ext);
+            print!("{}", sim::trace_root_dividends(flat, &header, netuid.map(Into::into), blocks));
         }
         Cmd::MetadataHash => println!("{}", metadata_hash::compute()?),
     }
