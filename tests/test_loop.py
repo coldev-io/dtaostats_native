@@ -1225,6 +1225,31 @@ class SpecChange(unittest.TestCase):
         self.assertIsNone(h2.at(2))  # the same head again: no second line
         self.assertEqual(len(h2.capture.lines("ERROR")), 1)
 
+    def test_a_catch_up_stops_at_a_new_spec_that_lacks_the_runtime_apis(self):
+        seed = golden_seed("golden2")
+        B, ours = seed["block"], seed["spec_version"]
+        chain = spec_chain(seed, [ours, ours, ours + 1, ours + 1, ours + 1])
+        for b in chain[2:]:
+            b["api"] = {}  # the new runtime answers neither runtime API
+        h = Harness(self, chain).start()
+        h.at(0)
+        n = len(h.node.posts)
+        h.node.head = 4
+        path, _ = h.loop.iterate()
+        self.assertEqual(os.path.basename(path), f"dtaostats-{B + 1}.json")
+        posts = h.node.posts[n:]
+        # as with the APIs: B+2's info, at the new spec, freezes the output at once (no retry of the post)
+        self.assertEqual([[m for m, _ in p][0] for p in posts],
+                         ["chain_getFinalizedHead", "chain_getHeader", "chain_getHeader", "state_queryStorageAt",
+                          "chain_getHeader"])
+        errors = h.capture.lines("ERROR", "output frozen")
+        self.assertEqual(len(errors), 1)
+        self.assertIn(f"this build is spec {ours} (block {B + 2})", errors[0])
+        for api in (seeder.BLOCK_EMISSION_API, seeder.SUBNET_TO_PRUNE_API):
+            self.assertIn(api, errors[0])
+        self.assertEqual(h.capture.lines("WARN"), [])
+        self.assertEqual((h.latest()["meta"]["stale"], h.latest()["meta"]["stale_since"]), (True, B + 2))
+
     def test_a_catch_up_stops_at_a_spec_change_with_no_further_post(self):
         seed = golden_seed("golden2")
         B, ours = seed["block"], seed["spec_version"]
