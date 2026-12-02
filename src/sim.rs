@@ -1837,14 +1837,54 @@ mod tests {
         assert!(with(&[("--state-dump", src.join("s.txt")), ("--unseeded-log", src.join("u.txt"))]).is_empty());
     }
 
-    /// The version line against the line written out here, not against the runtime's VERSION
-    /// itself: spec 497 is the runtime the golden pairs and the fixtures were recorded at. A
-    /// runtime bump fails this test on purpose: check the new line, then write it here.
+    /// The spec_version declared in the runtime source this binary is built from. Cargo's own
+    /// metadata (offline, from Cargo.lock) names the node-subtensor-runtime package's manifest;
+    /// the number is read from that package's src/lib.rs (runtime/src/lib.rs in the subtensor
+    /// tree) as tools/bump.sh's step e reads it: the first line of the form
+    /// `spec_version: N,`, underscores dropped.
+    fn pinned_source_spec_version() -> u32 {
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let out = std::process::Command::new(env!("CARGO"))
+            .args(["metadata", "--offline", "--locked", "--format-version", "1", "--manifest-path", manifest])
+            .output()
+            .expect("run cargo metadata");
+        assert!(out.status.success(), "cargo metadata failed: {}", String::from_utf8_lossy(&out.stderr));
+        let meta: Value = serde_json::from_slice(&out.stdout).expect("cargo metadata output is JSON");
+        let runtime: Vec<&Value> = meta["packages"]
+            .as_array()
+            .expect("cargo metadata lists packages")
+            .iter()
+            .filter(|p| p["name"] == "node-subtensor-runtime")
+            .collect();
+        assert_eq!(runtime.len(), 1, "one node-subtensor-runtime package in the lock");
+        let dir = Path::new(runtime[0]["manifest_path"].as_str().expect("manifest_path")).parent().expect("package dir").to_path_buf();
+        let lib = dir.join("src/lib.rs");
+        let text = fs::read_to_string(&lib).unwrap_or_else(|e| panic!("{}: {e}", lib.display()));
+        let number = text.lines().find_map(|l| {
+            let rest = l.trim_start().strip_prefix("spec_version:")?.trim_start();
+            let n = rest.find(|c: char| !(c.is_ascii_digit() || c == '_')).unwrap_or(rest.len());
+            rest[n..].starts_with(',').then(|| rest[..n].replace('_', ""))
+        });
+        let number = number.unwrap_or_else(|| panic!("no `spec_version: N,` line in {}", lib.display()));
+        number.parse().unwrap_or_else(|e| panic!("spec_version {number:?} in {}: {e}", lib.display()))
+    }
+
+    /// The version line: one JSON line with these four keys, and its spec_version the one the
+    /// pinned runtime source declares, a value found apart from the compiled VERSION. The
+    /// upgrade-marker check wants the same number. A runtime bump moves Cargo.lock and so the
+    /// source this reads, so a bump needs no edit here.
     #[test]
-    fn version_line_is_the_recorded_runtime() {
-        const LINE: &str = r#"{"impl_version":1,"spec_name":"node-subtensor","spec_version":497,"transaction_version":2}"#;
-        assert_eq!(crate::version_line(), LINE, "the version line changed (a runtime bump?): check it, then update LINE");
-        // The upgrade-marker check wants the same spec version.
-        assert_eq!(crate::upgrade_marker_spec(), 497);
+    fn version_line_is_the_pinned_runtime_source() {
+        let line = crate::version_line();
+        assert!(!line.contains('\n'), "{line}");
+        let v: Value = serde_json::from_str(&line).expect("the version line is JSON");
+        let mut keys: Vec<&str> = v.as_object().expect("a JSON object").keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["impl_version", "spec_name", "spec_version", "transaction_version"], "{line}");
+        assert_eq!(v["spec_name"], "node-subtensor", "{line}");
+        assert!(v["impl_version"].is_u64() && v["transaction_version"].is_u64(), "{line}");
+        let want = pinned_source_spec_version();
+        assert_eq!(v["spec_version"].as_u64(), Some(u64::from(want)), "{line}");
+        assert_eq!(crate::upgrade_marker_spec(), want);
     }
 }
