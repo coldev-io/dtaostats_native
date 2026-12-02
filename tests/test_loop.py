@@ -968,6 +968,23 @@ class SimResultFile(unittest.TestCase):
         self.assertEqual((runner.current["sim_block"], runner.current["horizons_reached"]), (5, [10, 20]))
         self.assertIsNone(runner._partial())  # unchanged: not carried again
 
+    def test_a_result_whose_sim_block_is_not_a_block_number_is_refused(self):
+        by_h = {h: {"alpha_yield_pct": 1.0, "price_drop_pct": 0.5} for h in ("10", "20")}
+        for bad in (True, False, -1, 1.5, "5", None):
+            with self.subTest(sim_block=bad), self.assertRaises(simrunner.BadResult):
+                simrunner.parse_result({"meta": {"sim_block": bad}, "subnets": {"1": {"none": by_h}}}, (10, 20))
+        self.assertEqual(simrunner.parse_result({"meta": {"sim_block": 0}, "subnets": {"1": {"none": by_h}}},
+                                                (10, 20))["sim_block"], 0)
+
+    def test_rows_drop_a_simulation_older_than_21600_blocks(self):
+        sim = {"sim_block": 1000, "subnets": {"1": {"none": {"10": {"alpha_yield_pct": 1.0, "price_drop_pct": 0.5}}}}}
+        groups, carried = document.sim_groups(sim, [1, 2], (10,), 1000 + 21_600)
+        self.assertTrue(carried)
+        self.assertEqual(groups[1]["none"]["10"], {"alpha_yield_pct": 1.0, "price_drop_pct": 0.5})
+        self.assertIsNone(groups[2]["none"]["10"]["alpha_yield_pct"])
+        self.assertEqual(document.sim_groups(sim, [1, 2], (10,), 1000 + 21_601), ({}, False))
+        self.assertEqual(document.SIM_STALE_BLOCKS, 21_600)
+
 
 @needs_bin
 class NodeErrors(unittest.TestCase):
@@ -987,8 +1004,8 @@ class NodeErrors(unittest.TestCase):
                     h.node.head += 1
                     if h.loop.refused is not None:
                         after.append(s)
-                        if len(after) == 4:
-                            h.loop.request_stop()
+                    if len(after) == 4 or len(h.waits) >= 30:  # bounded: a loop that retries cannot hang
+                        h.loop.request_stop()
 
                 h.loop.sleep = sleep
                 self.assertEqual(h.loop.run(), loop.EXIT_STOPPED)  # it ran on until the stop signal
@@ -1111,6 +1128,27 @@ class Caps(unittest.TestCase):
                 errors = h.capture.lines("ERROR", "STOP RUN_CALL_CAP")
                 self.assertEqual(len(errors), 1)
                 self.assertIn(f"the run cap of {cap} posts: {posts} sent", errors[0])
+
+    def test_the_call_cap_per_block_allows_exactly_that_many_posts(self):
+        transport = AnsweringTransport()
+        rpc = seeder.Rpc(transport, 0, 2, 32)
+        seeder.read_head(rpc)
+        seeder.read_head(rpc)
+        with self.assertRaises(seeder.CallCap):
+            seeder.read_head(rpc)
+        self.assertEqual(len(transport.bodies), 2)
+        rpc.new_block()  # the next block has its own cap
+        seeder.read_head(rpc)
+        self.assertEqual(len(transport.bodies), 3)
+        # a block takes 3 posts (head, info, storage): a cap of 3 writes it, a cap of 2 skips it
+        for cap, files, posts in ((3, 1, 3), (2, 0, 2)):
+            with self.subTest(cap=cap):
+                h = Harness(self, [fake_node.block_from_seed(golden_seed("golden2"))],
+                            env={"MAX_CALLS_PER_BLOCK": str(cap)}).start()
+                h.at(0)
+                self.assertEqual((len(h.block_files()), len(h.node.posts)), (files, posts))
+                self.assertEqual(len(h.capture.lines("WARN", f"call cap {cap} reached; the block is skipped")),
+                                 1 - files)
 
     def test_the_command_line_options_override_the_settings(self):
         cfg = loop.settings(["--max-blocks", "3", "--max-calls", "90", "--no-sim"],
