@@ -177,7 +177,8 @@ class ComposeEnvironment(unittest.TestCase):
                 self.assertFalse(os.path.lexists(os.path.join(REPO, name)), f"{name} is next to docker-compose.yml")
 
     def test_the_key_reader_refuses_what_it_does_not_know(self):
-        good = "name: p\nservices:\n  s:\n    build:\n      args:\n        A:\n    # c\n\n    restart: no  # x\nvolumes:\n  data:\n"
+        good = ("name: p\nservices:  # c\n  s:\n    build:\n      args:\n        A:\n    # c\n\n    restart: no  # x\n"
+                "volumes:\n  data:\n")
         self.assertEqual(compose_keys(good), (["name", "services", "volumes"], {"s": ["build", "restart"]}))
         head = "name: p\nservices:\n  s:\n    build: .\n"
         for bad in ("    env_file: extra.env\n", "    extends:\n      file: base.yml\n      service: base\n",
