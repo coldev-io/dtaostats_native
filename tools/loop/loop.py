@@ -420,17 +420,20 @@ class Loop:
         read_s = self.clock() - t0
         log.debug("block %d read: %d keys in %d posts, %.3f s", H, len(seed["kv"]), counters.calls, read_s)
         tmpdir = tempfile.mkdtemp(prefix=f"step-{H}-", dir=self.tmp)
+        path = None
         try:
-            return self._replay_and_write(info, seed, counters, tmpdir, t0, read_s, flags,
+            path = self._replay_and_write(info, seed, counters, tmpdir, t0, read_s, flags,
                                           prev if contiguous else None)
         except document.BadSeed as e:
             log.warning("block %d is skipped: %s", H, e)
-            return None
         except OSError as e:
             log.warning("block %d is skipped: a file could not be written or read: %s", H, e)
-            return None
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
+        if self.deferred_refusal is not None:  # the add-on post was refused: the block is done, now stop
+            refusal, self.deferred_refusal = self.deferred_refusal, None
+            raise refusal
+        return path
 
     def _replay_and_write(self, info, seed, counters, tmpdir, t0, read_s, flags, prev):
         H = info["block"]
@@ -540,13 +543,22 @@ class Loop:
 
     def _sim_seed(self, seed, tmpdir, H):
         """The simulation copy of the seed, merged with its gamma add-on (one post at the seed block
-        hash, counted in this block meta). A failed read logs one WARN and the copy goes without it."""
+        hash, counted in this block meta). A failed read logs one WARN and the copy goes without it.
+        None when the add-on post would pass the run cap (MAX_CALLS) or is refused: then no simulation
+        starts from this block, the block file is still written, and the cap or the refusal takes
+        effect after it (a refusal is raised once the file is written)."""
         sim_seed = seed
         try:
             keys = gamma.derive_keys(seed)
             if keys:
                 sim_seed = gamma.merged(seed, gamma.read(self.rpc, seed, keys))
             log.debug("gamma add-on of block %d: %d keys", H, len(keys))
+        except seeder.RunCap as e:
+            log.warning("no simulation starts from block %d: its gamma add-on read would pass the run cap (%s)", H, e)
+            return None
+        except seeder.NodeRefused as e:
+            self.deferred_refusal = e
+            return None
         except (gamma.BadAddon, seeder.NodeError) as e:
             log.warning("the gamma add-on of block %d was not read (%s): the simulation starts without it", H, e)
         path = os.path.join(tmpdir, "sim-seed.json")

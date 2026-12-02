@@ -1334,6 +1334,46 @@ class Simulation(unittest.TestCase):
         self.assertEqual(len(h.capture.lines("INFO", "flags=sim_started")), 1)
         self.assertEqual(h.latest()["meta"]["calls"], 4)
 
+    def test_the_run_cap_reached_at_the_add_on_post_still_writes_the_block_file(self):
+        # With BATCH_REQUESTS 12 the storage of one block takes 2 posts: head, info and storage are 4
+        # posts, and the gamma add-on read would be the 5th, past a run cap of 4.
+        h = Harness(self, fake_node.chain_from_seed(golden_seed("golden2"), 3),
+                    env={"SIM_CMD": SIM_CMD, "BATCH_REQUESTS": "12", "MAX_CALLS": "4"})
+
+        def sleep(s):
+            h.waits.append(s)
+            h.node.head += 1
+
+        h.loop.sleep = sleep
+        self.assertEqual(h.loop.run(), loop.EXIT_RUN_CAP)
+        B = GOLDEN["golden2"]
+        self.assertEqual((len(h.node.posts), h.loop.rpc.run_calls), (4, 4))
+        self.assertEqual(h.block_files(), [f"dtaostats-{B}.json"])
+        doc, _ = check_file(self, os.path.join(h.out, "dtaostats.json"))
+        self.assertEqual((doc["block"], doc["meta"]["calls"], doc["meta"]["stale"]), (B, 4, False))
+        self.assertEqual(len(h.capture.lines("WARN", f"no simulation starts from block {B}")), 1)
+        self.assertEqual(h.capture.lines("INFO", "sim_started"), [])
+        errors = h.capture.lines("ERROR", "STOP RUN_CALL_CAP")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("the run cap of 4 posts: 4 sent", errors[0])
+
+    def test_a_refused_add_on_post_still_writes_the_block_file_then_stops_reading(self):
+        # posts 1-3 read the block; post 4, the gamma add-on read, is refused, and so is any later one
+        h = self.harness(fail=None)
+        h.node.fail = lambda n, post: (429, b"too many requests") if n >= 4 else None
+        B = GOLDEN["golden2"]
+        self.assertIsNone(h.at(0))
+        self.assertEqual(h.block_files(), [f"dtaostats-{B}.json"])
+        self.assertEqual([m for m, _ in h.node.posts[3]], ["state_queryStorageAt"])
+        doc, _ = check_file(self, os.path.join(h.out, "dtaostats.json"))
+        self.assertEqual((doc["block"], doc["meta"]["stale"], doc["meta"]["stale_since"]), (B, True, B + 1))
+        self.assertEqual(len(h.capture.lines("ERROR", "HTTP 429")), 1)
+        self.assertEqual(h.capture.lines("INFO", "sim_started"), [])
+        self.assertIsNone(h.loop.sims.proc)
+        for i in (1, 2):
+            self.assertIsNone(h.at(i))
+        self.assertEqual(len(h.node.posts), 4)
+
     def test_no_sim_means_no_process_and_no_add_on_read(self):
         h = Harness(self, fake_node.chain_from_seed(golden_seed("golden2"), 2),
                     env={"SIM_CMD": "off"}).start()
