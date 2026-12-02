@@ -11,6 +11,8 @@
 //! Aura pre-runtime digest, then SubtensorModule::on_initialize; NO on_idle), read the 20
 //! counter items and freeze them as <outdir>/candidate-<label>.json (write-once). After the
 //! freeze, on_idle runs as a separate labelled extra. This mode never opens the B+1 recording.
+//! Before the step, the emission terms of B+1 are computed on the seed state and rolled back, then
+//! checked against the replayed hook: <outdir>/s3-terms-<label>.json (write-once; terms.rs).
 //!
 //! `dump <seed.json> <label> <outdir> <frozen-candidate.json>`: writes p3-<label>-pair-<B>.json.
 //! The same seed and step; decodes the item set with the runtime's typed getters at B (observed)
@@ -56,6 +58,7 @@
 mod drain;
 mod items;
 mod sim;
+mod terms;
 // The alpha_yield_pct read-out: its functions are used by its tests and by the forecast.
 #[allow(dead_code)]
 mod simyield;
@@ -132,6 +135,9 @@ impl log::Log for FileLog {
     fn log(&self, r: &log::Record) {
         if !self.enabled(r.metadata()) {
             return;
+        }
+        if terms::CAPTURE.load(Ordering::Relaxed) {
+            terms::capture_line(r.args().to_string());
         }
         match r.level() {
             log::Level::Error => self.errors.fetch_add(1, Ordering::Relaxed),
@@ -695,6 +701,7 @@ fn cmd_step(seed_path: &str, label: &str, outdir: &str, decls_path: Option<&str>
         out(format!("candidate-{label}.json")),
         out(format!("s3-report-{label}.json")),
         out(format!("s3-step-{label}.json")),
+        out(format!("s3-terms-{label}.json")),
     ]);
     start_log(&out(format!("s3-runtime-{label}.log")), log::LevelFilter::Debug, true);
     let seed = load_seed(seed_path);
@@ -716,7 +723,12 @@ fn cmd_step(seed_path: &str, label: &str, outdir: &str, decls_path: Option<&str>
     println!("SA09_TYPED frame_system::LastRuntimeUpgrade={typed_lru:?}");
     println!("PRE networks_added_true={all_pre} emit_set={}", emit_pre.len());
 
+    // The emission terms of B+1 on the seed state, rolled back (terms.rs); the step's hook lines
+    // are kept for the guards.
+    let terms_pre = ext.execute_with(|| terms::compute(&seed.hash, u32::try_from(seed.block + 1).expect("u32 block")));
+    terms::CAPTURE.store(true, Ordering::Relaxed);
     let (b, init, _block_weight, _secs) = step_b1(&mut ext, &seed);
+    terms::CAPTURE.store(false, Ordering::Relaxed);
     let (w_step, e_step) = log_counts();
 
     // Post-step reads: author, emit set, drained netuids, events, the 20 counters.
@@ -836,6 +848,17 @@ fn cmd_step(seed_path: &str, label: &str, outdir: &str, decls_path: Option<&str>
     let report_sha = sha12(report_bytes.as_bytes());
     println!("REPORT file=s3-report-{label}.json drained={} sha12={report_sha}", drained.len());
 
+    // The emission terms file (write-once): the values computed before the step, with the guards.
+    let t_terms = Instant::now();
+    let aoe = ext.execute_with(|| terms::alpha_out_emission(&terms_pre));
+    let (terms_text, terms_line) = terms::document(label, seed.block, &seed.sha12, &seed.netuids, &terms_pre, &aoe);
+    write_new(&out(format!("s3-terms-{label}.json")), terms_text.as_bytes());
+    let terms_sha = sha12(terms_text.as_bytes());
+    println!(
+        "TERMS file=s3-terms-{label}.json {terms_line} check_and_write_secs={:.3} sha12={terms_sha}",
+        t_terms.elapsed().as_secs_f64()
+    );
+
     let step_meta = json!({
         "label": label, "seed_sha12": seed.sha12,
         "block": b, "parent": seed.hash, "spec_version": seed.spec,
@@ -854,6 +877,7 @@ fn cmd_step(seed_path: &str, label: &str, outdir: &str, decls_path: Option<&str>
         "runtime_log": {"warn": w_step, "error": e_step},
         "candidate_sha12": cand_sha, "candidate_wall_seconds": wall_secs,
         "report_sha12": report_sha,
+        "terms_sha12": terms_sha,
     });
     // Write-once, like the candidate; it holds the candidate and report sha12s.
     write_new(&out(format!("s3-step-{label}.json")), serde_json::to_string_pretty(&step_meta).unwrap().as_bytes());
