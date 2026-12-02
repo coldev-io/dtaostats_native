@@ -39,12 +39,15 @@ empty value.)
                        the Python program's eight modelling choices, with its names, values and
                        defaults (CHOICES below). The first five pick how the legacy keys alpha_out,
                        alpha_held, alpha_burned, root_prop and burnpct are counted, and every key made
-                       from them (legacy.py); observed carries the chain's own numbers whatever they
-                       say. YIELD_BASE, ROOT_SELL and MINER_SELL change no key of this file: the Python
-                       program uses them for its CSV yield columns and its forecast's yield_4wpct,
-                       which is null here. All eight are recorded in meta.choices. A value not listed
-                       stops the start, and so does ROOT_SELL=none with MINER_SELL=all, as in the
-                       Python program.
+                       from them (legacy.py), five observed keys included: alpha_held_rao, eq_price,
+                       low_ratio_pct, liq_ratio_pct and alpha_burned_pct, as in the Python program.
+                       No other observed key follows them: the rest are the chain's own numbers
+                       (alpha_out_rao, alpha_out_unburned, alpha_burned_counter, root_prop_stored and
+                       burn_share among them) or null. YIELD_BASE, ROOT_SELL and MINER_SELL change no
+                       key of this file: the Python program uses them for its CSV yield columns and its
+                       forecast's yield_4wpct, which is null here. All eight are recorded in
+                       meta.choices. A value not listed stops the start, and so does ROOT_SELL=none
+                       with MINER_SELL=all, as in the Python program.
 loop.py also takes --max-blocks N, --max-calls N, --no-sim (= SIM_CMD off: no simulation and no
 read for it) and one option per choice (--alpha-out VALUE ... --miner-sell VALUE); a flag wins over
 the environment.
