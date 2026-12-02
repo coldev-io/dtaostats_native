@@ -1,0 +1,391 @@
+//! Tests on a small chain built from the runtime's genesis: one subnet registered and
+//! started through real extrinsics, stake added, blocks produced by the same code path
+//! the forecast uses. No node or network access needed.
+
+use std::collections::BTreeMap;
+
+use frame_support::traits::StorageInfoTrait;
+use node_subtensor_runtime::{
+    AllPalletsWithSystem, AuraConfig, BalancesConfig, Header, Runtime, RuntimeCall, RuntimeGenesisConfig,
+    RuntimeOrigin, SubtensorModuleConfig,
+};
+use sp_core::twox_128;
+use sp_runtime::{
+    BuildStorage,
+    traits::{Dispatchable, Header as _},
+};
+use sp_state_machine::{Backend, TestExternalities};
+use subtensor_runtime_common::{AccountId, NetUid, NetUidStorageIndex};
+
+use crate::{
+    flat::{self, FlatExt, State},
+    metrics, report,
+    sim,
+};
+
+const TAO: u64 = 1_000_000_000;
+
+fn coldkey() -> AccountId {
+    AccountId::from([1u8; 32])
+}
+fn hotkey() -> AccountId {
+    AccountId::from([2u8; 32])
+}
+fn staker() -> AccountId {
+    AccountId::from([3u8; 32])
+}
+
+fn dispatch(who: &AccountId, call: pallet_subtensor::Call<Runtime>) {
+    let name = format!("{call:?}");
+    RuntimeCall::SubtensorModule(call)
+        .dispatch(RuntimeOrigin::signed(who.clone()))
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+}
+
+/// Genesis + one started dynamic subnet with some stake. Returns the state and the
+/// header of the last block.
+fn small_chain() -> (TestExternalities<sp_runtime::traits::BlakeTwo256>, Header, NetUid) {
+    let balance = 10_000_000 * TAO;
+    let storage = RuntimeGenesisConfig {
+        balances: BalancesConfig {
+            balances: vec![(coldkey(), balance.into()), (staker(), balance.into())],
+            ..Default::default()
+        },
+        aura: AuraConfig { authorities: vec![sp_core::sr25519::Public::from_raw([7u8; 32]).into()] },
+        subtensor_module: SubtensorModuleConfig {
+            balances_issuance: (2 * balance).into(),
+            start_call_delay: Some(0),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .build_storage()
+    .expect("genesis builds");
+    let mut ext = TestExternalities::new(storage);
+    let mut header = Header::new(0, Default::default(), Default::default(), Default::default(), Default::default());
+    let netuid = ext.execute_with(|| {
+        header = sim::next_block(&header);
+        dispatch(&coldkey(), pallet_subtensor::Call::register_network { hotkey: hotkey() });
+        let netuid = pallet_subtensor::NetworksAdded::<Runtime>::iter_keys()
+            .find(|n| pallet_subtensor::SubnetOwner::<Runtime>::get(n) == coldkey())
+            .expect("subnet registered");
+        dispatch(&coldkey(), pallet_subtensor::Call::start_call { netuid });
+        dispatch(
+            &staker(),
+            pallet_subtensor::Call::add_stake {
+                hotkey: hotkey(),
+                netuid,
+                amount_staked: (1_000 * TAO).into(),
+            },
+        );
+        header = sim::next_block(&header);
+        netuid
+    });
+    ext.commit_all().expect("commit");
+    (ext, header, netuid)
+}
+
+#[test]
+fn metrics_on_a_fresh_subnet() {
+    let (mut ext, _, netuid) = small_chain();
+    let snap = ext.execute_with(metrics::collect);
+    assert_eq!(snap.block, 2);
+    let n = snap.subnets.iter().find(|s| s.netuid == u16::from(netuid)).expect("listed");
+    assert!(n.tao_in > 0.0 && n.alpha_in > 0.0, "{n:?}");
+    assert!((n.price - n.tao_in / n.alpha_in).abs() < 1e-15);
+    assert!(n.alpha_staked > 0.0);
+    // Selling everything held leaves less TAO and a lower price.
+    assert!(n.tao_locked < n.tao_in && n.low_price < n.spot);
+    // Alpha is conserved: nothing was burned on a fresh subnet beyond the counter.
+    let burned = (n.alpha_out - n.alpha_held()).max(0.0);
+    assert!((burned - n.alpha_burned_counter).abs() < 1e-6, "{burned} vs {}", n.alpha_burned_counter);
+    assert!(n.eq_price.is_finite() && n.eq_price > 0.0);
+    assert_eq!(n.dereg_rank, None, "a new subnet is immune");
+    assert!(n.immunity_left > 0);
+}
+
+#[test]
+fn simulation_runs_all_scenarios() {
+    let (mut ext, header, netuid) = small_chain();
+    let base = flat::base_from(&mut ext).expect("flat copy");
+    let published = std::sync::Mutex::new(vec![]);
+    // Two horizons: 12 hours, then 1 day (only the first 7200 blocks are simulated).
+    let horizons = sim::parse_horizons("1d,12h").unwrap();
+    assert_eq!(horizons.iter().map(|h| h.blocks).collect::<Vec<_>>(), [3600, 7200]);
+    let runs = crate::follow::run_scenarios(&base, &header, &horizons, &|runs: &[sim::Trajectory]| {
+        published.lock().unwrap().push(sim::forecast(0, &horizons, runs).from_block)
+    });
+    assert_eq!(
+        *published.lock().unwrap(),
+        vec![vec![Some(0), None], vec![Some(0), Some(0)]],
+        "each horizon published once"
+    );
+    assert_eq!(runs.len(), 3);
+    for run in &runs {
+        assert_eq!(run.blocks, sim::BLOCKS_PER_DAY);
+        let (p0, y0) = run.samples[&0][&u16::from(netuid)];
+        let (p1, _) = run.samples[&sim::BLOCKS_PER_DAY][&u16::from(netuid)];
+        assert!(p0 > 0.0 && p1 > 0.0, "{:?}", run.scenario);
+        assert!(y0.abs() < 1e-12 || y0.is_nan());
+    }
+    let from = u64::from(header.number);
+    let forecast = sim::forecast(from, &horizons, &runs);
+    let f = &forecast.subnets[&u16::from(netuid)];
+    assert!(f.price_drop_h[0].is_some() && f.net_yield.is_some());
+    assert!(f.est_yield_4w.is_none(), "no 4-week values from a 1-day run");
+    assert_eq!(forecast.from_block, [Some(from), Some(from)]);
+
+    // A later run that reached only 12 h replaces that and keeps the older 1-day values.
+    let mut merged = sim::Forecast { from_block: vec![Some(1), Some(1)], ..forecast.clone() };
+    merged.subnets.get_mut(&u16::from(netuid)).unwrap().net_yield = Some(0.5);
+    let newer = sim::Forecast { from_block: vec![Some(9), None], ..forecast.clone() };
+    merged.update(&newer);
+    assert_eq!(merged.from_block, [Some(9), Some(1)]);
+    assert_eq!(merged.subnets[&u16::from(netuid)].net_yield, Some(0.5));
+}
+
+#[test]
+fn horizons_are_named_like_the_python_backend() {
+    let h = sim::parse_horizons(" 4w,1D,7d,3d,28d").unwrap();
+    let names: Vec<(String, String)> = h.iter().map(|h| (h.yield_name(), h.drop_name())).collect();
+    let want = [("day", "one_day"), ("3d", "3d"), ("week", "one_week"), ("4week", "four_weeks")];
+    assert_eq!(names, want.map(|(a, b)| (a.to_string(), b.to_string())), "4w and 28d are one horizon");
+    assert_eq!(sim::parse_horizons("none").unwrap(), []);
+    assert!(sim::parse_horizons("7x").is_err() && sim::parse_horizons("0d").is_err());
+    assert!(sim::parse_horizons("366d").is_err());
+    let days = |d| sim::horizons_for_days(d).into_iter().map(|h| h.label).collect::<Vec<_>>();
+    assert_eq!(days(28), ["1d", "7d", "28d"]);
+    assert_eq!(days(3), ["1d", "3d"]);
+    assert!(days(0).is_empty());
+    for key in ["yield_per_3d", "price_drop_12h", "net_yield_per_4week_no_root_sell", "yield_4wpct"] {
+        assert!(report::is_forecast_key(key), "{key}");
+    }
+    assert!(!report::is_forecast_key("yield_per_year"));
+}
+
+#[test]
+fn active_neurons_keep_setting_weights() {
+    let (mut ext, _, netuid) = small_chain();
+    ext.execute_with(|| {
+        let index = NetUidStorageIndex::from(netuid);
+        let before = pallet_subtensor::LastUpdate::<Runtime>::get(index);
+        let now = u64::from(frame_system::Pallet::<Runtime>::block_number());
+        let cutoff = u64::from(pallet_subtensor::ActivityCutoff::<Runtime>::get(netuid));
+        assert!(!before.is_empty() && before.iter().all(|u| u + cutoff >= now), "{before:?}");
+        let setters = sim::WeightSetters::new();
+        let later = now + 10 * cutoff;
+        setters.before_block(later);
+        let after = pallet_subtensor::LastUpdate::<Runtime>::get(index);
+        let expected: Vec<u64> = before.iter().map(|u| later - (now - u)).collect();
+        assert_eq!(after, expected);
+    });
+}
+
+/// Storage of the pallets whose state the forecast reads.
+fn pallet_storage(ext: &mut impl State) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let prefixes: Vec<[u8; 16]> =
+        ["SubtensorModule", "Swap", "AlphaAssets", "Balances"].map(|p| twox_128(p.as_bytes())).to_vec();
+    ext.execute_with(|| {
+        let mut out = BTreeMap::new();
+        let mut key = Vec::new();
+        while let Some(next) = sp_io::storage::next_key(&key) {
+            if prefixes.iter().any(|p| next.starts_with(p)) {
+                out.insert(next.clone(), sp_io::storage::get(&next).expect("listed").to_vec());
+            }
+            key = next;
+        }
+        out
+    })
+}
+
+/// The flat backend must give the runtime exactly the same state as the trie backend.
+#[test]
+fn flat_backend_matches_trie_backend() {
+    let (mut trie, header, _) = small_chain();
+    let mut flat = FlatExt::new(flat::base_from(&mut trie).expect("flat copy"));
+    let mut h_trie = header.clone();
+    let mut h_flat = header;
+    for _ in 0..800 {
+        h_trie = State::execute_with(&mut trie, || sim::next_block(&h_trie));
+        State::commit(&mut trie);
+        h_flat = flat.execute_with(|| sim::next_block(&h_flat));
+        flat.commit();
+    }
+    assert_eq!(h_trie.number, h_flat.number);
+    let (a, b) = (pallet_storage(&mut trie), pallet_storage(&mut flat));
+    assert_eq!(a.len(), b.len());
+    for (k, v) in &a {
+        assert_eq!(b.get(k), Some(v), "key {}", sp_core::hexdisplay::HexDisplay::from(k));
+    }
+}
+
+#[test]
+fn flat_iteration_skips_deleted_keys() {
+    let mut map = BTreeMap::new();
+    for k in [b"a1".to_vec(), b"a2".to_vec(), b"a3".to_vec(), b"b1".to_vec()] {
+        map.insert(k, vec![1]);
+    }
+    let mut ext = FlatExt::new(std::sync::Arc::new(map));
+    ext.execute_with(|| {
+        sp_io::storage::clear(b"a2");
+        sp_io::storage::set(b"a25", &[2]);
+    });
+    ext.commit();
+    let keys = ext.execute_with(|| {
+        let mut out = vec![];
+        let mut k = b"a".to_vec();
+        while let Some(n) = sp_io::storage::next_key(&k) {
+            out.push(n.clone());
+            k = n;
+        }
+        out
+    });
+    assert_eq!(keys, vec![b"a1".to_vec(), b"a25".to_vec(), b"a3".to_vec(), b"b1".to_vec()]);
+    ext.execute_with(|| {
+        let _ = sp_io::storage::clear_prefix(b"a", None);
+        assert_eq!(sp_io::storage::next_key(b""), Some(b"b1".to_vec()));
+    });
+}
+
+#[test]
+fn compiled_metadata_hash_matches_runtime() {
+    crate::metadata_hash::check().expect("RUNTIME_METADATA_HASH up to date");
+}
+
+#[test]
+fn json_has_the_python_backend_layout() {
+    let (mut ext, header, _) = small_chain();
+    let snap = ext.execute_with(metrics::collect);
+    let meta = report::Meta {
+        block_hash: format!("{:?}", header.hash()),
+        spec_version: 1,
+        forecast_running_from: vec![],
+        json_extras: true,
+        horizons: sim::parse_horizons(sim::DEFAULT_HORIZONS).unwrap(),
+    };
+    let doc = report::dtaostats_json(&snap, None, &meta);
+    let top: Vec<&str> = doc.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(&top[..2], ["time", "block"]);
+    assert_eq!(top.last(), Some(&"meta"));
+    let sn = doc.as_object().unwrap().iter().find(|(k, _)| k.starts_with("sn")).unwrap().1;
+    let keys: Vec<&str> = sn.as_object().unwrap().keys().map(String::as_str).collect();
+    // The Python backend's per-subnet keys, in its order.
+    let expected = "price trading_price low_price tao_in alpha_in alpha_out alpha_held alpha_burned \
+        alpha_ratio tao_locked tao_dereg_excess liq_price root_prop yield_4wpct burnpct registered_at \
+        moving_price eq_price balancer_weight_tao alpha_protocol alpha_staked alpha_pending \
+        alpha_burned_counter tao_emission tao_in_emission alpha_in_emission chain_buy_tao \
+        alpha_emission burn_share recycle_share owner_share validator_share miner_share gamma_share \
+        gamma_targets root_share miner_burn dividend_stake validator_take yield_per_day \
+        yield_per_week yield_per_4week yield_per_year price_drop_one_day price_drop_one_week \
+        price_drop_four_weeks net_yield_per_4week est_yield_per_4week \
+        price_drop_four_weeks_no_root_sell net_yield_per_4week_no_root_sell emitting immune \
+        immune_days_left dereg_rank dereg_unfavorable owner_lock_refund age_days takeover_possible \
+        takeover_alpha takeover_tao owner TH TH0f X1 X2 stakef phi adebt abought underwater";
+    assert_eq!(keys, expected.split_whitespace().collect::<Vec<_>>());
+    // The JSON as written: the core keys by default (shared schema), rounded forecasts.
+    let core = report::json_view(&serde_json::json!({ "sn1": sn, "meta": { "json_extras": false } }));
+    let core_keys: Vec<&str> = core["sn1"].as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(core_keys, report::JSON_CORE);
+    let full = report::json_view(&doc);
+    assert_eq!(full.as_object().unwrap().iter().find(|(k, _)| k.starts_with("sn")).unwrap().1, sn);
+    let csv = report::dtaostats_csv(&doc);
+    let mut lines = csv.lines();
+    assert!(lines.next().unwrap().starts_with("sn,registered_at,price,low_price,low_price/price%"));
+    assert_eq!(lines.count(), snap.subnets.len());
+    assert_eq!(doc["meta"]["horizons"], serde_json::json!(["1d", "7d", "28d"]));
+    assert_eq!(doc["meta"]["forecast_from_block"], serde_json::json!({"1d": null, "7d": null, "28d": null}));
+
+    // Other horizons: keys named by label, still core; 4-week-only keys gone.
+    let meta = report::Meta { horizons: sim::parse_horizons("1d,3d").unwrap(), ..meta };
+    let doc = report::dtaostats_json(&snap, None, &meta);
+    let sn = doc.as_object().unwrap().iter().find(|(k, _)| k.starts_with("sn")).unwrap().1;
+    for key in ["yield_per_day", "yield_per_3d", "price_drop_3d", "net_yield_per_3d_no_root_sell"] {
+        assert!(sn.get(key).is_some(), "{key}");
+    }
+    assert!(sn.get("yield_4wpct").is_none() && sn.get("yield_per_week").is_none());
+    let core = report::json_view(&serde_json::json!({ "sn1": sn, "meta": { "json_extras": false } }));
+    assert!(core["sn1"].get("est_yield_per_3d").is_some());
+    let csv = report::dtaostats_csv(&doc);
+    let header = csv.lines().next().unwrap();
+    assert!(header.contains(",yield_per_day%,") && header.ends_with(",net_yield_per_3d_no_root_sell%"), "{header}");
+    assert!(!header.contains("yield_per_week%") && !header.contains("yield_4wpct"), "{header}");
+}
+
+#[test]
+fn stale_output_fails_the_health_check() {
+    let (mut ext, header, _) = small_chain();
+    let snap = ext.execute_with(metrics::collect);
+    let meta = report::Meta {
+        block_hash: format!("{:?}", header.hash()),
+        spec_version: 1,
+        forecast_running_from: vec![],
+        json_extras: false,
+        horizons: vec![],
+    };
+    let dir = std::env::temp_dir().join(format!("dtaostats-health-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(report::health(&dir, 50, 0).is_err(), "no output yet");
+    assert_eq!(report::mark_stale(&dir, "r", "c"), Ok(None), "nothing to mark");
+
+    report::write(&dir, &report::dtaostats_json(&snap, None, &meta)).unwrap();
+    let time = snap.time as u64;
+    assert!(report::health(&dir, 50, time + 49 * 12).is_ok());
+    assert!(report::health(&dir, 50, time + 51 * 12).is_err(), "too old");
+    assert_eq!(report::published_block(&dir), Some(snap.block as u32));
+
+    let csv = std::fs::read_to_string(dir.join("dtaostats.csv")).unwrap();
+    let block = report::mark_stale(&dir, "chain runs spec_version 498", "bump").unwrap();
+    assert_eq!(block, Some(snap.block as u32));
+    let err = report::health(&dir, 50, time).unwrap_err();
+    assert!(err.contains("spec_version 498"), "{err}");
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("dtaostats.json")).unwrap()).unwrap();
+    assert_eq!(doc["meta"]["stale"], true);
+    assert_eq!(doc["meta"]["stale_command"], "bump");
+    assert_eq!(doc["block"], snap.block, "numbers kept");
+    assert_eq!(std::fs::read_to_string(dir.join("dtaostats.csv")).unwrap(), csv, "CSV untouched");
+
+    // A fresh output clears the mark.
+    report::write(&dir, &report::dtaostats_json(&snap, None, &meta)).unwrap();
+    assert!(report::health(&dir, 50, time).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn per_block_archive_keeps_the_last_blocks() {
+    let dir = std::env::temp_dir().join(format!("dtaostats-archive-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let output = report::Output { dir: dir.clone(), json_extras: false, archive: Some(dir.join("blocks")), keep: 3 };
+    for block in 100..106 {
+        let doc = serde_json::json!({ "time": 0.0, "block": block, "sn1": { "price": 1.0, "TH": 2.0 }, "meta": {} });
+        output.write(&doc).unwrap();
+    }
+    let mut kept: Vec<String> = std::fs::read_dir(dir.join("blocks"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["103.json", "104.json", "105.json"]);
+    let archived = std::fs::read_to_string(dir.join("blocks/105.json")).unwrap();
+    assert_eq!(archived, std::fs::read_to_string(dir.join("dtaostats.json")).unwrap(), "same as the current file");
+    assert!(!archived.contains("TH"), "core keys only, as the current file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scrape_plan_covers_storage_values() {
+    let (prefixes, keys) = crate::chain::scrape_plan();
+    let infos = AllPalletsWithSystem::storage_info();
+    let timestamp = infos.iter().find(|i| i.storage_name == b"Now").expect("Timestamp::Now");
+    assert!(keys.contains(&timestamp.prefix), "storage values are fetched as keys");
+    assert!(!prefixes.contains(&timestamp.prefix));
+    assert!(keys.contains(&b":code".to_vec()));
+}
+
+#[test]
+fn trie_state_backend_lists_every_key() {
+    let (mut ext, _, _) = small_chain();
+    let n = ext.backend.keys(Default::default()).expect("iter").count();
+    let base = flat::base_from(&mut ext).expect("flat copy");
+    assert_eq!(base.len(), n);
+}

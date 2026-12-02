@@ -1,0 +1,105 @@
+# dtaostats computed by the subtensor runtime itself.
+#
+#   docker compose up -d             -> ./out/dtaostats.{json,csv}, rewritten after every finalized block
+#   NODE_URL=ws://my-node:9944 docker compose up -d dtaostats
+#                                    -> the same against your own node; the bundled one is not started
+#   docker compose --profile web up -d   -> also serve ./out on http://localhost:8083
+#   docker compose run --rm test     -> unit tests
+#
+# Services:
+#   node        subtensor lite node (official image, warp sync: a few minutes); optional
+#   dtaostats   follows the node: executes every block natively, writes the output
+#   web         optional nginx serving ./out
+#
+# Settings come from the environment or a .env file (see README.md).
+
+services:
+  node:
+    image: ghcr.io/raofoundation/subtensor:${SUBTENSOR_TAG:-v497}
+    restart: unless-stopped
+    command:
+      - --base-path=/data
+      - --chain=./chainspecs/raw_spec_finney.json
+      - --rpc-external
+      - --rpc-port=9944
+      - --rpc-methods=safe
+      - --rpc-max-response-size=4096
+      - --rpc-cors=all
+      - --no-mdns
+      - --sync=warp
+      - --history-backfill=skip   # no download of old blocks after warp sync
+      - --database=paritydb
+      - --state-pruning=2000
+      - --blocks-pruning=2000
+      - --bootnodes=/dns/bootnode.finney.chain.opentensor.ai/tcp/30333/ws/p2p/12D3KooWRwbMb85RWnT8DSXSYMWQtuDwh4LJzndoRrTDotTR5gDC
+    volumes:
+      - node:/data
+
+  dtaostats:
+    build: .
+    image: dtaostats-native
+    restart: unless-stopped
+    # No depends_on: with NODE_URL set, `up -d dtaostats` leaves the bundled node out.
+    # Until a node answers, serve retries with backoff.
+    command: ["serve"]
+    # The output files belong to this user: DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g).
+    user: "${DTAOSTATS_UID:-1000}:${DTAOSTATS_GID:-1000}"
+    # network_mode: host     # then NODE_URL=ws://127.0.0.1:9944 and delete extra_hosts (docker refuses both)
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # NODE_URL=ws://host.docker.internal:9944 for a node on this machine
+    environment:
+      DTAOSTATS_RPC: ${NODE_URL:-ws://node:9944}
+      DTAOSTATS_HORIZONS: ${DTAOSTATS_HORIZONS:-1d,7d,28d}       # forecast horizons; "none": metrics only
+      DTAOSTATS_JSON_EXTRAS: ${DTAOSTATS_JSON_EXTRAS:-0}
+      DTAOSTATS_FORECAST_EVERY: ${DTAOSTATS_FORECAST_EVERY:-60}   # minutes between forecast starts
+      DTAOSTATS_FORECAST_JOBS: ${DTAOSTATS_FORECAST_JOBS:-0}      # overlapping runs, 3 cores each; 0 = fit the CPU limit
+      DTAOSTATS_ARCHIVE_DIR: ${DTAOSTATS_PER_BLOCK:+/out/blocks}  # DTAOSTATS_PER_BLOCK=1: also ./out/blocks/<block>.json
+      DTAOSTATS_ARCHIVE_KEEP: ${DTAOSTATS_ARCHIVE_KEEP:-7200}    # blocks kept there (0 = all)
+      DTAOSTATS_OUT: /out
+      DTAOSTATS_CACHE: /cache
+      RUST_LOG: ${RUST_LOG:-info,runtime=warn,frame_executive=warn,remote-ext=warn}
+    volumes:
+      - ${DTAOSTATS_OUT_DIR:-./out}:/out
+      - cache:/cache
+    # Measured with 4 forecast runs in flight (DESIGN.md, Resources): 12.3 cores, peak 7.5 GiB
+    # resident; 5.8 GiB during the start-up state fetch.
+    # 0 cores = no limit; with a limit, DTAOSTATS_FORECAST_JOBS=0 fits the runs to it.
+    cpus: ${DTAOSTATS_CPUS:-0}
+    mem_limit: ${DTAOSTATS_MEM_LIMIT:-10g}
+    healthcheck:
+      # unhealthy when the output's block is > 50 blocks (10 min) old, or when the output
+      # is marked stale (the chain runs a runtime this build does not embed)
+      test: ["CMD", "dtaostats-native", "health", "--max-behind", "50"]
+      interval: 60s
+      timeout: 5s
+      start_period: 15m
+      retries: 3
+
+  web:
+    image: nginx:stable-alpine
+    profiles: ["web"]
+    restart: unless-stopped
+    ports:
+      - "${DTAOSTATS_PORT:-8083}:80"
+    volumes:
+      - ${DTAOSTATS_OUT_DIR:-./out}:/usr/share/nginx/html:ro
+
+  test:
+    # the Dockerfile's build stage: official Rust image plus clang and protoc
+    build: { context: ., target: build }
+    image: dtaostats-native-build
+    profiles: ["test"]
+    working_dir: /src
+    environment:
+      CARGO_TARGET_DIR: /target
+    command: ["cargo", "test", "--release", "--locked"]
+    volumes:
+      - .:/src
+      - cargo:/usr/local/cargo/registry
+      - target:/target
+
+volumes:
+  node:
+  cache:
+  cargo:
+  target:
