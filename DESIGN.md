@@ -280,23 +280,52 @@ Two independent implementations agree, so the Python backend's comparison agains
 
 The same pattern, subnet for subnet, as the Python backend found at block 9630140.
 
-### Forecast against Part 2 (1 day from block 9630693)
+### Forecast against the Python backend (28 days from block 9631100)
 
-Part 2 integrates the same chain logic in Python with 20-block steps; here the runtime
-executes every block. Both from the same state:
+One end-to-end run of `report --days 28` from the full state at block 9631100 (3 h 03 min,
+3.0 GB peak resident), against the Python backend at the same block (version 0c19b22,
+`--json-extras`, 20-block steps, root dividends through the epoch and the basket flush).
+128 subnets; ratio = native / Python, quantiles over subnets; "close" = within 5 % or
+0.1 percentage points (pp); all keys in percent:
 
-| key | agreement |
-| --- | --- |
-| `yield_per_day` | median ratio 1.000 (p10 0.993, p90 1.000); median difference 0.0001 pp. Largest: sn58 0.52 % vs 0.17 %, sn120 0.21 % vs 0.09 % (subnets whose epoch result moves within the day) |
-| `price_drop_one_day` | median ratio 0.83 (p10 0.79, p90 1.08); median difference 0.009 pp. Largest on young, thin subnets (sn78 22.5 % vs 36.0 %, sn35 20.6 % vs 26.9 %) |
-| `locked_increase_per_block` | -0.0281 vs -0.0275 τ |
+| key | median ratio (p10-p90) | close | within 1 pp | p90 abs. difference | largest differences (native vs Python) |
+| --- | --- | --- | --- | --- | --- |
+| `yield_per_day` | 1.000 (0.993-1.000) | | | | sn58 0.52 vs 0.17, sn120 0.22 vs 0.09 |
+| `yield_per_week` | 0.998 (0.959-1.000) | | | | sn130 7.1 vs 9.7, sn58 3.6 vs 1.2 |
+| `yield_per_4week` | 0.990 (0.862-1.000) | 102 | 109 | 2.2 pp | sn130 28.4 vs 65.2, sn78 12.6 vs 41.4, sn7 13.1 vs 29.0 |
+| `net_yield_per_4week` | 1.004 (0.920-1.084) | 98 | 111 | 1.1 pp | sn76 -36.9 vs -49.0, sn58 14.3 vs 3.2 |
+| `est_yield_per_4week` (= `yield_4wpct`) | 1.008 (0.693-1.393) | 44 | 91 | 5.5 pp | sn58 36.0 vs -33.0, sn122 -5.2 vs -38.5 |
+| `price_drop_one_day` | 0.842 (0.798-1.053) | 105 | 119 | 0.56 pp | sn78 21.2 vs 17.9, sn130 10.3 vs 12.7 |
+| `price_drop_one_week` | 0.991 (0.970-1.005) | 120 | 125 | 0.28 pp | sn76 15.4 vs 20.5, sn78 83.7 vs 81.5 |
+| `price_drop_four_weeks` | 0.948 (0.923-1.015) | 95 | 105 | 1.6 pp | sn76 42.3 vs 53.7, sn97 -0.04 vs 3.8 |
+| `price_drop_four_weeks_no_root_sell` | 0.999 (0.974-0.999) | 120 | 122 | 0.07 pp | sn76 0.05 vs 21.1, sn97 -2.9 vs 0.9 |
+| `net_yield_per_4week_no_root_sell` | 0.991 (0.742-0.999) | 93 | 102 | 4.9 pp | sn130 16.5 vs 65.2, sn78 7.4 vs 41.4 |
+| `locked_increase_per_block` | -0.0282 vs -0.0272 τ | | | | |
 
-The price drops are smaller here mainly because root dividends reach the market only
-when the chain credits them: they accrue until the subnet's epoch, are queued as basket
-deposits, and the basket flush processes one validator hotkey per block
-(`PendingBasketFlushCursor`). Part 2 sells each block's root dividends at accrual, so
-within one day it has sold more of them. The 7- and 28-day columns follow the
-same mechanics; a full 28-day comparison is a 5-hour run (see Timings).
+Reading it:
+
+* **The two backends agree on most subnets.** One executes every block of the runtime;
+  the other integrates the same chain logic in Python with 20-block steps. Price drops
+  over 1 and 4 weeks agree within 1 pp on 125 and 105 of 128 subnets; the root-sell-free
+  drop on 122.
+* **1-day price drop: 0.84×.** The native run puts less root alpha on the market on the
+  first day. [docs/root-dividend-timing.md](docs/root-dividend-timing.md) traces it per
+  block: within a day the basket flush credits ~70 % of the accrued root dividends and
+  the queue grows. The Python backend adopted the epoch and flush pipeline after the first
+  comparison (which moved its 1-day drop by 0.925×; the ratio was 0.758 before). The gap
+  closes by the week (0.991).
+* **Largest differences are on a few young or thin subnets** (sn130, sn78, sn76, sn58,
+  sn7): their 4-week yields and drops depend on how the epoch result, the emission share
+  and the pool depth evolve over the month, which compounds the step differences.
+* **`est_yield_per_4week` differs most** (only 44 subnets within 5 %): it is a
+  difference of two large terms (dividend yield minus the price drop with miners
+  selling), and the miner-sale scenario is modelled differently: here each miner's
+  incentive is taken out of its stake and sold right after each epoch pays it, the
+  Python backend sells the miners' share of each step's alpha emission as it is emitted.
+
+Native output and the Python backend output used for this table are reproducible with
+`dtaostats-native report --snapshot data/finney-9631100-full.snap --days 28
+--json-extras` and `python -m dtaostats --block 9631100 --json-extras`.
 
 ### Against the chain
 
@@ -306,8 +335,11 @@ blocks of a 15-minute `serve` run all reproduced.
 
 ## Known gaps
 
-* The forecast refresh interval (hours) is bounded by the runtime's own per-block cost;
-  see Timings.
+* One 28-day run takes ~3 hours of the runtime's own per-block work (Timings). Hourly
+  freshness comes from overlapping runs, which costs 12 cores; on a smaller machine set
+  `DTAOSTATS_FORECAST_JOBS` lower and the 4-week columns refresh less often.
+* `est_yield_per_4week` differs most from the Python backend (Accuracy): the two model
+  miners' sales differently.
 * The takeover-simulation columns `TH` .. `underwater` use the Python backend's
   reconstruction of the original page's stylised model (arithmetic on the pool, not chain
   logic); the original's `F` and `gain*` columns are not reproduced by either backend.
