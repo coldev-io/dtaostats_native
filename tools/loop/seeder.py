@@ -57,6 +57,17 @@ class CallCap(NodeError):
     """The block reached its cap of HTTP posts."""
 
 
+class RpcFailure:
+    """The error answer to one request of a batch, given back in that request's place when the
+    caller tolerates it (Rpc.batch); str() is the error text."""
+
+    def __init__(self, text):
+        self.text = text
+
+    def __str__(self):
+        return self.text
+
+
 class RunCap(Exception):
     """The next post would pass the cap on the posts of the whole run (MAX_CALLS). Never sent."""
 
@@ -140,8 +151,10 @@ class Rpc:
         if self.run_cap and self.run_calls + needed > self.run_cap:
             raise RunCap(self.run_cap, self.run_calls, needed)
 
-    def batch(self, requests):
-        """One HTTP post with the given [(method, params)]; the results in the same order."""
+    def batch(self, requests, tolerate=()):
+        """One HTTP post with the given [(method, params)]; the results in the same order. An error
+        answer to a request whose index is in `tolerate` comes back as an RpcFailure in its place;
+        any other error answer fails the whole post (NodeError)."""
         c = self.counters
         self.ensure(1)
         if c.calls >= self.max_calls:
@@ -193,7 +206,11 @@ class Rpc:
             if a is None:
                 raise NodeError(f"no answer for {method}")
             if "error" in a:
-                raise NodeError(f"RPC error on {method}: {_error_text(a['error'])}")
+                text = f"RPC error on {method}: {_error_text(a['error'])}"
+                if i not in tolerate:
+                    raise NodeError(text)
+                out.append(RpcFailure(text))
+                continue
             out.append(a.get("result"))
         return out
 
@@ -328,11 +345,17 @@ def read_block_hash(rpc, number):
     return h
 
 
-def read_info(rpc, head, decls, hash_of=None):
+def read_info(rpc, head, decls, hash_of=None, spec=None):
     """At the hash `head`, in one post: the header, the runtime version, Timestamp.Now,
     TaoInRefundDeploymentBlock, the two runtime API answers (block emission, subnet to prune) and
     the first key pages; plus the hash of block number `hash_of` when one is given (next_hash, None
-    when the node has no such block)."""
+    when the node has no such block).
+
+    The runtime version decides what a failed runtime API request means, so that one never fails
+    the post on its own. At a block of another runtime spec than `spec` (this build's), a runtime
+    that lacks or changed either API is expected: its answer is None and the reason is kept in
+    info["api_errors"] (the loop freezes at that block and uses neither). At a block of `spec`, or
+    with no `spec` given, it is a node error, as any other failed request is."""
     dmaps = ["0x" + p.hex() for p in build_keys(decls, [], [])[1]]
     paged = [NETWORKS_ADDED] + dmaps
     tail = [] if hash_of is None else [("chain_getBlockHash", [hash_of])]
@@ -340,7 +363,7 @@ def read_info(rpc, head, decls, hash_of=None):
                      ("state_getStorage", [TIMESTAMP_NOW, head]), ("state_getStorage", [REFUND_BLOCK, head]),
                      ("state_call", [BLOCK_EMISSION_API, "0x", head]),
                      ("state_call", [SUBNET_TO_PRUNE_API, "0x", head])]
-                    + [("state_getKeysPaged", [p, PAGE, None, head]) for p in paged] + tail)
+                    + [("state_getKeysPaged", [p, PAGE, None, head]) for p in paged] + tail, tolerate=(4, 5))
     next_hash = res.pop() if tail else None
     header, version, now = res[0], res[1], res[2]
     refund, emission, prune = res[3], res[4], res[5]
@@ -358,11 +381,22 @@ def read_info(rpc, head, decls, hash_of=None):
     if not all(isinstance(page, list) for page in res[3:]):
         raise NodeError("a key page is not a list")
     info["first_pages"] = (paged, res[3:])
-    for name, raw in (("refund_block_raw", refund), ("block_emission_raw", emission),
-                      ("subnet_to_prune_raw", prune)):
-        if raw is not None and not (isinstance(raw, str) and raw.startswith("0x")):
-            raise NodeError(f"a malformed answer for {name[:-4]}")
+    if refund is not None and not (isinstance(refund, str) and refund.startswith("0x")):
+        raise NodeError("a malformed answer for refund_block")
+    info["refund_block_raw"] = refund
+    api_errors = {}
+    for name, api, raw in (("block_emission_raw", BLOCK_EMISSION_API, emission),
+                           ("subnet_to_prune_raw", SUBNET_TO_PRUNE_API, prune)):
+        if isinstance(raw, RpcFailure):
+            api_errors[api], raw = str(raw), None
+        elif raw is not None and not (isinstance(raw, str) and raw.startswith("0x")):
+            api_errors[api], raw = f"a malformed answer for {name[:-4]}", None
         info[name] = raw
+    if api_errors:
+        if spec is None or info["spec_version"] == spec:
+            api, text = next(iter(api_errors.items()))
+            raise NodeError(f"the runtime API {api} at a block of runtime spec {info['spec_version']}: {text}")
+        info["api_errors"] = api_errors
     if tail:
         info["next_hash"] = next_hash if isinstance(next_hash, str) and next_hash.startswith("0x") else None
     return info
