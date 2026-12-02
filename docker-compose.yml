@@ -23,8 +23,10 @@ services:
       REQUEST_SPACING:
       RETENTION_BLOCKS:
       HORIZONS:
-      OUT_DIR:
-      BIN:
+      # OUT_DIR and BIN keep the image's own paths unless the shell sets them: a name listed with no
+      # value that the shell does not set is removed from the container, the Dockerfile's value with it.
+      OUT_DIR: ${OUT_DIR:-/data}
+      BIN: ${BIN:-/app/bin/dtaostats-native-s3}
       SIM_CMD:
       SIM_MAX_SECONDS:
       POLL_SECONDS:
