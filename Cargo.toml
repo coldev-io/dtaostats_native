@@ -31,3 +31,6 @@ log = { workspace = true, features = ["std"] }
 # Ours: the WebSocket client (TLS only for wss:// public endpoints).
 tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# Already in subtensor's lockfile. The swap maths allocates on every big-integer step, and
+# jemalloc makes the horizon step faster (see README, Measured).
+tikv-jemallocator = "0.5"

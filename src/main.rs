@@ -20,13 +20,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: dtaostats-native [--once [BLOCK] | --verify BLOCK | --horizon DAYS [--miners] [--block BLOCK] | --health [SECONDS]]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+const USAGE: &str = "usage: dtaostats-native [--once [BLOCK] | --verify BLOCK | --horizon DAYS [--miners] [--block BLOCK] [--trace NETUID] | --health [SECONDS]]
                         [--record FILE | --replay FILE]
 
   (no mode)         follow finalised blocks and write OUTPUT_DIR/dtaostats.json and .csv for each
   --once [BLOCK]    write the files for one block (default: the finalised head), without horizons
   --verify BLOCK    run BLOCK's hooks from BLOCK-1 and require a byte-exact match with the chain
-  --horizon DAYS    step one horizon once and report its speed (--miners: miners sell too)
+  --horizon DAYS    step one horizon once and report its speed (--miners: miners sell too;
+                    --trace: log one subnet's pool and emission ten times on the way)
   --health [SECS]   exit 0 if dtaostats.json is younger than SECS (default 300), for Docker
   --record FILE     with --once or --verify: save every node answer to FILE (an offline fixture)
   --replay FILE     with --once or --verify: answer from FILE instead of a node
@@ -281,7 +285,7 @@ fn once(s: &Settings, node: &dyn Node, block: Option<u32>) -> Result<(), String>
 }
 
 /// --horizon: run one horizon once from a block and report how fast it went.
-fn horizon_once(s: &Settings, rpc: &Rpc, days: u32, miners: bool, block: Option<u32>) -> Result<(), String> {
+fn horizon_once(s: &Settings, rpc: &Rpc, days: u32, miners: bool, block: Option<u32>, trace: Option<u16>) -> Result<(), String> {
     let hash = match block {
         Some(b) => node::block_hash(rpc, b)?,
         None => node::finalized_head(rpc)?,
@@ -291,11 +295,11 @@ fn horizon_once(s: &Settings, rpc: &Rpc, days: u32, miners: bool, block: Option<
     let base = horizon::Base { block: run.snap.block, remote: run.remote };
     let job = Job { days, miners_sell: miners };
     let (done, stats, reads) =
-        std::panic::catch_unwind(AssertUnwindSafe(|| horizon::run(rpc, &base, &job, s.root_selling == "chain"))).map_err(panic_text)?;
+        std::panic::catch_unwind(AssertUnwindSafe(|| horizon::run(rpc, &base, &job, s.root_selling == "chain", trace))).map_err(panic_text)?;
     let blocks = days * metrics::BLOCKS_PER_DAY;
     log::info!(
         target: "dtaostats",
-        "horizon {} from={} blocks={blocks} run_s={:.1} blocks_per_s={:.0} ms_per_block={:.2} epochs={} swaps={} swap_errors={} node_reads={reads}",
+        "horizon {} from={} blocks={blocks} run_s={:.1} blocks_per_s={:.0} ms_per_block={:.2} epochs={} swaps={} swap_errors={} node_reads={reads} last_read_step={}",
         job.name(),
         done.from_block,
         done.run_s,
@@ -303,7 +307,8 @@ fn horizon_once(s: &Settings, rpc: &Rpc, days: u32, miners: bool, block: Option<
         1000.0 * done.run_s / blocks as f64,
         stats.epochs,
         stats.swaps,
-        stats.swap_errors
+        stats.swap_errors,
+        stats.last_read_step
     );
     let mut top: Vec<(&u16, &f64)> = done.drops.iter().collect();
     top.sort_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap_or(std::cmp::Ordering::Equal));
@@ -376,7 +381,8 @@ fn main() {
     }
     if flag("--horizon").is_some() {
         let days = number("--horizon").unwrap_or_else(|| fail("--horizon needs a number of days"));
-        horizon_once(&s, &rpc, days, flag("--miners").is_some(), number("--block")).unwrap_or_else(|e| fail(&e));
+        horizon_once(&s, &rpc, days, flag("--miners").is_some(), number("--block"), number("--trace").map(|n| n as u16))
+            .unwrap_or_else(|e| fail(&e));
         return;
     }
     if !args.is_empty() {

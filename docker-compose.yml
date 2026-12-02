@@ -14,6 +14,8 @@ services:
       # Price-drop horizons in days, and whether root's dividend α is sold (chain or none).
       HORIZON_DAYS: ${HORIZON_DAYS:-1,7,28}
       ROOT_SELLING: ${ROOT_SELLING:-chain}
+      # The runtime's own log level (our one line per block is always shown).
+      LOG_LEVEL: ${LOG_LEVEL:-warn}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

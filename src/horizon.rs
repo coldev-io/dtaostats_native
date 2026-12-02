@@ -58,6 +58,8 @@ pub struct StepStats {
     pub epochs: u64,
     pub swaps: u64,
     pub swap_errors: u64,
+    /// The last step (1 = first block) that needed the node.
+    pub last_read_step: u32,
 }
 
 /// One block of the price-moving hook. Must run inside externalities.
@@ -149,17 +151,46 @@ pub struct Shared {
     pub done: Mutex<BTreeMap<String, Arc<Done>>>,
 }
 
-/// Run one job once from `base`; the drops in percent.
-pub fn run(rpc: &Rpc, base: &Base, job: &Job, root_sells: bool) -> (Done, StepStats, u64) {
+/// One subnet's pool and emission now (inside externalities), for `--horizon --trace`.
+fn trace_line(n: NetUid, block: u32) -> String {
+    let rao = |v: u64| v as f64 / 1e9;
+    let tao = rao(st::SubnetTAO::<Runtime>::get(n).into());
+    let alpha = rao(st::SubnetAlphaIn::<Runtime>::get(n).into());
+    format!(
+        "trace sn{} block={block} price={:.6} tao_in_emission={:.6} excess_tao={:.6} moving_price={:.6} gate_bar={:.6}",
+        u16::from(n),
+        tao / alpha,
+        rao(st::SubnetTaoInEmission::<Runtime>::get(n).into()),
+        rao(st::SubnetExcessTao::<Runtime>::get(n).into()),
+        st::SubnetMovingPrice::<Runtime>::get(n).to_num::<f64>(),
+        st::EmissionGateBar::<Runtime>::get().to_num::<f64>(),
+    )
+}
+
+/// Run one job once from `base`; the drops in percent. `trace`: log one subnet ten times a run.
+pub fn run(rpc: &Rpc, base: &Base, job: &Job, root_sells: bool, trace: Option<u16>) -> (Done, StepStats, u64) {
     let t = Instant::now();
     let mut ext = Ext::new(rpc, base.remote.clone(), false);
     let sells = Sells { root: root_sells, miners: job.miners_sell };
     let mut stats = StepStats::default();
     let start = sp_externalities::set_and_run_with_externalities(&mut ext, spot_prices);
     let blocks = job.days * BLOCKS_PER_DAY;
+    // The last step that read from the node. A lite node prunes the base block's state after
+    // about 256 blocks (51 minutes), so a run must not need the node late in a long run.
+    let mut last_read_step = 0;
     for i in 1..=blocks {
-        sp_externalities::set_and_run_with_externalities(&mut ext, || step(base.block + i, sells, &mut stats));
+        let before = ext.stats.misses + ext.stats.pages;
+        sp_externalities::set_and_run_with_externalities(&mut ext, || {
+            step(base.block + i, sells, &mut stats);
+            if let Some(n) = trace.filter(|_| i % (blocks / 10).max(1) == 0) {
+                log::info!(target: "dtaostats", "{}", trace_line(NetUid::from(n), base.block + i));
+            }
+        });
+        if ext.stats.misses + ext.stats.pages != before {
+            last_read_step = i;
+        }
     }
+    stats.last_read_step = last_read_step;
     let end = sp_externalities::set_and_run_with_externalities(&mut ext, spot_prices);
     let drops = start.iter().filter_map(|(n, p0)| end.get(n).map(|p1| (*n, 100.0 * (1.0 - p1 / p0)))).collect();
     let done = Done { from_block: base.block, run_s: t.elapsed().as_secs_f64(), drops };
@@ -180,14 +211,14 @@ pub fn spawn(jobs: Vec<Job>, shared: Arc<Shared>, node_url: String, root_sells: 
                         std::thread::sleep(Duration::from_millis(500));
                         continue;
                     };
-                    match std::panic::catch_unwind(AssertUnwindSafe(|| run(&rpc, &base, &job, root_sells))) {
+                    match std::panic::catch_unwind(AssertUnwindSafe(|| run(&rpc, &base, &job, root_sells, None))) {
                         Ok((done, stats, node_reads)) => {
                             let blocks = job.days * BLOCKS_PER_DAY;
                             log::info!(
                                 target: "dtaostats",
-                                "horizon {} from={} blocks={} run_s={:.1} blocks_per_s={:.0} epochs={} swaps={} swap_errors={} node_reads={}",
+                                "horizon {} from={} blocks={} run_s={:.1} blocks_per_s={:.0} epochs={} swaps={} swap_errors={} node_reads={} last_read_step={}",
                                 job.name(), done.from_block, blocks, done.run_s, blocks as f64 / done.run_s,
-                                stats.epochs, stats.swaps, stats.swap_errors, node_reads
+                                stats.epochs, stats.swaps, stats.swap_errors, node_reads, stats.last_read_step
                             );
                             shared.done.lock().expect("lock").insert(job.name(), Arc::new(done));
                         }
