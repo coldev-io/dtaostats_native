@@ -1,6 +1,8 @@
 """Settings of the block loop, all in this one file.
 
 Every setting has a default below and can be changed by an environment variable of the same name.
+An empty value, or one of spaces only, counts as unset: the default applies. (docker compose passes a
+name set to nothing in the shell or in an .env file, NAME=, as an empty value.)
 
   NODE_URL             the node to follow. Default: the local node on loopback, port 9944.
   REQUEST_SPACING      seconds between two HTTP posts to the node. Default 0. A known public
@@ -119,8 +121,14 @@ def spacing_for(url, requested):
     return requested, None
 
 
+def _get(env, name):
+    """The value given for a setting, or its default when the name is missing, empty or only spaces."""
+    raw = env.get(name)
+    return raw if raw is not None and raw.strip() else DEFAULTS[name]
+
+
 def _number(env, name, kind, low, low_inclusive=True):
-    raw = env.get(name, DEFAULTS[name])
+    raw = _get(env, name)
     try:
         value = kind(raw)
     except ValueError:
@@ -133,14 +141,14 @@ def _number(env, name, kind, low, low_inclusive=True):
 
 
 def load(env):
-    """The settings from a mapping such as os.environ; a missing name takes its default."""
-    url = env.get("NODE_URL", DEFAULTS["NODE_URL"])
+    """The settings from a mapping such as os.environ; a missing or empty name takes its default."""
+    url = _get(env, "NODE_URL")
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ConfigError(f"NODE_URL={redact(url)!r} is not an http or https URL with a host")
     spacing, warning = spacing_for(url, _number(env, "REQUEST_SPACING", float, 0.0))
 
-    raw = env.get("HORIZONS", DEFAULTS["HORIZONS"])
+    raw = _get(env, "HORIZONS")
     try:
         horizons = tuple(int(x) for x in raw.split(","))
     except ValueError:
@@ -148,11 +156,9 @@ def load(env):
     if not horizons or horizons[0] < 1 or any(b <= a for a, b in zip(horizons, horizons[1:])):
         raise ConfigError(f"HORIZONS={raw!r} must be positive and strictly increasing")
 
-    out_dir = env.get("OUT_DIR", DEFAULTS["OUT_DIR"])
-    binary = env.get("BIN", DEFAULTS["BIN"])
-    if not out_dir or not binary:
-        raise ConfigError("OUT_DIR and BIN must not be empty")
-    raw = env.get("SIM_CMD", DEFAULTS["SIM_CMD"]).strip()
+    out_dir = _get(env, "OUT_DIR")
+    binary = _get(env, "BIN")
+    raw = _get(env, "SIM_CMD").strip()
     if raw == "off":
         sim_cmd = ()
     elif raw == "":
@@ -163,7 +169,7 @@ def load(env):
         except ValueError as e:
             raise ConfigError(f"SIM_CMD cannot be split into words: {e}")
 
-    level = env.get("LOG_LEVEL", DEFAULTS["LOG_LEVEL"]).upper()
+    level = _get(env, "LOG_LEVEL").upper()
     level = "WARN" if level == "WARNING" else level
     if level not in LOG_LEVELS:
         raise ConfigError(f"LOG_LEVEL={level!r} is not one of {', '.join(LOG_LEVELS)}")

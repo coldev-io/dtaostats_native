@@ -6,9 +6,11 @@ LOOP_TEST_REAL_BIN names the replay binary (tests/run.sh passes the binary it is
 run it are skipped without it. tests/loop_bin.sh stands in for it, so that "version" answers spec 497,
 the spec the fixtures were recorded at.
 """
+import contextlib
 import fcntl
 import hashlib
 import http.server
+import io
 import json
 import logging
 import os
@@ -231,6 +233,34 @@ class Settings(unittest.TestCase):
                             ("CATCHUP_MAX_BLOCKS", "-1"), ("CATCHUP_MAX_BLOCKS", "x"), ("SIM_MAX_SECONDS", "0")):
             with self.subTest(name=name, value=value), self.assertRaises(config.ConfigError):
                 config.load({name: value})
+
+    def test_an_empty_value_counts_as_unset(self):
+        # docker compose passes a name set to nothing in the shell or an .env file (NAME=) as "".
+        default = config.load({})
+        for name in config.DEFAULTS:
+            for empty in ("", "  ", "\t"):
+                with self.subTest(name=name, value=empty):
+                    self.assertEqual(config.load({name: empty}), default)
+        every_empty = {name: "" for name in config.DEFAULTS}
+        self.assertEqual(config.load(every_empty), default)
+        self.assertEqual(loop.settings([], every_empty), default)
+        self.assertEqual(loop.settings(["--max-blocks", "3"], every_empty).max_blocks, 3)
+
+    def test_a_bad_value_stops_the_loop_at_start_with_one_line(self):
+        for name, value in (("NODE_URL", "no scheme"), ("REQUEST_SPACING", "-1"), ("RETENTION_BLOCKS", "0"),
+                            ("HORIZONS", "x"), ("SIM_CMD", "'unclosed"), ("SIM_MAX_SECONDS", "0"),
+                            ("POLL_SECONDS", "0"), ("MAX_CALLS_PER_BLOCK", "0"), ("CATCHUP_MAX_BLOCKS", "-1"),
+                            ("BATCH_REQUESTS", "x"), ("LOG_LEVEL", "loud"), ("MAX_BLOCKS", "-1"), ("MAX_CALLS", "-2")):
+            with self.subTest(name=name, value=value):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                        mock.patch.object(loop, "setup_logging", side_effect=AssertionError("logging set up")), \
+                        mock.patch.object(loop, "Loop", side_effect=AssertionError("the loop started")):
+                    rc = loop.main([], {name: value})
+                lines = out.getvalue().splitlines()
+                self.assertEqual(rc, loop.EXIT_SETUP)
+                self.assertEqual(len(lines), 1, lines)
+                self.assertRegex(lines[0], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ERROR STOP BAD_SETTING: " + name + "\\b")
 
     def test_the_public_endpoint_list_and_floor_are_pinned(self):
         names = ",".join(sorted(config.PUBLIC_HOSTS))
