@@ -44,7 +44,12 @@ matches when its 12 counters and the global gate bar agree. The README gives its
 reading of the finalized child cannot recover an intermediate balance overwritten later in that
 block.
 
-@PAIR_2_CONDITIONS@ A historical pair uses the parent's stored price feed and the real author from
+Both recorded pairs are ordinary blocks: block 9,632,036 and block 9,631,888, each with its child.
+In the replay of each child block no epoch drained, the gate bar did not change (no gate refresh),
+no gamma conversion ran, and the scheduler and encrypted-transaction queues were empty; the only
+events were balance deposits and one issuance. So the pairs prove the 13 counters on ordinary
+blocks; an epoch drain, a gate refresh and a gamma conversion are checked only by the live meter.
+A historical pair uses the parent's stored price feed and the real author from
 the child's header for fee settlement.
 
 ## What the forecast assumes
