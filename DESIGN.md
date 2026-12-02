@@ -242,6 +242,12 @@ the runtime's `storage_info()`. Code changes are needed only if a pallet renames
 or getter this tool reads; the compiler points at each one. Timing: a release bump
 costs one cold-ish build (~12 min on 32 cores).
 
+Dry run on a clean clone: `bump_subtensor.py v496 --no-build` rewrote the pins,
+`.cargo/config.toml`, `Cargo.lock` and the compose node tag; `bump_subtensor.py v497` then
+went back, built twice (metadata hash in between) and passed the tests, 6.5 minutes in
+all with a warm cargo cache. The tree came back identical except one crate in
+`Cargo.lock` (`scale-decode` 0.16.0, the release's version, instead of 0.16.2).
+
 When the chain upgrades before the tool does, `serve` stops with "chain runs
 spec_version N, this build embeds 497: run `python3 scripts/bump_subtensor.py vN`".
 
