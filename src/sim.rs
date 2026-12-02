@@ -45,7 +45,9 @@
 //! a temporary name and links it into place; at the end, sim-<label>.json (complete = true).
 //! Exit 0 only after the final file; a failed check exits 3 with no final file. A seed that is
 //! missing, unreadable or not a seed file, or that fails a seed check (SA09 among them), exits 2
-//! before any file is created.
+//! before any file is created; so does an output path that already exists, that names another
+//! output (--state-dump and --unseeded-log are checked against every output name, the temporary
+//! names included) or whose directory does not exist.
 
 use crate::drain::{self, DrainExt, DrainRow, Ev, ReadLog, Trace, Watched, ROOT, SERVER, VALIDATOR};
 use crate::simyield::{self, S0, SeedView};
@@ -322,6 +324,32 @@ fn tmp_of(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(".tmp");
     PathBuf::from(s)
+}
+
+/// The rest of the write-once preflight: the outputs (each named for the message) must be files
+/// of their own. The finish writes --state-dump and --unseeded-log under the names given, so one
+/// that names another output (the final file, an upto file, a temporary name, the log, a CSV) or
+/// the other option would take that name first or break the final link. Paths are compared by
+/// their resolved directory and file name; a directory that does not exist is a problem too, as
+/// nothing could be written there. One line per problem; none when all is well.
+fn output_clashes(outputs: &[(String, PathBuf)]) -> Vec<String> {
+    let mut seen: BTreeMap<(PathBuf, std::ffi::OsString), &str> = BTreeMap::new();
+    let mut out = Vec::new();
+    for (what, p) in outputs {
+        let Some(name) = p.file_name() else {
+            out.push(format!("{what} {} names no file", p.display()));
+            continue;
+        };
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let Some(dir) = fs::canonicalize(dir).ok().filter(|d| d.is_dir()) else {
+            out.push(format!("{what} {}: its directory does not exist", p.display()));
+            continue;
+        };
+        if let Some(first) = seen.insert((dir, name.to_owned()), what.as_str()) {
+            out.push(format!("{what} and {first} are the same file: {}", p.display()));
+        }
+    }
+    out
 }
 
 /// A harness line at DEBUG: it goes to the run's log file only.
@@ -1179,14 +1207,28 @@ pub fn cmd_simulate(argv: &[String]) {
     let log_path = outd.join(format!("sim-{label}.log"));
     let drains_path = outd.join(format!("sim-{label}-drains.csv"));
     let blocks_path = outd.join(format!("sim-{label}-blocks.csv"));
-    let mut outputs = vec![final_path.clone(), tmp_of(&final_path), log_path.clone(), drains_path.clone(), blocks_path.clone()];
+    let mut outputs: Vec<(String, PathBuf)> = vec![
+        ("the final file".into(), final_path.clone()),
+        ("the final file's temporary name".into(), tmp_of(&final_path)),
+        ("the log".into(), log_path.clone()),
+        ("the drain log".into(), drains_path.clone()),
+        ("the block CSV".into(), blocks_path.clone()),
+    ];
     for &h in &a.horizons {
-        outputs.push(upto(h));
-        outputs.push(tmp_of(&upto(h)));
+        outputs.push((format!("the upto-{h} file"), upto(h)));
+        outputs.push((format!("the upto-{h} file's temporary name"), tmp_of(&upto(h))));
     }
-    outputs.extend(a.state_dump.iter().map(PathBuf::from));
-    outputs.extend(a.unseeded_log.iter().map(PathBuf::from));
-    crate::refuse_existing(&outputs);
+    outputs.extend(a.state_dump.iter().map(|p| ("--state-dump".to_string(), PathBuf::from(p))));
+    outputs.extend(a.unseeded_log.iter().map(|p| ("--unseeded-log".to_string(), PathBuf::from(p))));
+    crate::refuse_existing(&outputs.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>());
+    let clashes = output_clashes(&outputs);
+    if !clashes.is_empty() {
+        for c in &clashes {
+            eprintln!("REFUSE {c}");
+        }
+        eprintln!("REFUSE {} output path problem(s); exit 2 before any seeding or stepping; nothing created", clashes.len());
+        std::process::exit(2);
+    }
     crate::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
 
     // The seed is read and checked before any file is created: a missing or unreadable seed, a
@@ -1713,6 +1755,34 @@ mod tests {
         assert!(err(&[(lru_key, json!(lru(want))), ("0xab", json!(7))], want).contains("kv value not hex or null"));
         let aura_hex = crate::tohex(&crate::prefix("Aura", "Authorities"));
         assert!(err(&[(lru_key, json!(lru(want))), (aura_hex.as_str(), json!("0x00"))], want).contains("Aura Authorities unexpectedly in the seed"));
+    }
+
+    /// Each output is a file of its own: --state-dump and --unseeded-log may not name another
+    /// output (however spelled) or each other, nor a directory that does not exist.
+    #[test]
+    fn an_output_path_is_used_once() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let o = |v: &[(&str, PathBuf)]| output_clashes(&v.iter().map(|(w, p)| (w.to_string(), p.clone())).collect::<Vec<_>>());
+        let fin = src.join("sim-x.json");
+        let base = [
+            ("the final file", fin.clone()),
+            ("the final file's temporary name", tmp_of(&fin)),
+            ("the upto-5 file", src.join("sim-x.upto-5.json")),
+        ];
+        assert!(o(&base).is_empty());
+        let with = |extra: &[(&str, PathBuf)]| o(&[&base[..], extra].concat());
+        let e = with(&[("--state-dump", fin.clone())]);
+        assert_eq!(e, [format!("--state-dump and the final file are the same file: {}", fin.display())]);
+        // The same file spelled another way.
+        let e = with(&[("--state-dump", src.join("../src/./sim-x.upto-5.json"))]);
+        assert!(e.len() == 1 && e[0].starts_with("--state-dump and the upto-5 file are the same file"), "{e:?}");
+        let e = with(&[("--unseeded-log", tmp_of(&fin))]);
+        assert!(e.len() == 1 && e[0].starts_with("--unseeded-log and the final file's temporary name are the same file"), "{e:?}");
+        let e = with(&[("--state-dump", src.join("s.txt")), ("--unseeded-log", src.join("s.txt"))]);
+        assert!(e.len() == 1 && e[0].starts_with("--unseeded-log and --state-dump are the same file"), "{e:?}");
+        let e = with(&[("--state-dump", src.join("no-such-dir/s.txt"))]);
+        assert!(e.len() == 1 && e[0].ends_with("its directory does not exist"), "{e:?}");
+        assert!(with(&[("--state-dump", src.join("s.txt")), ("--unseeded-log", src.join("u.txt"))]).is_empty());
     }
 
     #[test]

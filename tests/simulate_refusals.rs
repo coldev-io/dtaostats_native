@@ -69,3 +69,21 @@ fn a_seed_that_fails_the_spec_check_is_refused_with_nothing_created() {
     fs::write(d.join("in/spec1.json"), serde_json::to_vec(&seed).unwrap()).unwrap();
     refused(&d, &d.join("in/spec1.json"), &[], "SA09 check failed");
 }
+
+/// --state-dump and --unseeded-log that name another output of the run, each other, or a file in
+/// a directory that does not exist: refused before the seed is read.
+#[test]
+fn an_output_path_used_twice_is_refused_with_nothing_created() {
+    let d = fresh("paths");
+    let out = d.join("out");
+    let p = |rel: &str| out.join(rel).to_string_lossy().into_owned();
+    let opt = |name: &str, rel: &str| vec![name.to_string(), p(rel)];
+    let seed = fixture("seed-9631888.json");
+    refused(&d, &seed, &opt("--state-dump", "sim-r.json"), "--state-dump and the final file are the same file");
+    refused(&d, &seed, &opt("--unseeded-log", "sim-r.upto-1.json.tmp"), "--unseeded-log and the upto-1 file's temporary name are the same file");
+    refused(&d, &seed, &opt("--state-dump", "../out/./sim-r.upto-2.json"), "--state-dump and the upto-2 file are the same file");
+    refused(&d, &seed, &opt("--state-dump", "sim-r.log"), "--state-dump and the log are the same file");
+    let both = [opt("--state-dump", "s.txt"), opt("--unseeded-log", "s.txt")].concat();
+    refused(&d, &seed, &both, "--unseeded-log and --state-dump are the same file");
+    refused(&d, &seed, &opt("--state-dump", "no-such-dir/s.txt"), "its directory does not exist");
+}
