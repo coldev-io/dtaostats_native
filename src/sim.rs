@@ -474,6 +474,36 @@ pub fn root_recycle_found(evs: &[Ev], n: u16, r: u64) -> bool {
     })
 }
 
+/// Subnet n's drain-phase writes of the server and root pendings and the three alpha counters,
+/// in the order the runtime made them (for check messages).
+fn drain_trail(evs: &[Ev], n: u16) -> String {
+    let names = ["validator_pending", "server_pending", "root_pending", "SubnetAlphaOut", "AlphaRecycled", "TotalAlphaIssuance"];
+    let w: Vec<String> = evs
+        .iter()
+        .skip_while(|e| **e != Ev::PhaseMark)
+        .filter_map(|e| match e {
+            Ev::Write { item, netuid, old, new, .. } if *netuid == n && *item >= SERVER => {
+                names.get(usize::from(*item)).map(|name| format!("{name} {old}->{new}"))
+            }
+            _ => None,
+        })
+        .collect();
+    if w.is_empty() { "none".into() } else { w.join(", ") }
+}
+
+/// The parts of subnet n's issuance gap now (for check messages).
+fn issuance_parts(n: u16) -> String {
+    let nn = NetUid::from(n);
+    let total = alpha_u64(pallet_alpha_assets::TotalAlphaIssuance::<Runtime>::get(nn));
+    let a_in = alpha_u64(pallet_subtensor::SubnetAlphaIn::<Runtime>::get(nn));
+    let a_out = alpha_u64(pallet_subtensor::SubnetAlphaOut::<Runtime>::get(nn));
+    let all = alpha_u64(SubtensorModule::get_alpha_issuance(nn));
+    format!(
+        "TotalAlphaIssuance {total} SubnetAlphaIn {a_in} SubnetAlphaOut {a_out} reservoir {}",
+        i128::from(all) - i128::from(a_in) - i128::from(a_out)
+    )
+}
+
 fn alpha_u64(a: AlphaBalance) -> u64 {
     use subtensor_runtime_common::Token;
     a.to_u64()
@@ -988,7 +1018,9 @@ impl Run<'_> {
                     let rec = get(AlphaRecycled::<Runtime>::get, d);
                     if !root_recycle_found(evs, d, r_d) || rec < r_d {
                         self.chk.error(format!(
-                            "block {t} netuid {d}: the root recycle of {r_d} rao at the drain is not in the block's record as one exact, unsaturated recycle"
+                            "block {t} netuid {d}: the root recycle of {r_d} rao at the drain is not in the block's record as one exact, unsaturated recycle (root pending at the start {}; AlphaRecycled now {rec}; drain-phase writes: {})",
+                            self.p.open_root.get(&d).copied().unwrap_or(0),
+                            drain_trail(evs, d)
                         ));
                     } else {
                         let out = get(SubnetAlphaOut::<Runtime>::get, d);
@@ -1007,7 +1039,8 @@ impl Run<'_> {
                 self.corr.undo += 1;
                 bc[1] += 1;
             }
-            self.at_drain(t, d, pre_rec, pre_iss, gap0, bc);
+            let trail = drain_trail(evs, d);
+            self.at_drain(t, d, pre_rec, pre_iss, gap0, bc, &trail);
         }
     }
 }
@@ -1015,7 +1048,8 @@ impl Run<'_> {
 impl Run<'_> {
     /// At the drain of subnet d, after the undo: miner burned held, miner burn split, root held,
     /// then the checks of the alpha counters.
-    fn at_drain(&mut self, t: u32, d: u16, pre_rec: u64, pre_iss: u64, gap0: &BTreeMap<u16, i128>, bc: &mut [u64; 6]) {
+    #[allow(clippy::too_many_arguments)]
+    fn at_drain(&mut self, t: u32, d: u16, pre_rec: u64, pre_iss: u64, gap0: &BTreeMap<u16, i128>, bc: &mut [u64; 6], trail: &str) {
         use pallet_alpha_assets::{AlphaBurned, AlphaRecycled, TotalAlphaIssuance};
         use pallet_subtensor::SubnetAlphaOut;
         let get = |f: fn(NetUid) -> AlphaBalance, n: u16| alpha_u64(f(NetUid::from(n)));
@@ -1093,12 +1127,16 @@ impl Run<'_> {
         let (rec_now, iss_now) = (get(AlphaRecycled::<Runtime>::get, d), get(TotalAlphaIssuance::<Runtime>::get, d));
         if u128::from(rec_now) != u128::from(pre_rec) + u128::from(xr) || u128::from(iss_now) + u128::from(xr) != u128::from(pre_iss) {
             self.chk.error(format!(
-                "block {t} netuid {d}: after the drain AlphaRecycled {rec_now} (before the drain {pre_rec}) and TotalAlphaIssuance {iss_now} (before {pre_iss}), withheld share recycled {xr}"
+                "block {t} netuid {d}: after the drain AlphaRecycled {rec_now} (before the drain {pre_rec}) and TotalAlphaIssuance {iss_now} (before {pre_iss}), withheld share recycled {xr}; drain-phase writes: {trail}"
             ));
         }
         let g = issuance_gap(d);
         if gap0.get(&d) != Some(&g) {
-            self.chk.error(format!("block {t} netuid {d}: the issuance gap moved from {:?} to {g} over the drain block", gap0.get(&d)));
+            self.chk.error(format!(
+                "block {t} netuid {d}: the issuance gap moved from {:?} to {g} over the drain block ({}; drain-phase writes: {trail})",
+                gap0.get(&d),
+                issuance_parts(d)
+            ));
         }
     }
 
