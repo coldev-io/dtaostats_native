@@ -20,11 +20,23 @@
 //! `roundtrip <seed.json> <p3.json> <outdir>`: parse each decoded value at B back into its
 //! chain type, SCALE-encode it, and compare with the seed's raw bytes.
 //!
-//! `run --seed <seed.json> --blocks K --commit-every N [--out <dir>] [--label <x>]` (timing): the
-//! same seed load (empty storage + raw kv + the Aura write), then K pure chain steps
-//! (System::initialize with an Aura slot digest, SubtensorModule::on_initialize, on_idle with the
-//! remaining weight, System::finalize for the next parent hash), committing the overlay every N
-//! blocks. One timing CSV row per block (write-once). Runtime log at Warn, no stderr echo.
+//! `run --seed <seed.json> --blocks K --commit-every N [--out <dir>] [--label <x>]
+//! [--store trie|flat] [--root on|off] [--drain-log <file>]` (many blocks): the same seed load
+//! (raw kv + the Aura write), then K pure chain steps (System::initialize with an Aura slot
+//! digest, SubtensorModule::on_initialize, on_idle with the remaining weight, then the end of the
+//! block). One timing CSV row per block (write-once). Runtime log at Warn, no stderr echo.
+//!   --store trie: TestExternalities::new(seed storage), the overlay committed every N blocks.
+//!   --store flat: an EMPTY TestExternalities (its backend holds only `:code`), every seed kv set
+//!                 into the OVERLAY, never committed, so no read walks a trie.
+//!   --root on:    System::finalize (storage root; the header hash is the next parent).
+//!   --root off:   finalize_no_root (only what the next initialize does not reset) and a synthetic
+//!                 parent blake2_256(b"coldev-sim" ++ block_number_u32_le).
+//! The default is mode c, flat + off (adopted after a 3,600-block equality run against the trie
+//! path); `--store trie --root on` is the earlier path. After the last block, ALL top-level
+//! storage (key -> value, via next_key) goes to s4-state-<label>.txt, with its sha12 and the
+//! golden-13 sha12. `--drain-log <file>` (write-once) turns on the drain observer (drain.rs): one
+//! CSV row per drain of PendingValidatorEmission (block, netuid, drained_rao), checked per block;
+//! a failed check exits 3 after the outputs are written. Without it, the step is not wrapped.
 //!
 //! `rawkeys <seed.json> <keys.txt> <outdir> <label>`: the step mode's seed and B+1 step (no
 //! on_idle), then the raw value of each key in keys.txt, frozen as <outdir>/rawkeys-<label>.json.
@@ -32,7 +44,11 @@
 //! The decls files are read from the seed's directory (decls-counters.txt, decls.txt); step's
 //! optional fourth argument names the counter decls instead.
 
+mod drain;
 mod items;
+// The alpha_yield_pct read-out: its functions are used by its tests and by the forecast.
+#[allow(dead_code)]
+mod simyield;
 
 use codec::{Compact, Decode, Encode};
 use frame_support::{dispatch::DispatchClass, traits::Hooks, weights::Weight};
@@ -44,9 +60,10 @@ use sp_consensus_aura::{AURA_ENGINE_ID, Slot, sr25519::AuthorityId as AuraId};
 use sp_core::{H256, sr25519, storage::Storage};
 use sp_io::{
     TestExternalities,
-    hashing::{blake2_128, sha2_256, twox_128, twox_64},
+    hashing::{blake2_128, blake2_256, sha2_256, twox_128, twox_64},
 };
 use sp_runtime::{AccountId32, Digest, DigestItem};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -274,6 +291,24 @@ struct SeedStats {
 
 /// Step 1: empty storage + every non-null seed kv as raw bytes + harness write (a).
 fn build_ext(seed: &Seed) -> (TestExternalities, SeedStats) {
+    let (storage, stats) = seed_storage(seed);
+    (TestExternalities::new(storage), stats)
+}
+
+/// The flat store: an EMPTY TestExternalities (its constructor puts `:code` = [] in the backend,
+/// as for the trie store) and every seed kv (plus the harness write) set into the OVERLAY.
+fn build_flat(storage: &Storage) -> TestExternalities {
+    let mut ext = TestExternalities::new(Storage::default());
+    ext.execute_with(|| {
+        for (k, v) in storage.top.iter() {
+            sp_io::storage::set(k, v);
+        }
+    });
+    ext
+}
+
+/// The seed storage map that build_ext hands to TestExternalities::new (checks and prints included).
+fn seed_storage(seed: &Seed) -> (Storage, SeedStats) {
     let mut storage = Storage::default();
     let (mut present, mut absent) = (0usize, 0usize);
     for (k, v) in &seed.kv {
@@ -325,7 +360,7 @@ fn build_ext(seed: &Seed) -> (TestExternalities, SeedStats) {
     println!(
         "CONSTRUCTOR_SIDE_EFFECT :code = 0 bytes (sp-state-machine testing.rs:97 TestExternalities::new); in_seed={code_in_seed}; not read by the step"
     );
-    (TestExternalities::new(storage), SeedStats { present, absent, lru_spec, lru_name, runtime_spec })
+    (storage, SeedStats { present, absent, lru_spec, lru_name, runtime_spec })
 }
 
 /// One counter key: item name, netuid (None for a VALUE), raw storage key.
@@ -1035,7 +1070,83 @@ fn cmd_roundtrip(seed_path: &str, p3_path: &str, outdir: &str) {
     });
 }
 
-// ---- mode: run (timing) --------------------------------------------------------------------
+// ---- mode: run: mode c's end of block, the state dump ----------------------------------------
+
+/// Mode c (--root off): what frame-system `finalize` (polkadot-sdk cacb431,
+/// substrate/frame/system/src/lib.rs:1985-2027) does that the next block's `initialize`
+/// (lib.rs:1913-1927) does NOT reset. Not replicated: resource_usage_report (1986, debug log
+/// only), ExecutionPhase::kill (1987; initialize puts it, 1915), INTRABLOCK_ENTROPY kill (1989;
+/// initialize puts it, 1918), InherentsApplied::kill (1990; initialize kills it, 1923),
+/// extrinsics root (2006-2010, header only), storage root (2023), header (2026).
+fn finalize_no_root() {
+    // lib.rs:1988
+    frame_system::AllExtrinsicsLen::<Runtime>::kill();
+    // lib.rs:2006-2007: ExtrinsicCount::take, ExtrinsicData::take(i) (both pub(super): raw keys,
+    // same get-then-kill-if-present as StorageValue/StorageMap::take).
+    let n: u32 = frame_support::storage::unhashed::take::<u32>(&prefix("System", "ExtrinsicCount")).unwrap_or_default();
+    for i in 0..n {
+        let k = [prefix("System", "ExtrinsicData"), hashed("Twox64Concat", &i.encode())].concat();
+        let _ = frame_support::storage::unhashed::take::<Vec<u8>>(&k);
+    }
+    // lib.rs:2013-2020: move the block hash pruning window by one block.
+    let number: u32 = System::block_number();
+    let count: u32 = <<Runtime as frame_system::Config>::BlockHashCount as frame_support::traits::Get<u32>>::get();
+    let to_remove = number.saturating_sub(count).saturating_sub(1);
+    if to_remove != 0 {
+        frame_system::BlockHash::<Runtime>::remove(to_remove);
+    }
+}
+
+/// Mode c parent for block t+1: blake2_256(b"coldev-sim" ++ t as u32 little-endian).
+fn synthetic_parent(t: u32) -> H256 {
+    let mut b = b"coldev-sim".to_vec();
+    b.extend_from_slice(&t.to_le_bytes());
+    H256::from(blake2_256(&b))
+}
+
+/// ALL top-level storage (next_key from the empty key), one "<hexkey> <hexvalue>" line per key in
+/// key order. golden13 = the "<hexkey>=<hexvalue>" lines of the keys under the 13 prefixes.
+fn dump_state(ext: &mut TestExternalities, path: &Path) {
+    let gp: Vec<Vec<u8>> = GOLDEN13
+        .iter()
+        .map(|n| {
+            let (p, i) = n.split_once('.').expect("Pallet.Item");
+            prefix(p, i)
+        })
+        .collect();
+    let (text, golden, nkeys) = ext.execute_with(|| {
+        let (mut text, mut golden, mut nkeys) = (String::new(), String::new(), 0usize);
+        let mut k: Vec<u8> = Vec::new();
+        while let Some(nk) = sp_io::storage::next_key(&k) {
+            let v = sp_io::storage::get(&nk).map(|b| b.to_vec()).expect("value for an iterated key");
+            let (kh, vh) = (hex::encode(&nk), hex::encode(&v));
+            let _ = writeln!(text, "{kh} {vh}");
+            if gp.iter().any(|p| nk.starts_with(p)) {
+                let _ = writeln!(golden, "{kh}={vh}");
+            }
+            nkeys += 1;
+            k = nk;
+        }
+        (text, golden, nkeys)
+    });
+    write_new(path, text.as_bytes());
+    println!(
+        "STATE file={} keys={nkeys} bytes={} sha12={} golden13_keys={} golden13_sha12={}",
+        path.display(),
+        text.len(),
+        sha12(text.as_bytes()),
+        golden.lines().count(),
+        sha12(golden.as_bytes())
+    );
+}
+
+// ---- mode: run -------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Store {
+    Trie,
+    Flat,
+}
 
 struct RunArgs {
     seed: String,
@@ -1043,10 +1154,23 @@ struct RunArgs {
     commit_every: u32,
     out: String,
     label: String,
+    store: Store,
+    root: bool,
+    drain_log: Option<String>,
 }
 
 fn parse_run(a: &[String]) -> RunArgs {
-    let mut r = RunArgs { seed: String::new(), blocks: 0, commit_every: 0, out: ".".into(), label: "run".into() };
+    // The default is mode c: flat store, root off.
+    let mut r = RunArgs {
+        seed: String::new(),
+        blocks: 0,
+        commit_every: 0,
+        out: ".".into(),
+        label: "run".into(),
+        store: Store::Flat,
+        root: false,
+        drain_log: None,
+    };
     let mut i = 0;
     while i < a.len() {
         let v = a.get(i + 1).cloned().unwrap_or_else(|| panic!("{} needs a value", a[i]));
@@ -1056,6 +1180,21 @@ fn parse_run(a: &[String]) -> RunArgs {
             "--commit-every" => r.commit_every = v.parse().expect("--commit-every"),
             "--out" => r.out = v,
             "--label" => r.label = v,
+            "--store" => {
+                r.store = match v.as_str() {
+                    "trie" => Store::Trie,
+                    "flat" => Store::Flat,
+                    other => panic!("--store takes trie|flat, not {other}"),
+                }
+            }
+            "--root" => {
+                r.root = match v.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    other => panic!("--root takes on|off, not {other}"),
+                }
+            }
+            "--drain-log" => r.drain_log = Some(v),
             other => panic!("unknown run arg {other}"),
         }
         i += 2;
@@ -1097,11 +1236,19 @@ fn event_name(debug: &str) -> String {
 
 /// One pure chain step at block t (inside execute_with). Returns
 /// ([us_sys_init, us_on_initialize, us_on_idle, us_finalize], on_initialize weight, observations).
+/// root=false (mode c): finalize_no_root + synthetic parent instead of System::finalize.
+/// trace: the drain observer's record (Some only under --drain-log); each block's record is
+/// checked here, untimed, and added to `dtot`. `first`: echo this block's drain trails.
+#[allow(clippy::too_many_arguments)]
 fn step_one(
     t: u32,
     parent: &mut H256,
     netuids: &[NetUid],
     kinds: &mut BTreeMap<(u8, u8), (String, u64)>,
+    root: bool,
+    trace: Option<&RefCell<drain::Trace>>,
+    dtot: &mut drain::RunTotals,
+    first: bool,
 ) -> ([u64; 4], Weight, Obs) {
     let digest = Digest { logs: vec![DigestItem::PreRuntime(AURA_ENGINE_ID, Slot::from(u64::from(t)).encode())] };
     let limits = BlockWeights::get();
@@ -1122,8 +1269,30 @@ fn step_one(
     // Untimed: epochs that ran (LastMechansimStepBlock == t, run_coinbase.rs:574) and events.
     let mut o = Obs::default();
     let tb = u64::from(t);
-    o.epochs_run =
-        netuids.iter().filter(|n| pallet_subtensor::LastMechansimStepBlock::<Runtime>::get(**n) == tb).count() as u32;
+    let stepped: Vec<u16> = netuids
+        .iter()
+        .filter(|n| pallet_subtensor::LastMechansimStepBlock::<Runtime>::get(**n) == tb)
+        .map(|n| u16::from(*n))
+        .collect();
+    o.epochs_run = stepped.len() as u32;
+    if let Some(tr) = trace {
+        let (evs, open) = tr.borrow_mut().take();
+        let mut res = drain::analyze_block(t, &evs, &stepped);
+        if open != 0 {
+            res.errors.push(format!("block {t}: {open} storage transaction(s) open after on_idle"));
+        }
+        if !res.no_accrual.is_empty() {
+            // A drain with no accrual write must be a subnet outside the emit set (rc:394 runs over
+            // subnets_to_emit_to only). The set is read after the step (read-only).
+            let emit = emit_set();
+            for n in &res.no_accrual {
+                if emit.contains(n) {
+                    res.errors.push(format!("block {t} netuid {n}: drain without an accrual write, yet in the emit set"));
+                }
+            }
+        }
+        dtot.add(res, first);
+    }
     for rec in System::events() {
         o.events += 1;
         let enc = rec.event.encode();
@@ -1148,9 +1317,21 @@ fn step_one(
     }
 
     let c4 = Instant::now();
-    let header = System::finalize();
-    *parent = header.hash();
+    if root {
+        let header = System::finalize();
+        *parent = header.hash();
+    } else {
+        finalize_no_root();
+        *parent = synthetic_parent(t);
+    }
     let c5 = Instant::now();
+    if let Some(tr) = trace {
+        // Nothing after on_idle (the observations, the end of the block) may touch the watched keys.
+        let (evs, open) = tr.borrow_mut().take();
+        if !evs.is_empty() || open != 0 {
+            dtot.error(format!("block {t}: {} watched event(s), {open} open transaction(s) after on_idle", evs.len()));
+        }
+    }
     let us = |a: Instant, b: Instant| b.duration_since(a).as_micros() as u64;
     ([us(c0, c1), us(c1, c2), us(c2, c3), us(c4, c5)], init, o)
 }
@@ -1160,22 +1341,54 @@ fn cmd_run(args: &[String]) {
     let t_all = Instant::now();
     let outd = Path::new(&r.out);
     let label = &r.label;
-    refuse_existing(&[outd.join(format!("s4-runtime-{label}.log")), outd.join(format!("s4-blocks-{label}.csv"))]);
+    let state_path = outd.join(format!("s4-state-{label}.txt"));
+    let mut outputs =
+        vec![outd.join(format!("s4-runtime-{label}.log")), outd.join(format!("s4-blocks-{label}.csv")), state_path.clone()];
+    outputs.extend(r.drain_log.iter().map(PathBuf::from));
+    refuse_existing(&outputs);
     start_log(&outd.join(format!("s4-runtime-{label}.log")), log::LevelFilter::Warn, false);
     let seed = load_seed(&r.seed);
-    let (mut ext, _stats) = build_ext(&seed);
-    let setup_s = t_all.elapsed().as_secs_f64();
+    let (storage, _stats) = seed_storage(&seed);
+    let load_s = t_all.elapsed().as_secs_f64();
+    println!(
+        "MODE label={label} store={} root={} commit={} drain_log={}",
+        if r.store == Store::Trie { "trie" } else { "flat" },
+        if r.root { "on (System::finalize)" } else { "off (finalize_no_root + synthetic parent)" },
+        if r.store == Store::Trie { format!("every {} blocks", r.commit_every) } else { "never".to_string() },
+        r.drain_log.as_deref().unwrap_or("off")
+    );
+    let t_build = Instant::now();
+    let mut ext = match r.store {
+        Store::Trie => TestExternalities::new(storage),
+        Store::Flat => build_flat(&storage),
+    };
+    let setup_s = load_s + t_build.elapsed().as_secs_f64();
     let b0 = u32::try_from(seed.block).expect("u32 block");
     let mut parent = H256::from_slice(&unhex(&seed.hash));
     let netuids: Vec<NetUid> = seed.netuids.iter().map(|n| NetUid::from(*n)).collect();
     println!(
-        "RUN start first_block={} blocks={} commit_every={} netuids={} setup_s={setup_s:.3} vm_hwm_kb={}",
+        "RUN start first_block={} blocks={} commit_every={} netuids={} setup_s={setup_s:.3} (seed load {load_s:.3} + ext build) vm_hwm_kb={}",
         b0 + 1,
         r.blocks,
         r.commit_every,
         netuids.len(),
         vm_hwm_kb()
     );
+
+    // The drain observer (only under --drain-log): the two watched prefixes, checked against the
+    // runtime's typed keys, and the write-once drain log.
+    let pve = prefix("SubtensorModule", "PendingValidatorEmission");
+    let bsls = prefix("SubtensorModule", "BlocksSinceLastStep");
+    let n1 = NetUid::from(1u16);
+    assert_eq!([pve.clone(), 1u16.to_le_bytes().to_vec()].concat(), pallet_subtensor::PendingValidatorEmission::<Runtime>::hashed_key_for(n1));
+    assert_eq!([bsls.clone(), 1u16.to_le_bytes().to_vec()].concat(), pallet_subtensor::BlocksSinceLastStep::<Runtime>::hashed_key_for(n1));
+    let trace = RefCell::new(drain::Trace::new(pve, bsls));
+    let mut dtot = drain::RunTotals::default();
+    let mut dlog = r.drain_log.as_ref().map(|p| {
+        let mut f = std::io::BufWriter::new(open_new(Path::new(p)));
+        writeln!(f, "{}", drain::CSV_HEADER).expect("drain log header");
+        f
+    });
 
     let csv_path = outd.join(format!("s4-blocks-{label}.csv"));
     let mut csv = std::io::BufWriter::new(
@@ -1195,17 +1408,36 @@ fn cmd_run(args: &[String]) {
     while done < r.blocks && !stopped {
         let n = r.commit_every.min(r.blocks - done);
         let mut rows: Vec<(u32, [u64; 4], Weight, Obs, u64)> = Vec::with_capacity(n as usize);
-        ext.execute_with(|| {
+        let tr = dlog.as_ref().map(|_| &trace);
+        let chunk = || {
             for i in 0..n {
                 let t = b0 + done + i + 1;
-                let (us, init, o) = step_one(t, &mut parent, &netuids, &mut kinds);
+                let (us, init, o) = step_one(t, &mut parent, &netuids, &mut kinds, r.root, tr, &mut dtot, t == b0 + 1);
                 rows.push((t, us, init, o, t_loop.elapsed().as_micros() as u64));
             }
-        });
+        };
+        if tr.is_some() {
+            let mut e = ext.ext();
+            let mut de = drain::DrainExt { inner: &mut e, tr: &trace };
+            sp_externalities::set_and_run_with_externalities(&mut de, chunk);
+        } else {
+            ext.execute_with(chunk);
+        }
         let c = Instant::now();
-        ext.commit_all().expect("overlay commits");
+        if r.store == Store::Trie {
+            ext.commit_all().expect("overlay commits");
+        }
         let us_commit = c.elapsed().as_micros() as u64;
         let cum_after_commit = t_loop.elapsed().as_micros() as u64;
+        if let Some(f) = dlog.as_mut() {
+            for d in dtot.rows.drain(..) {
+                writeln!(f, "{}", drain::csv_row(&d)).expect("drain log row");
+            }
+            f.flush().expect("drain log flush");
+            for l in dtot.trails.drain(..) {
+                println!("DRAIN_TRAIL {l}");
+            }
+        }
         let last = rows.len() - 1;
         for (j, (t, us, init, o, cum)) in rows.iter().enumerate() {
             let (uc, cu) = if j == last { (us_commit, cum_after_commit) } else { (0, *cum) };
@@ -1285,6 +1517,41 @@ fn cmd_run(args: &[String]) {
     if stopped {
         println!("RESULT STOP");
     }
+    let drain_ok = dtot.n_errors == 0;
+    if let (Some(f), Some(p)) = (dlog.as_mut(), r.drain_log.as_ref()) {
+        f.flush().expect("drain log flush");
+        f.get_ref().sync_all().expect("drain log sync");
+        let rolled_back = trace.borrow().rolled_back;
+        println!(
+            "DRAIN_SUMMARY drains={} netuids={} drain_blocks={} drained_rao_total={} accrual_writes={} zero_accrual_writes={} drains_without_accrual={} netuids_without_accrual={:?} rolled_back_events={rolled_back} file={p} sha12={}",
+            dtot.drains,
+            dtot.netuids.len(),
+            dtot.drain_blocks,
+            dtot.drained_rao,
+            dtot.accruals,
+            dtot.zero_accruals,
+            dtot.no_accrual,
+            dtot.no_accrual_netuids,
+            fs::read(p).map(|b| sha12(&b)).unwrap_or_else(|_| "na".into())
+        );
+        for l in &dtot.errors {
+            println!("DRAIN_ERROR {l}");
+        }
+        println!(
+            "DRAIN_CHECK {} errors={} (per block: accrual phase new >= old; drain phase = zero writes; trail [x -> x+acc] then [x+acc -> 0], drained = the accrual's new value; drains == LastMechansimStepBlock == t, one to one)",
+            if drain_ok { "PASS" } else { "FAIL" },
+            dtot.n_errors
+        );
+    }
+
+    // The full end state.
+    let t_dump = Instant::now();
+    dump_state(&mut ext, &state_path);
+    println!("DUMP secs={:.3} vm_hwm_kb={} wall_s={:.3}", t_dump.elapsed().as_secs_f64(), vm_hwm_kb(), t_all.elapsed().as_secs_f64());
+    if !drain_ok {
+        log::logger().flush();
+        std::process::exit(3);
+    }
 }
 
 // ---- mode: rawkeys -------------------------------------------------------------------------
@@ -1352,7 +1619,7 @@ fn main() {
         Some("rawkeys") if a.len() == 6 => cmd_rawkeys(&a[2], &a[3], &a[4], &a[5]),
         _ => {
             eprintln!(
-                "usage: step <seed.json> <label> <outdir> | dump <seed.json> <label> <outdir> <candidate.json> | roundtrip <seed.json> <p3.json> <outdir> | run --seed <seed.json> --blocks K --commit-every N [--out <dir>] [--label <x>] | rawkeys <seed.json> <keys.txt> <outdir> <label>"
+                "usage: step <seed.json> <label> <outdir> | dump <seed.json> <label> <outdir> <candidate.json> | roundtrip <seed.json> <p3.json> <outdir> | run --seed <seed.json> --blocks K --commit-every N [--out <dir>] [--label <x>] [--store trie|flat] [--root on|off] [--drain-log <file>] | rawkeys <seed.json> <keys.txt> <outdir> <label>"
             );
             std::process::exit(2);
         }

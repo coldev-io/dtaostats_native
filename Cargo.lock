@@ -1672,6 +1672,7 @@ dependencies = [
  "serde_json",
  "sp-consensus-aura",
  "sp-core",
+ "sp-externalities",
  "sp-io",
  "sp-runtime",
  "substrate-fixed",
