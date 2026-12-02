@@ -381,6 +381,12 @@ async fn stay_stale(rpc: &str, out: &std::path::Path, mut spec: u64) {
     }
 }
 
+/// The uid this process runs as ("?" where /proc is missing).
+fn current_uid() -> String {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").map_or("?".into(), |m| m.uid().to_string())
+}
+
 /// Compute the metrics on the current state and write the output files.
 fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, output: &report::Output) {
     let t = Instant::now();
@@ -397,6 +403,12 @@ fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, output: 
     drop(slot);
     match output.write(&doc) {
         Ok(()) => log::info!("#{}: metrics in {:.0?}", snapshot.block, t.elapsed()),
+        Err(e) if e.contains("Permission denied") => log::error!(
+            "#{}: {e}: the output directory must be writable for uid {} (docker compose: run with \
+             DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g), see README)",
+            snapshot.block,
+            current_uid()
+        ),
         Err(e) => log::error!("#{}: {e}", snapshot.block),
     }
 }

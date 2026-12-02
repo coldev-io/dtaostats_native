@@ -100,7 +100,8 @@ enum Cmd {
         forecast_jobs: usize,
         /// Also keep one `<block>.json` per block in this directory.
         #[arg(long, env = "DTAOSTATS_ARCHIVE_DIR")]
-        archive_dir: Option<PathBuf>,
+        // (A string: compose passes an empty value for "off", which a path refuses.)
+        archive_dir: Option<String>,
         /// Blocks the archive keeps (0 = all; 7200 = one day, ~1 GB with the core keys).
         #[arg(long, env = "DTAOSTATS_ARCHIVE_KEEP", default_value_t = 7200)]
         archive_keep: u64,
@@ -255,7 +256,7 @@ async fn run(cmd: Cmd) -> Result<(), String> {
                 labels.join(", "),
                 schedule.jobs
             );
-            let archive = archive_dir.filter(|d| !d.as_os_str().is_empty()); // empty env: off
+            let archive = archive_dir.filter(|d| !d.is_empty()).map(PathBuf::from);
             let output = report::Output { dir: out, json_extras, archive, keep: archive_keep };
             follow::serve(state, output, horizons, schedule).await?
         }

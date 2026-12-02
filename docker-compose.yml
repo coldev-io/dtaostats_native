@@ -42,6 +42,8 @@ services:
     # No depends_on: with NODE_URL set, `up -d dtaostats` leaves the bundled node out.
     # Until a node answers, serve retries with backoff.
     command: ["serve"]
+    # The output files belong to this user: DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g).
+    user: "${DTAOSTATS_UID:-1000}:${DTAOSTATS_GID:-1000}"
     # network_mode: host     # then NODE_URL=ws://127.0.0.1:9944 and delete extra_hosts (docker refuses both)
     extra_hosts:
       - "host.docker.internal:host-gateway"   # NODE_URL=ws://host.docker.internal:9944 for a node on this machine
@@ -59,6 +61,10 @@ services:
     volumes:
       - ${DTAOSTATS_OUT_DIR:-./out}:/out
       - cache:/cache
+    # Measured with 4 forecast runs in flight (DESIGN.md, Resources): RSS_PLACEHOLDER
+    # 0 cores = no limit; with a limit, DTAOSTATS_FORECAST_JOBS=0 fits the runs to it.
+    cpus: ${DTAOSTATS_CPUS:-0}
+    mem_limit: ${DTAOSTATS_MEM_LIMIT:-12g}
     healthcheck:
       # unhealthy when the output's block is > 50 blocks (10 min) old, or when the output
       # is marked stale (the chain runs a runtime this build does not embed)
