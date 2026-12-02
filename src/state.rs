@@ -195,6 +195,39 @@ fn list_keys(rpc: &mut Rpc, prefixes: &BTreeSet<Key>, at: &str) -> Result<(Vec<K
     Ok((keys, covered))
 }
 
+thread_local! {
+    static PROBING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` as a discovery probe: runtime code runs on incomplete state on
+/// purpose, so what it logs meanwhile (on this thread) is not news.
+pub fn probing<R>(f: impl FnOnce() -> R) -> R {
+    PROBING.with(|p| p.set(true));
+    let result = f();
+    PROBING.with(|p| p.set(false));
+    result
+}
+
+/// The logger: drops the runtime's log lines while this thread is probing.
+pub struct QuietProbes<L>(pub L);
+
+impl<L: log::Log> log::Log for QuietProbes<L> {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record) {
+        let ours = record.target().starts_with(env!("CARGO_CRATE_NAME"));
+        if ours || !PROBING.with(|p| p.get()) {
+            self.0.log(record);
+        }
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
 /// Load the plan at `hash`, then let `probe` run the simulation code and
 /// fetch whatever it was missing, until nothing is (at most `rounds` times).
 /// The plan is saved to `plan_path` after every round.
@@ -210,7 +243,7 @@ pub fn discover(
     let mut snap = Snapshot::empty(block, hash.to_string());
     snap.load(rpc, &plan.keys, &plan.prefixes)?;
     for round in 1..=rounds {
-        let gaps = probe(&snap);
+        let gaps = probing(|| probe(&snap));
         if gaps.is_empty() {
             log::info!("state complete after {round} probe(s): {} keys", snap.keys_loaded);
             return Ok(snap);

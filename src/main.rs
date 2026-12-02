@@ -54,6 +54,7 @@ struct Args {
     /// seconds) and keep projecting from the newest one.
     #[arg(long = "loop", env = "DTAOSTATS_LOOP")]
     run_loop: bool,
+    /// Minimum seconds between two state updates.
     #[arg(long, env = "DTAOSTATS_INTERVAL", default_value_t = 60)]
     interval: u64,
     /// Share of root dividends sold in the sell-pressure scenario.
@@ -302,7 +303,11 @@ fn main() -> Result<()> {
     // subscriber each one is forwarded to `log`. A subscriber that wants
     // nothing switches them off (a measurable share of a run otherwise).
     let _ = tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default());
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(filter)).format_target(false).init();
+    let logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(filter))
+        .format_target(false)
+        .build();
+    log::set_max_level(logger.filter());
+    log::set_boxed_logger(Box::new(state::QuietProbes(logger))).expect("logger set once");
     let args = Args::parse();
     let mut rpc = Rpc::new(&args.node)?;
     let mut plan = Plan::load(&args.plan)?;

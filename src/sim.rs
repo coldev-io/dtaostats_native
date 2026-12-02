@@ -13,9 +13,10 @@ use std::time::Instant;
 use frame_support::storage::{StoragePrefixedMap, TransactionOutcome, with_transaction};
 use node_subtensor_runtime::Runtime;
 use pallet_subtensor::{
-    AlphaDividendsPerSubnet, AlphaV2, EmissionGateBar, EmissionIndex, LastEpochBlock, MaxEpochsPerBlock, MinerBurned,
-    PendingEpochAt, SubnetAlphaInEmission, SubnetAlphaOutEmission, SubnetExcessTao, SubnetMovingPrice, SubnetTAO,
-    SubnetTaoInEmission, TotalHotkeyAlphaLastEpoch,
+    AlphaDividendsPerSubnet, AlphaV2, EmissionGateBar, EmissionIndex, LastEpochBlock, MinerBurned,
+    PendingBasketDeposits, PendingOwnerCut, PendingRootAlphaDivs, PendingServerEmission, PendingValidatorEmission,
+    SubnetAlphaInEmission, SubnetAlphaOutEmission, SubnetExcessTao, SubnetMovingPrice, SubnetTAO, SubnetTaoInEmission,
+    TotalHotkeyAlphaLastEpoch,
 };
 use sp_runtime::{AccountId32, DispatchError};
 use subtensor_runtime_common::{AlphaBalance, NetUid, TaoBalance, Token};
@@ -306,10 +307,9 @@ impl Run {
     }
 }
 
-/// Exercise every code path the simulation can take within a few blocks:
-/// all subnets' epochs at once (normally spread over their tempos), the
-/// emission gate update, the sell-pressure swaps and the sampling reads.
-/// Used only to discover the state to load; its results are discarded.
+/// For discovery of the per-block state: the next block as the chain will
+/// run it, a block that updates the emission gate, the sell-pressure swaps
+/// and the sampling reads. Its results are discarded.
 pub fn probe(snap: &Snapshot) -> Gaps {
     let mut ext = externalities(snap);
     let gate_block = (snap.block / 360 + 1) * 360;
@@ -317,10 +317,6 @@ pub fn probe(snap: &Snapshot) -> Gaps {
         let nets = netuids();
         let growth = BTreeMap::new();
         let _ = sample(&growth);
-        MaxEpochsPerBlock::<Runtime>::put(u8::MAX);
-        for &n in &nets {
-            PendingEpochAt::<Runtime>::insert(n, snap.block + 1);
-        }
         for n in [snap.block + 1, gate_block] {
             System::set_block_number(n as u32);
             System::reset_events();
@@ -333,6 +329,40 @@ pub fn probe(snap: &Snapshot) -> Gaps {
                 let _ = epoch_growth(net);
             }
             let _ = sample(&growth);
+        }
+    });
+    ext.gaps
+}
+
+/// Discovery for long runs, on a throwaway copy: what blocks spread over a
+/// day touch, all at once. Every subnet's epoch and emission distribution
+/// (normally one tempo apart, and at most one Null epoch per block), then the
+/// root-dividend basket flush for every queued hotkey (one per block
+/// normally).
+pub fn horizon_probe(snap: &Snapshot) -> Gaps {
+    let mut ext = externalities(snap);
+    ext.execute_with(|| {
+        System::set_block_number((snap.block + 1) as u32);
+        let pots: BTreeMap<NetUid, _> = netuids()
+            .into_iter()
+            .map(|n| {
+                let pending = (
+                    PendingServerEmission::<Runtime>::get(n),
+                    PendingValidatorEmission::<Runtime>::get(n),
+                    PendingRootAlphaDivs::<Runtime>::get(n),
+                    PendingOwnerCut::<Runtime>::get(n),
+                );
+                (n, pending)
+            })
+            .collect();
+        Subtensor::distribute_emissions_to_subnets(&pots);
+        for &n in pots.keys() {
+            let _ = epoch_growth(n);
+        }
+        let mut queued: Vec<AccountId32> = PendingBasketDeposits::<Runtime>::iter_keys().map(|(h, _)| h).collect();
+        queued.dedup();
+        for _ in 0..=queued.len() {
+            Subtensor::flush_pending_basket_deposits_block();
         }
     });
     ext.gaps

@@ -18,8 +18,8 @@ use anyhow::Result;
 
 use crate::names;
 use crate::rpc::Rpc;
-use crate::sim::{BLOCKS_PER_DAY, Run, Scenario, SubnetSample};
-use crate::state::{Plan, Snapshot};
+use crate::sim::{self, BLOCKS_PER_DAY, Run, Scenario, SubnetSample};
+use crate::state::{self, Plan, Snapshot};
 
 /// Reported horizons, in blocks.
 pub const HORIZONS: [(&str, u64); 3] =
@@ -129,12 +129,12 @@ impl Shared {
     }
 }
 
-/// Load what long runs need on top of the snapshot, then run day one without
-/// the node: if it read anything that was not loaded, load all of it in one
-/// batch (and remember it) and start over. The probes cover what a few blocks
-/// touch; this covers what only shows up over time, such as the basket flush
-/// visiting one hotkey per block. Then the node is attached for whatever is
-/// still missing, so the run stays exact.
+/// Load what long runs need on top of the snapshot: the projection plan, then
+/// whatever `sim::horizon_probe` reads (every epoch and the whole basket
+/// queue at once). Then run day one without the node: if it still read
+/// anything that was not loaded, load all of it in one batch (and remember
+/// it) and start over. Then the node is attached for whatever is still
+/// missing, so the run stays exact.
 fn start_run(
     scenario: Scenario,
     latest: &Snapshot,
@@ -149,9 +149,26 @@ fn start_run(
             log::warn!("{name}: loading the projection plan failed ({err:#}); the node fills in");
         }
     }
+    for round in 1..=WARM_UP_RESTARTS {
+        let gaps = state::probing(|| sim::horizon_probe(&snap));
+        if gaps.is_empty() {
+            break;
+        }
+        log::info!(
+            "{name}: long runs need {} entries and {} prefixes more ({}); loading them (round {round})",
+            gaps.missing.len(),
+            gaps.iterated.len(),
+            names::summary(&names::tally(gaps.missing.iter().chain(&gaps.iterated)), 4)
+        );
+        shared.learn(&gaps);
+        if let Err(err) = snap.load(rpc, &gaps.missing, &gaps.iterated) {
+            log::warn!("{name}: loading failed ({err:#}); the node fills in");
+            break;
+        }
+    }
     for attempt in 0..=WARM_UP_RESTARTS {
         let mut run = Run::new(&snap, scenario);
-        let day = run.advance_to(BLOCKS_PER_DAY);
+        let day = state::probing(|| run.advance_to(BLOCKS_PER_DAY));
         if run.gaps().is_empty() || attempt == WARM_UP_RESTARTS {
             run.fetch_from(snap.source(rpc));
             return (run, day);
