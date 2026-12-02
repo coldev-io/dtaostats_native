@@ -1783,12 +1783,71 @@ class Simulation(unittest.TestCase):
         self.assertEqual(len(h.capture.lines("INFO", "flags=sim_updated")), 3)
         open(os.path.join(gates, "go-final"), "w").close()
         self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "finished"))
+        for name in os.listdir(gates):  # the next run waits at each horizon again
+            os.unlink(os.path.join(gates, name))
         h.at(5)
         meta = h.latest()["meta"]
         self.assertEqual(meta["native_horizons_reached"], hs)
         self.assertNotIn("native_run_checks_pending", meta)
         self.assertEqual(read_json(os.path.join(h.out, "sim", "latest.json"))["horizons_reached"], hs)
         self.assertEqual(proc.returncode, 0)
+        # the next run (started at block 5) writes its first checkpoint: the complete result stays
+        self.assertEqual(len(h.capture.lines("INFO", "flags=sim_started")), 2)
+        out2 = os.path.join(h.out, "sim", f"run-{B + 5}", "out")
+        open(os.path.join(gates, "go-7200"), "w").close()
+        self.assertTrue(wait_for(lambda: os.path.exists(os.path.join(out2, f"sim-b{B + 5}.upto-7200.json"))))
+        h.at(6)
+        doc = h.latest()
+        self.assertEqual((doc["meta"]["sim_block"], doc["meta"]["native_horizons_reached"]), (B, hs))
+        self.assertEqual(doc["sn1"]["sim"]["none"]["201600"]["alpha_yield_pct"], 1.5 + 201600 / 1e6)
+        self.assertEqual(len(h.capture.lines("INFO", "flags=sim_updated")), 3)
+
+    def test_an_unusable_final_file_withdraws_the_carried_checkpoint(self):
+        gates = tempfile.mkdtemp(prefix="sim-gate-")
+        self.addCleanup(shutil.rmtree, gates, True)
+        B = GOLDEN["golden2"]
+        set_env(self, FAKE_SIM_UPTO="1", FAKE_SIM_GATE=gates, FAKE_SIM_FINAL_BLOCK=str(B + 1))
+        h = self.harness()
+        h.at(0)
+        out = os.path.join(h.out, "sim", f"run-{B}", "out")
+        open(os.path.join(gates, "go-7200"), "w").close()
+        self.assertTrue(wait_for(lambda: os.path.exists(os.path.join(out, f"sim-b{B}.upto-7200.json"))))
+        h.at(1)
+        self.assertEqual(h.latest()["meta"]["native_horizons_reached"], [7200])
+        for name in ("go-50400", "go-201600", "go-final"):
+            open(os.path.join(gates, name), "w").close()
+        self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "failed"))  # exit 0, the final names block B + 1
+        warns = h.capture.lines("WARN", "exited 0 but its result is not used")
+        self.assertEqual(len(warns), 1)
+        self.assertIn(f"meta.sim_block is {B + 1}, not the run's block {B}", warns[0])
+        self.assertIn("its carried result is withdrawn", warns[0])
+        h.at(2)
+        cell = h.latest()["sn1"]["sim"]["none"]["7200"]
+        self.assertEqual(cell["reason"], simrunner.NOT_CHECKED.format(block=B, why="exit 0 with no usable final file"))
+        self.assertFalse(os.path.exists(os.path.join(h.out, "sim", "latest.json")))
+
+    def test_a_run_stopped_at_its_time_limit_withdraws_its_carried_checkpoint(self):
+        gates = tempfile.mkdtemp(prefix="sim-gate-")
+        self.addCleanup(shutil.rmtree, gates, True)
+        set_env(self, FAKE_SIM_UPTO="1", FAKE_SIM_GATE=gates)
+        h = self.harness(SIM_MAX_SECONDS="100")
+        now = [1000.0]
+        h.loop.sims.clock = lambda: now[0]
+        B = GOLDEN["golden2"]
+        h.at(0)
+        out = os.path.join(h.out, "sim", f"run-{B}", "out")
+        open(os.path.join(gates, "go-7200"), "w").close()
+        self.assertTrue(wait_for(lambda: os.path.exists(os.path.join(out, f"sim-b{B}.upto-7200.json"))))
+        h.at(1)
+        self.assertEqual(h.latest()["meta"]["native_horizons_reached"], [7200])
+        now[0] += 101.0
+        self.assertEqual(h.loop.sims.poll(), "failed")
+        warns = h.capture.lines("WARN", "was stopped after 101 s")
+        self.assertEqual(len(warns), 1)
+        self.assertIn("its carried result is withdrawn", warns[0])
+        h.at(2)
+        cell = h.latest()["sn1"]["sim"]["none"]["7200"]
+        self.assertEqual(cell["reason"], simrunner.NOT_CHECKED.format(block=B, why="stopped after 101 s"))
 
     def test_an_older_simulate_without_pending_checks_adds_no_key(self):
         gates = tempfile.mkdtemp(prefix="sim-gate-")

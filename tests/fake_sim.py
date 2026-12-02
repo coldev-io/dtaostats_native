@@ -14,6 +14,7 @@ Environment:
                     go-final): the two stderr lines, that exit code, and no final file
   FAKE_SIM_CHECKS   the checkpoints' meta.run_checks_pending, comma-separated (default
                     "drains_vs_epochs,bucket_conservation"); "" = no such key (an older simulate)
+  FAKE_SIM_FINAL_BLOCK  the final file's meta.sim_block in the checkpoint mode (default: the seed's block)
   FAKE_SIM_YIELD    the alpha_yield_pct value of every row (default 1.5)
   FAKE_SIM_CHILD    a file path: first start a child process (in this process group) that writes its
                     pid there and sleeps 600 s; FAKE_SIM_CHILD_IGNORE_TERM=1 makes it ignore SIGTERM
@@ -106,8 +107,9 @@ def write_checkpoints(out_dir, label, block, netuids, horizons, value):
         return fail(code)
     cells = {str(n): {"none": {str(x): {"alpha_yield_pct": value + x / 1e6, "price_drop_pct": 0.25}
                                for x in horizons}} for n in netuids}
+    final_block = int(os.environ.get("FAKE_SIM_FINAL_BLOCK", block))
     write_once(os.path.join(out_dir, f"sim-{label}.json"),
-               {"meta": {"complete": True, "sim_block": block, "horizons": horizons, "blocks_run": horizons[-1]},
+               {"meta": {"complete": True, "sim_block": final_block, "horizons": horizons, "blocks_run": horizons[-1]},
                 "subnets": cells})
     log("end")
     return 0
