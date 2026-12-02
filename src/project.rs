@@ -27,8 +27,6 @@ pub const HORIZONS: [(&str, u64); 3] =
 
 /// Rounds of the horizon probe before day one.
 const PROBE_ROUNDS: usize = 6;
-/// Times day one may start over (from a newer block) to learn more state.
-const DAY_ONE_RESTARTS: usize = 4;
 
 /// One subnet's projected change over a horizon.
 #[derive(Clone, Copy, Debug)]
@@ -175,51 +173,61 @@ fn prepare(latest: &Arc<Snapshot>, rpc: &mut Rpc, shared: &Shared) -> Option<Arc
 }
 
 /// Prepare a run from `latest` (see `prepare`) and run day one without the
-/// node. If day one still read anything that was not loaded, it is learned
-/// and `None` returned: the caller starts over from a newer snapshot (public
-/// nodes keep a block's state for less than an hour, less than a simulated
-/// day can take). Otherwise the node is attached for anything still missing
-/// and the run continues exactly. `last_try` keeps the run even with gaps.
+/// node. If that read anything not loaded, it is learned, loaded into the
+/// same snapshot and day one runs again, this time with the node attached
+/// from the start, so the run is exact. Public nodes keep a block's state for
+/// less than an hour: if it is already gone, `None` tells the caller to start
+/// over from a newer snapshot.
 fn start_run(
     scenario: Scenario,
     latest: &Arc<Snapshot>,
     rpc: &mut Rpc,
     shared: &Shared,
-    last_try: bool,
 ) -> Option<(Run, BTreeMap<u16, SubnetSample>)> {
     let name = scenario.name();
     let snap = prepare(latest, rpc, shared)?;
     let mut run = Run::new(&snap, scenario);
     let day = state::probing(|| run.advance_to(BLOCKS_PER_DAY));
-    if day.is_err() || (!run.gaps().is_empty() && !last_try) {
-        let gaps = run.take_gaps();
-        log::info!(
-            "{name}: day one read {} entries and {} prefixes that were not loaded ({}); learned, starting over from a newer block",
-            gaps.missing.len(),
-            gaps.iterated.len(),
-            names::summary(&names::tally(gaps.missing.iter().chain(&gaps.iterated)), 4)
-        );
-        shared.learn(&gaps);
+    if let (Ok(day), true) = (&day, run.gaps().is_empty()) {
+        let day = day.clone();
+        run.fetch_from(snap.source(rpc));
+        return Some((run, day));
+    }
+    let gaps = run.take_gaps();
+    log::info!(
+        "{name}: day one read {} entries and {} prefixes that were not loaded ({}); loading them, running it again",
+        gaps.missing.len(),
+        gaps.iterated.len(),
+        names::summary(&names::tally(gaps.missing.iter().chain(&gaps.iterated)), 4)
+    );
+    shared.learn(&gaps);
+    let mut more = (*snap).clone();
+    if let Err(err) = more.load(rpc, &gaps.missing, &gaps.iterated) {
+        log::info!("{name}: the node no longer has block {} ({err:#}); starting over from a newer block", snap.block);
         return None;
     }
-    run.fetch_from(snap.source(rpc));
-    Some((run, day.ok()?))
+    let mut run = Run::new(&more, scenario);
+    run.fetch_from(more.source(rpc));
+    match run.advance_to(BLOCKS_PER_DAY) {
+        Ok(day) => Some((run, day)),
+        Err(e) => {
+            log::error!("{name}: the runtime failed ({e}); starting over from a newer block");
+            None
+        }
+    }
 }
 
 /// A scenario worker: runs from the newest snapshot through every horizon,
 /// publishing each, and starts again. With `once`, stops after one run.
 pub fn work(scenario: Scenario, mut rpc: Rpc, shared: Arc<Shared>, events: Sender<()>, once: bool) {
     let mut last = 0;
-    let mut restarts = 0;
     loop {
         let snap = shared.snapshot_after(last);
         last = snap.block;
         log::info!("{}: projecting from block {}", scenario.name(), snap.block);
-        let Some((mut run, day)) = start_run(scenario, &snap, &mut rpc, &shared, restarts >= DAY_ONE_RESTARTS) else {
-            restarts += 1;
+        let Some((mut run, day)) = start_run(scenario, &snap, &mut rpc, &shared) else {
             continue;
         };
-        restarts = 0;
         let start = run.start().clone();
         for (name, blocks) in HORIZONS {
             let end = if blocks == BLOCKS_PER_DAY {

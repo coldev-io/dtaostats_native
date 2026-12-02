@@ -76,11 +76,13 @@ moving prices - is done here by the same Rust code, compiled natively.
      run. Before a run, `sim::horizon_probe` runs every epoch and flushes
      the whole basket queue at once on a throwaway copy, and loads what that
      reads. Day one then runs without the node; if it still read anything not
-     loaded, that is learned and the run starts over from a newer snapshot
-     (public nodes keep a block's state for less than an hour, while a
-     simulated day can take longer). After a clean first day the node is
-     attached: the few reads still missing are fetched on the spot, at the
-     snapshot's block, so the run stays exact.
+     loaded (a few entries, typically), that is learned, loaded into the same
+     snapshot, and day one runs again with the node attached from the start,
+     so any further read is fetched on the spot at the snapshot's block and
+     the run stays exact. Public nodes keep a block's state for less than an
+     hour; if it is gone by then, the run starts over from a newer snapshot.
+     Drand pulses for rounds after the snapshot's last one are not missing
+     state but not yet published: commits waiting for them stay unrevealed.
 
 3. **Current state, every block.** For each new finalized block the
    snapshot is loaded, the runtime runs one block (the next block's
