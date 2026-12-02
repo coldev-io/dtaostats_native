@@ -158,9 +158,11 @@ pub struct MemExt {
     /// Gaps are recorded either way; with a source they are also filled in
     /// on the spot, so a run stays exact while the plan is still learning.
     source: Option<Box<dyn Source>>,
-    /// Calls made to `source`, and how many failed (logged once).
+    /// Calls made to `source`; reads it could not answer (after the first
+    /// failure the source is dropped and further misses count here too).
     pub fetches: u64,
     pub fetch_failures: u64,
+    detached: bool,
     pub gaps: Gaps,
     extensions: Extensions,
 }
@@ -181,6 +183,7 @@ impl MemExt {
             source: None,
             fetches: 0,
             fetch_failures: 0,
+            detached: false,
             gaps: Gaps::default(),
             extensions: Extensions::default(),
         }
@@ -234,12 +237,14 @@ impl MemExt {
         }
         self.gaps.missing.insert(key.to_vec());
         if self.source.is_some() {
-            self.fetch_value(key)
-        } else {
-            // Recorded once; later reads answer from `absent` like the chain would not.
-            self.absent.insert(key.to_vec());
-            None
+            return self.fetch_value(key);
         }
+        if self.detached {
+            self.fetch_failures += 1;
+        }
+        // Recorded once; later reads of it answer from `absent`.
+        self.absent.insert(key.to_vec());
+        None
     }
 
     /// Whether the absence of `key` from the state is the chain's truth.
@@ -249,11 +254,14 @@ impl MemExt {
             || self.unpublished.iter().any(|u| u.covers(key))
     }
 
+    /// The node could not answer, most likely because it no longer keeps the
+    /// snapshot's block: stop asking. Later misses are answered as absent and
+    /// counted, so the run goes on at full speed and says how much it lacked.
     fn fetch_failed(&mut self, err: &anyhow::Error) {
-        if self.fetch_failures == 0 {
-            log::warn!("fetching missing state failed: {err:#}");
-        }
+        log::warn!("fetching missing state failed, carrying on without the node: {err:#}");
         self.fetch_failures += 1;
+        self.source = None;
+        self.detached = true;
     }
 
     fn insert_base(&mut self, key: Key, value: Value) {
@@ -280,6 +288,7 @@ impl MemExt {
             },
             Err(err) => {
                 self.fetch_failed(&err);
+                self.absent.insert(key.to_vec());
                 None
             }
         }
@@ -289,10 +298,10 @@ impl MemExt {
     fn fetch_prefix(&mut self, prefix: &[u8]) {
         let Some(mut source) = self.source.take() else { return };
         match self.load_prefix(source.as_mut(), prefix) {
-            Ok(()) => self.complete.insert(prefix.to_vec()),
+            Ok(()) => self.source = Some(source),
             Err(err) => self.fetch_failed(&err),
         }
-        self.source = Some(source);
+        self.complete.insert(prefix.to_vec());
     }
 
     fn load_prefix(&mut self, source: &mut dyn Source, prefix: &[u8]) -> anyhow::Result<()> {
@@ -591,6 +600,29 @@ mod tests {
         assert!(e.gaps.is_empty(), "a future round is not a gap");
         assert_eq!(e.storage(&round(100)), None);
         assert!(e.gaps.missing.contains(&round(100)), "a published round is real data");
+    }
+
+    struct Gone;
+
+    impl Source for Gone {
+        fn values(&mut self, _keys: &[Key]) -> anyhow::Result<Vec<Option<Value>>> {
+            anyhow::bail!("State already discarded")
+        }
+        fn keys_under(&mut self, _prefix: &[u8]) -> anyhow::Result<Vec<Key>> {
+            anyhow::bail!("State already discarded")
+        }
+    }
+
+    #[test]
+    fn a_node_that_lost_the_block_is_asked_once() {
+        let mut e = ext(&[]);
+        e.set_source(Box::new(Gone));
+        for key in [b"a", b"b", b"c"] {
+            assert_eq!(e.storage(key), None);
+        }
+        assert_eq!(e.storage(b"a"), None);
+        assert_eq!(e.fetches, 1, "the source is dropped after the first failure");
+        assert_eq!(e.fetch_failures, 3, "each distinct missing key is counted once");
     }
 
     #[test]
