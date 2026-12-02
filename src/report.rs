@@ -57,6 +57,8 @@ struct Now {
     miner_burned: f64,
     tao_locked: f64,
     low_price: f64,
+    /// Balancer weight of the TAO side (0.5 = constant product).
+    quote_weight: f64,
 }
 
 impl Now {
@@ -93,12 +95,96 @@ fn read_now(n: NetUid) -> Now {
         miner_burned: MinerBurned::<Runtime>::get(n).to_num::<f64>(),
         tao_locked: 0.0,
         low_price: 0.0,
+        quote_weight: pallet_subtensor_swap::SwapBalancer::<Runtime>::get(n).get_quote_weight().deconstruct() as f64
+            / 1e18,
     };
     let free = (now.held() - now.alpha_protocol).max(0.0);
     let (locked, low) = pool_after_sale(n, free);
     now.tao_locked = locked;
     now.low_price = low;
     now
+}
+
+/// The swap pallet's weighted pool, for what-if trades: price is
+/// (1 - w_q) / w_q · τ / α and trades keep τ^w_q · α^(1 - w_q) (no fees).
+struct Pool {
+    tao: f64,
+    alpha: f64,
+    quote_weight: f64,
+}
+
+impl Pool {
+    fn exponent(&self) -> f64 {
+        (1.0 - self.quote_weight) / self.quote_weight
+    }
+
+    /// TAO to buy `alpha` out of the pool; infinite if it cannot be done.
+    fn buy_cost(&self, alpha: f64) -> f64 {
+        if alpha <= 0.0 {
+            0.0
+        } else if alpha >= self.alpha {
+            f64::INFINITY
+        } else {
+            self.tao * ((self.alpha / (self.alpha - alpha)).powf(self.exponent()) - 1.0)
+        }
+    }
+
+    fn sell_out(&self, alpha: f64) -> f64 {
+        if alpha <= 0.0 { 0.0 } else { self.tao * (1.0 - (self.alpha / (self.alpha + alpha)).powf(self.exponent())) }
+    }
+
+    /// The trade after which the pool price equals τ in / α held (what
+    /// holders would be paid per α at dissolution): with r = w_q / w_b,
+    /// H - d = r·(x + d). Positive `d` means holders sell into the pool.
+    fn equilibrium(&self, held: f64) -> Option<Json> {
+        if self.alpha <= 0.0 || self.tao <= 0.0 {
+            return None;
+        }
+        let r = self.quote_weight / (1.0 - self.quote_weight);
+        let d = (held - r * self.alpha) / (1.0 + r);
+        if d < 0.0 && -d >= self.alpha {
+            return None;
+        }
+        let tao = if d >= 0.0 { self.tao - self.sell_out(d) } else { self.tao + self.buy_cost(-d) };
+        let price = self.exponent() * tao / (self.alpha + d);
+        Some(
+            json!({"action": if d > 0.0 { "sell" } else { "buy" }, "alpha": d.abs(), "tao": (self.tao - tao).abs(), "price": price}),
+        )
+    }
+
+    /// Best profit (τ) from buying α now and being paid out at dissolution:
+    /// the pool then holds τ + cost and pays a / (H + a) of it, or
+    /// a / (x + H) under the newer rule. Golden-section search; 0 if no
+    /// purchase pays.
+    fn dereg_excess(&self, held: f64, unfavorable: bool) -> f64 {
+        if self.alpha <= 0.0 || self.tao <= 0.0 || held <= 0.0 {
+            return 0.0;
+        }
+        let profit = |a: f64| {
+            let cost = self.buy_cost(a);
+            if !cost.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            let denom = if unfavorable { self.alpha + held } else { held + a };
+            (self.tao + cost) * a / denom - cost
+        };
+        let phi = (5f64.sqrt() - 1.0) / 2.0;
+        let (mut lo, mut hi) = (0.0, 0.999 * self.alpha);
+        let (mut c, mut d) = (hi - phi * (hi - lo), lo + phi * (hi - lo));
+        let (mut fc, mut fd) = (profit(c), profit(d));
+        for _ in 0..80 {
+            if fc > fd {
+                (hi, d, fd) = (d, c, fc);
+                c = hi - phi * (hi - lo);
+                fc = profit(c);
+            } else {
+                (lo, c, fc) = (c, d, fd);
+                d = lo + phi * (hi - lo);
+                fd = profit(d);
+            }
+        }
+        profit((lo + hi) / 2.0).max(0.0)
+    }
 }
 
 /// What the report shows of the current state, read through the runtime
@@ -155,6 +241,8 @@ pub fn build(
         let free = held - r.alpha_protocol;
         let unfavorable = r.registered_at > refund_block;
         let liq = if unfavorable { r.tao_in / (r.alpha_in + held) } else { r.tao_in / held };
+        let pool = Pool { tao: r.tao_in, alpha: r.alpha_in, quote_weight: r.quote_weight };
+        let equilibrium = pool.equilibrium(held);
         let age = snap.block.saturating_sub(r.registered_at);
         let immune_left = (r.registered_at + immunity).saturating_sub(snap.block);
         let status = if unfavorable {
@@ -203,6 +291,9 @@ pub fn build(
             "alpha_ratio": r.alpha_in / held,
             "mcap": r.price * (r.alpha_in + held),
             "tao_locked": r.tao_locked,
+            "tao_dereg_excess": pool.dereg_excess(held, unfavorable),
+            "eq_price": equilibrium.as_ref().map(|e| e["price"].clone()),
+            "equilibrium": equilibrium,
             "liq_price": liq,
             "liq_pct": pct(Some(liq / r.price)),
             "root_prop": r.root_prop,
@@ -249,4 +340,32 @@ pub fn build(
         "totals": by_block,
         "subnets": subnets,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_product_pool_math() {
+        let pool = Pool { tao: 100.0, alpha: 1000.0, quote_weight: 0.5 };
+        assert!((pool.buy_cost(500.0) - 100.0).abs() < 1e-9, "x·y = k: half the alpha costs the whole TAO side");
+        assert!((pool.sell_out(1000.0) - 50.0).abs() < 1e-9);
+        assert!(pool.buy_cost(1000.0).is_infinite());
+        // Holders own 3000 α: they sell until price = τ / held.
+        let eq = pool.equilibrium(3000.0).unwrap();
+        assert_eq!(eq["action"], "sell");
+        let (d, price) = (eq["alpha"].as_f64().unwrap(), eq["price"].as_f64().unwrap());
+        let tao_after = 100.0 - pool.sell_out(d);
+        assert!((price - tao_after / (3000.0 - d)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn dereg_excess_is_zero_when_buying_does_not_pay() {
+        // Holders own far more than the pool: a payout per α is below the price.
+        let pool = Pool { tao: 100.0, alpha: 1000.0, quote_weight: 0.5 };
+        assert_eq!(pool.dereg_excess(1e9, false), 0.0);
+        // Few holders and a rich pool: buying and dissolving pays.
+        assert!(pool.dereg_excess(10.0, false) > 0.0);
+    }
 }
