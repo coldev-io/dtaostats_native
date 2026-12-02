@@ -814,6 +814,43 @@ mod tests {
     }
 
     #[test]
+    fn the_bar_is_refreshed_only_when_due_and_a_disabled_subnet_passes_its_share_on() {
+        use substrate_fixed::types::U64F64;
+        sp_io::TestExternalities::default().execute_with(|| {
+            let f = |x: f64| U64F64::from_num(x);
+            let n = |x: u16| NetUid::from(x);
+            let shares: BTreeMap<NetUid, U64F64> = [(n(1), f(0.5)), (n(2), f(0.3)), (n(3), f(0.2)), (n(4), f(0.0))].into();
+            // no bar stored: refreshed in any block; rank 32 (the default) with 3 shares above 0 gives the smallest
+            System::set_block_number(361);
+            assert_eq!(port::gate_bar(&shares), f(0.2));
+            // a bar stored: kept until the block is a multiple of 360
+            st::EmissionGateBar::<Runtime>::put(f(0.25));
+            assert_eq!(port::gate_bar(&shares), f(0.25));
+            System::set_block_number(720);
+            assert_eq!(port::gate_bar(&shares), f(0.2));
+            // rank 2: the second largest share
+            st::EmissionBarRank::<Runtime>::put(2);
+            assert_eq!(port::gate_bar(&shares), f(0.3));
+            // rank 0: the share at which the running total reaches q (0.61, the default)
+            st::EmissionBarRank::<Runtime>::put(0);
+            assert_eq!(port::gate_bar(&shares), f(0.3));
+            // no share above 0: theta is 0, so the stored bar stays
+            let none: BTreeMap<NetUid, U64F64> = [(n(1), f(0.0))].into();
+            assert_eq!(port::gate_bar(&none), f(0.25));
+            // the enable switch: all enabled, the shares as they are; sn2 disabled, its share goes to the others
+            assert_eq!(port::enable_switch(&shares), shares);
+            st::SubnetEmissionEnabled::<Runtime>::insert(n(2), false);
+            let fin = port::enable_switch(&shares);
+            let enabled = f(0.5) + f(0.2);
+            assert_eq!(fin[&n(2)], f(0.0));
+            assert_eq!(fin[&n(1)], f(0.5).checked_div(enabled).unwrap());
+            assert_eq!(fin[&n(3)], f(0.2).checked_div(enabled).unwrap());
+            // the emission of a share: the block emission times it, as U96F32
+            assert_eq!(port::emission(U96F32::from_num(1000), f(0.25)), U96F32::from_num(250));
+        });
+    }
+
+    #[test]
     fn etao_is_kept_only_when_the_hook_logs_the_same_owner_validator_and_miner_parts() {
         let pre = sample();
         let mut lines: Vec<&str> = pre.want_lines.iter().map(|(_, l)| l.as_str()).collect();

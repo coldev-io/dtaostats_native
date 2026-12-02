@@ -244,6 +244,29 @@ class Step(unittest.TestCase):
                 self.assertTrue(0 < total <= int(doc["block_emission_rao"]), total)
 
 
+# The 20 rows of the golden-2 block that the hook does not gate (a share of 0 before the gate). The
+# Python program writes no gate key on them; this branch writes a null gate with its reason. Once the
+# branch that ports the Python program's gate presence row by row is merged, the gate key must be
+# absent on exactly these rows: turn the null check below into an absence check then.
+GATELESS_G2 = (10, 23, 27, 47, 52, 69, 70, 72, 74, 78, 84, 87, 95, 100, 108, 115, 119, 126, 129, 130)
+
+
+@needs_bin
+class Gateless(unittest.TestCase):
+    def test_the_20_rows_the_hook_does_not_gate_have_a_null_gate_with_its_reason(self):
+        h = Harness(self, [fake_node.block_from_seed(golden_seed("golden2"))]).start()
+        doc = read_json(h.at(0))
+        rows = {int(k[2:]): v["observed"] for k, v in doc.items() if k.startswith("sn")}
+        self.assertEqual(len(rows), 128)
+        self.assertEqual(tuple(n for n, o in sorted(rows.items()) if o["gate"] is None), GATELESS_G2)
+        why = doc["meta"]["native_null_reasons"]["observed"]["gate"]
+        self.assertEqual(doc["meta"]["native_null_reasons"]["observed"]["gate_bits"], why)
+        for n in GATELESS_G2:
+            self.assertIsNone(rows[n]["gate_bits"])
+            self.assertEqual((rows[n]["emission_share"], rows[n]["emission_share_bits"]), (0.0, "0"))
+            self.assertIn(f"sn{n} share 0 before the gate", why)
+
+
 @needs_bin
 @needs_p2
 class PythonProgram(unittest.TestCase):
