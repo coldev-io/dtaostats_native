@@ -5,11 +5,15 @@
   - every name there is a bare name (passed only when the shell sets it, so config.py's default
     applies otherwise) except OUT_DIR and BIN, which are ${NAME:-<the Dockerfile's ENV value>}: the
     image's own path when the shell leaves them unset or empty;
+  - the file has only the top-level keys and the one service's keys this test knows, so env_file:,
+    extends:, a merge key or any other key that could pass more variables is refused; and no other
+    compose file sits next to it for docker compose to read instead or merge in;
   - both fake nodes (tools/drill/fake_node.py for the compose drill, tools/loop/fake_node.py for the
     loop tests) listen on 127.0.0.1 only, and refuse any other address in code and on the command line.
 
-PyYAML is not in the standard library, so the compose file's environment block is read by the small
-strict reader below; when PyYAML is installed, its reading of the whole file must give the same block.
+PyYAML is not in the standard library, so the compose file's environment block and its keys are read
+by the small strict readers below; when PyYAML is installed, its reading of the whole file must give
+the same block and the same keys.
 
 Run: python3 -I -B tests/test_compose.py (tests/run.sh runs it under unshare -rn).
 """
@@ -36,6 +40,14 @@ COMPOSE = os.path.join(REPO, "docker-compose.yml")
 DOCKERFILE = os.path.join(REPO, "Dockerfile")
 SERVICE = "native"
 IMAGE_PATHS = ("OUT_DIR", "BIN")  # the settings whose default comes from the image, not config.py
+TOP_KEYS = ("name", "services", "volumes")
+# The service's keys. Any other key is refused: env_file:, extends: or a merge key (<<:) would let
+# docker pass variables, or another service's settings, that the environment block does not list.
+SERVICE_KEYS = ("build", "network_mode", "environment", "volumes", "read_only", "tmpfs", "cap_drop",
+                "security_opt", "healthcheck", "cpus", "mem_limit", "restart")
+# Files docker compose would read instead of docker-compose.yml (compose.yaml first) or merge into it.
+OTHER_COMPOSE_FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "compose.override.yaml",
+                       "compose.override.yml", "docker-compose.override.yaml", "docker-compose.override.yml")
 FAKE_NODES = {"drill": os.path.join(REPO, "tools", "drill", "fake_node.py"),
               "loop": os.path.join(LOOP_DIR, "fake_node.py")}
 
@@ -70,6 +82,44 @@ def environment_block(text):
             value = None
         env[name] = value
     return env
+
+
+def compose_keys(text):
+    """(the top-level keys, {service: its keys}), each in file order. Blank lines and comments are
+    skipped. A line at column 0 is a top-level key; under services:, a line of two spaces is a service
+    and a line of four spaces is a key of that service; deeper lines are their values and are skipped.
+    Each such line must be a plain lower-case 'key:' or 'key: value' (a value only for name:, none for
+    a service, services: or volumes:), the key one this reader knows (TOP_KEYS, SERVICE_KEYS), once.
+    Anything else is refused: env_file:, extends:, a merge key, a quoted or flow key, a tab, an odd
+    indent under services:, a second document."""
+    top, services, section, service = [], {}, None, None
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        m = re.fullmatch(r"([a-z_][a-z0-9_]*):(?:[ \t]+(.*?))?[ \t]*", line[indent:])
+        key, value = m.groups() if m else (None, None)
+        if value is not None and value.startswith("#"):
+            value = None
+        if indent == 0:
+            if key not in TOP_KEYS or key in top or (value is None) == (key == "name"):
+                raise AssertionError(f"a top-level line this reader does not know: {line!r}")
+            top.append(key)
+            section, service = key, None
+        elif section != "services" or indent >= 6:
+            continue
+        elif indent == 2:
+            if key is None or value is not None or key in services:
+                raise AssertionError(f"a service line this reader does not know: {line!r}")
+            service = key
+            services[service] = []
+        elif indent == 4 and service is not None:
+            if key not in SERVICE_KEYS or key in services[service]:
+                raise AssertionError(f"a key of service {service} this reader does not know: {line!r}")
+            services[service].append(key)
+        else:
+            raise AssertionError(f"a line under services: at an indent this reader does not know: {line!r}")
+    return top, services
 
 
 def dockerfile_env(text):
@@ -112,7 +162,33 @@ class ComposeEnvironment(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.env = environment_block(read(COMPOSE))
+        cls.top, cls.services = compose_keys(read(COMPOSE))
         cls.image_env = dockerfile_env(read(DOCKERFILE))
+
+    def test_the_file_and_the_service_have_only_the_keys_this_test_knows(self):
+        # env_file:, extends: or any other service key could pass variables the environment block does not list.
+        self.assertEqual(self.top, list(TOP_KEYS))
+        self.assertEqual(list(self.services), [SERVICE])
+        self.assertEqual(sorted(self.services[SERVICE]), sorted(SERVICE_KEYS))
+
+    def test_no_other_compose_file_is_read_instead_or_merged_in(self):
+        for name in OTHER_COMPOSE_FILES:
+            with self.subTest(name=name):
+                self.assertFalse(os.path.lexists(os.path.join(REPO, name)), f"{name} is next to docker-compose.yml")
+
+    def test_the_key_reader_refuses_what_it_does_not_know(self):
+        good = "name: p\nservices:\n  s:\n    build:\n      args:\n        A:\n    # c\n\n    restart: no  # x\nvolumes:\n  data:\n"
+        self.assertEqual(compose_keys(good), (["name", "services", "volumes"], {"s": ["build", "restart"]}))
+        head = "name: p\nservices:\n  s:\n    build: .\n"
+        for bad in ("    env_file: extra.env\n", "    extends:\n      file: base.yml\n      service: base\n",
+                    "    <<: *base\n", '    "env_file": x\n', "    build: .\n", "   restart: no\n", "\tenv_file: x\n",
+                    "  t: {env_file: x}\n", "x-base: &base\n  env_file: x\n", "include:\n  - other.yml\n", "---\n",
+                    "services:\n"):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                compose_keys(head + bad)
+        for bad in ("services: {s: {env_file: x}}\n", "name:\n", "services:\n    build: .\n"):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                compose_keys(bad)
 
     def test_every_setting_and_choice_is_passed_in_config_order_and_nothing_else(self):
         self.assertEqual(len(config.CHOICES), 8)
@@ -146,6 +222,8 @@ class ComposeEnvironment(unittest.TestCase):
         whole = yaml.safe_load(read(COMPOSE))
         self.assertEqual(list(whole["services"]), [SERVICE])
         self.assertEqual(whole["services"][SERVICE]["environment"], self.env)
+        self.assertEqual(list(whole), self.top)
+        self.assertEqual({name: list(keys) for name, keys in whole["services"].items()}, self.services)
 
     def test_the_reader_refuses_what_it_does_not_know(self):
         good = "    environment:\n      A:\n      # note\n\n      B: ${B:-/x}\n    volumes:\n      - d:/d\n"

@@ -20,7 +20,8 @@ services:
       # applies. A name set to nothing (NAME= in the shell or an .env file) reaches the loop as an
       # empty value, which config.py also treats as unset. config.py holds every default in one
       # place, the node address included. OUT_DIR and BIN are paths inside the image (the Dockerfile
-      # sets them). tests/test_compose.py checks this block.
+      # sets them). tests/test_compose.py checks this block, and that the service has no other way to
+      # pass a variable in (env_file:, extends: or any key the test does not know).
       # (The deploy values chosen for these settings come later from another branch; they go here.)
       NODE_URL:
       REQUEST_SPACING:
