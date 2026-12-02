@@ -313,7 +313,7 @@ async fn follow_round(client: &WsClient, ext: &mut Ext) -> Result<Option<H256>, 
 }
 
 /// Compute the metrics on the current state and write the output files.
-fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, out: &std::path::Path) {
+fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, out: &std::path::Path, json_extras: bool) {
     let t = Instant::now();
     let snapshot = ext.execute_with(metrics::collect);
     let slot = slot.lock().expect("not poisoned");
@@ -321,6 +321,7 @@ fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, out: &st
         block_hash: format!("{block_hash:?}"),
         spec_version: VERSION.spec_version,
         forecast_running_from: slot.running_from,
+        json_extras,
     };
     let doc = report::dtaostats_json(&snapshot, slot.forecast.as_ref(), &meta);
     drop(slot);
@@ -334,7 +335,7 @@ fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, out: &st
 ///
 /// Node errors are retried with backoff; the state and a running forecast are kept.
 /// Only a block that does not reproduce or a runtime upgrade stops the process.
-pub async fn serve(state: StateArgs, out: PathBuf, days: u32) -> Result<(), String> {
+pub async fn serve(state: StateArgs, out: PathBuf, days: u32, json_extras: bool) -> Result<(), String> {
     let mut wait = Duration::from_secs(2);
     let (mut client, mut ext) = loop {
         match start(&state).await {
@@ -353,7 +354,7 @@ pub async fn serve(state: StateArgs, out: PathBuf, days: u32) -> Result<(), Stri
     }
     // Publish the loaded state at once; catching up follows.
     let loaded_hash = sp_runtime::traits::Header::hash(&ext.header);
-    publish(&mut ext, loaded_hash, &slot, &out);
+    publish(&mut ext, loaded_hash, &slot, &out, json_extras);
 
     let mut job: Option<JoinHandle<()>> = None;
     let mut wait = Duration::from_secs(2);
@@ -365,7 +366,7 @@ pub async fn serve(state: StateArgs, out: PathBuf, days: u32) -> Result<(), Stri
                 if days > 0 && job.as_ref().is_none_or(|j| j.is_finished()) {
                     job = Some(start_forecast(&mut ext, days, slot.clone(), saved.clone())?);
                 }
-                publish(&mut ext, hash, &slot, &out);
+                publish(&mut ext, hash, &slot, &out, json_extras);
             }
             Err(Failure::Fatal(e)) => return Err(e),
             Err(Failure::Rpc(e)) => {

@@ -58,6 +58,10 @@ enum Cmd {
         /// Output directory ("-": JSON to stdout).
         #[arg(long, env = "DTAOSTATS_OUT", default_value = "out")]
         out: PathBuf,
+        /// Every per-subnet key in dtaostats.json, not only the core set (the CSV
+        /// always has all).
+        #[arg(long, env = "DTAOSTATS_JSON_EXTRAS")]
+        json_extras: bool,
     },
     /// Follow the chain: execute every finalized block natively, rewrite the output after
     /// each one, and keep a forecast running in the background.
@@ -70,6 +74,9 @@ enum Cmd {
         /// Output directory.
         #[arg(long, env = "DTAOSTATS_OUT", default_value = "out")]
         out: PathBuf,
+        /// Every per-subnet key in dtaostats.json, not only the core set.
+        #[arg(long, env = "DTAOSTATS_JSON_EXTRAS")]
+        json_extras: bool,
     },
     /// Print the runtime's metadata hash (for `RUNTIME_METADATA_HASH`).
     MetadataHash,
@@ -121,7 +128,7 @@ async fn run(cmd: Cmd) -> Result<(), String> {
                 sim::bench(flat::FlatExt::new(base), &header, blocks, chunk);
             }
         }
-        Cmd::Report { state, days, out } => {
+        Cmd::Report { state, days, out, json_extras } => {
             let t = Instant::now();
             let (mut ext, _) = chain::load(&state).await?;
             log::info!("block #{} loaded in {:.1?}", ext.header.number, t.elapsed());
@@ -132,6 +139,7 @@ async fn run(cmd: Cmd) -> Result<(), String> {
                 block_hash: format!("{:?}", sp_runtime::traits::Header::hash(&ext.header)),
                 spec_version: node_subtensor_runtime::VERSION.spec_version,
                 forecast_running_from: None,
+                json_extras,
             };
             report::write(&out, &report::dtaostats_json(&snapshot, None, &meta))?;
             let forecast = if days > 0 {
@@ -155,9 +163,9 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             };
             report::write(&out, &report::dtaostats_json(&snapshot, forecast.as_ref(), &meta))?;
         }
-        Cmd::Serve { state, days, out } => {
+        Cmd::Serve { state, days, out, json_extras } => {
             metadata_hash::check()?;
-            follow::serve(state, out, days).await?
+            follow::serve(state, out, days, json_extras).await?
         }
         Cmd::Verify { state, blocks } => {
             metadata_hash::check()?;

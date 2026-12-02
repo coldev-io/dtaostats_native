@@ -23,6 +23,67 @@ pub struct Meta {
     pub spec_version: u32,
     /// Start block of the forecast still running, if any.
     pub forecast_running_from: Option<u64>,
+    /// Every per-subnet key in dtaostats.json, not only [`JSON_CORE`].
+    pub json_extras: bool,
+}
+
+/// Per-subnet keys of dtaostats.json by default, in this order (the shared output
+/// schema, SCHEMA.md of the Python backend): the original JSON's keys, the metric columns
+/// of the original CSV, and what a page needs for the dereg and takeover markers. The
+/// CSV always has every key; `--json-extras` puts every key in the JSON too.
+pub const JSON_CORE: &[&str] = &[
+    // original dtaostats.json
+    "price", "trading_price", "low_price", "tao_in", "alpha_in", "alpha_out", "alpha_held",
+    "alpha_burned", "alpha_ratio", "tao_locked", "tao_dereg_excess", "liq_price", "root_prop",
+    "yield_4wpct", "burnpct",
+    // original dtaostats.csv
+    "registered_at", "eq_price", "alpha_protocol", "yield_per_day", "yield_per_week",
+    "yield_per_4week", "yield_per_year", "price_drop_one_day", "price_drop_one_week",
+    "price_drop_four_weeks", "net_yield_per_4week", "miner_burn", "est_yield_per_4week",
+    "underwater",
+    // additions
+    "moving_price", "dereg_rank", "immune", "dereg_unfavorable",
+    "price_drop_four_weeks_no_root_sell", "net_yield_per_4week_no_root_sell",
+    "takeover_possible",
+];
+
+/// Simulated values: written with 7 significant digits in the JSON (model error is far
+/// larger), as the schema says.
+const FORECAST_KEYS: &[&str] = &[
+    "yield_4wpct", "yield_per_day", "yield_per_week", "yield_per_4week", "price_drop_one_day",
+    "price_drop_one_week", "price_drop_four_weeks", "net_yield_per_4week", "est_yield_per_4week",
+    "price_drop_four_weeks_no_root_sell", "net_yield_per_4week_no_root_sell",
+];
+
+/// 7 significant digits, like Python's `float(f"{v:.7g}")`.
+fn round7(v: f64) -> f64 {
+    format!("{v:.6e}").parse().unwrap_or(v)
+}
+
+/// The JSON as written: per subnet only the core keys (unless `meta.json_extras`), and
+/// simulated values rounded.
+pub fn json_view(doc: &Value) -> Value {
+    let extras = doc["meta"]["json_extras"].as_bool().unwrap_or(false);
+    let mut out = Map::new();
+    for (k, v) in doc.as_object().into_iter().flatten() {
+        let Some(sn) = v.as_object().filter(|_| k.starts_with("sn")) else {
+            out.insert(k.clone(), v.clone());
+            continue;
+        };
+        let keys: Vec<&str> =
+            if extras { sn.keys().map(String::as_str).collect() } else { JSON_CORE.to_vec() };
+        let mut m = Map::new();
+        for key in keys {
+            let Some(v) = sn.get(key) else { continue };
+            let v = match v.as_f64() {
+                Some(f) if FORECAST_KEYS.contains(&key) && !v.is_i64() && !v.is_u64() => num(round7(f)),
+                _ => v.clone(),
+            };
+            m.insert(key.to_string(), v);
+        }
+        out.insert(k.clone(), Value::Object(m));
+    }
+    Value::Object(out)
 }
 
 /// Budget (TAO) of the takeover-simulation columns `TH` .. `underwater`.
@@ -227,6 +288,7 @@ pub fn dtaostats_json(s: &Snapshot, forecast: Option<&Forecast>, meta: &Meta) ->
             },
             "forecast_running_from_block": meta.forecast_running_from,
             "choices": choices(),
+            "json_extras": meta.json_extras,
             "subnets": s.subnets.len(),
             "emission_gate_bar": num(s.emission_gate_bar),
             "root_tao": num(s.root_tao),
@@ -304,6 +366,16 @@ const CSV_COLUMNS: &[(&str, &str, &str)] = &[
     ("takeover_possible", "takeover_possible", "bool"),
     ("takeover_alpha", "takeover_alpha", "num"),
     ("takeover_tao", "takeover_tao", "num"),
+    ("yield_4wpct", "yield_4wpct", "num"),
+    ("alpha_in_emission", "alpha_in_emission", "num"),
+    ("gamma_share", "gamma_share", "num"),
+    ("gamma_targets", "gamma_targets", "str"),
+    ("dividend_stake", "dividend_stake", "num"),
+    ("validator_take", "validator_take", "num"),
+    ("emitting", "emitting", "bool"),
+    ("owner_lock_refund", "owner_lock_refund", "bool"),
+    ("age_days", "age_days", "pct"),
+    ("owner", "owner", "str"),
 ];
 
 /// Python-style float text (shortest round-trip, like `repr(float)`).
@@ -346,6 +418,7 @@ pub fn dtaostats_csv(doc: &Value) -> String {
                     None => String::new(),
                 },
                 "int" => m.get(key).and_then(Value::as_i64).map(|v| v.to_string()).unwrap_or_default(),
+                "str" => m.get(key).and_then(Value::as_str).map(str::to_string).unwrap_or_default(),
                 _ => f(key).map(float_text).unwrap_or_default(),
             })
             .collect();
@@ -371,7 +444,7 @@ pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
 
 /// Write dtaostats.json and dtaostats.csv into `dir` (or the JSON to stdout for "-").
 pub fn write(dir: &Path, doc: &Value) -> Result<(), String> {
-    let json = serde_json::to_string(doc).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string(&json_view(doc)).map_err(|e| e.to_string())?;
     if dir == Path::new("-") {
         return write_text(dir, &json);
     }

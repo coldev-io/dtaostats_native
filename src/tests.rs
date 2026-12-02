@@ -233,6 +233,7 @@ fn json_has_the_python_backend_layout() {
         block_hash: format!("{:?}", header.hash()),
         spec_version: 1,
         forecast_running_from: None,
+        json_extras: true,
     };
     let doc = report::dtaostats_json(&snap, None, &meta);
     let top: Vec<&str> = doc.as_object().unwrap().keys().map(String::as_str).collect();
@@ -253,6 +254,12 @@ fn json_has_the_python_backend_layout() {
         immune_days_left dereg_rank dereg_unfavorable owner_lock_refund age_days takeover_possible \
         takeover_alpha takeover_tao owner TH TH0f X1 X2 stakef phi adebt abought underwater";
     assert_eq!(keys, expected.split_whitespace().collect::<Vec<_>>());
+    // The JSON as written: the core keys by default (shared schema), rounded forecasts.
+    let core = report::json_view(&serde_json::json!({ "sn1": sn, "meta": { "json_extras": false } }));
+    let core_keys: Vec<&str> = core["sn1"].as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(core_keys, report::JSON_CORE);
+    let full = report::json_view(&doc);
+    assert_eq!(full.as_object().unwrap().iter().find(|(k, _)| k.starts_with("sn")).unwrap().1, sn);
     let csv = report::dtaostats_csv(&doc);
     let mut lines = csv.lines();
     assert!(lines.next().unwrap().starts_with("sn,registered_at,price,low_price,low_price/price%"));

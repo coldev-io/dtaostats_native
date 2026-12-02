@@ -41,6 +41,7 @@ services:
     environment:
       DTAOSTATS_RPC: ${DTAOSTATS_RPC:-ws://node:9944}
       DTAOSTATS_DAYS: ${DTAOSTATS_DAYS:-28}
+      DTAOSTATS_JSON_EXTRAS: ${DTAOSTATS_JSON_EXTRAS:-0}
       DTAOSTATS_OUT: /out
       DTAOSTATS_CACHE: /cache
       RUST_LOG: ${RUST_LOG:-info,runtime=warn,frame_executive=warn,remote-ext=warn}
