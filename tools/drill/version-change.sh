@@ -4,7 +4,8 @@
 # What it does:
 #   - starts tools/drill/fake_node.py on 127.0.0.1: a chain of blocks built from the golden-2
 #     fixture, with its recorded gamma add-on, one block every DRILL_BLOCK_SECONDS;
-#   - starts the compose service against it, with no build and no pull (the image must exist);
+#   - starts the compose service against it, with no build and no pull (the image must exist),
+#     attached in the background: its output goes to a file that the drill reads (never docker logs);
 #   - waits for the first dtaostats.json and for the container to be healthy;
 #   - makes the fake node report runtime spec DRILL_SPEC (498; this build is 497) and checks that
 #     dtaostats.json is marked stale with a reason and a fix, that no new block file is written,
@@ -21,6 +22,9 @@
 #   DRILL_PROJECT        the compose project; must start with coldev- (default coldev-p3-drill)
 #   DRILL_BLOCK_SECONDS  seconds between two blocks of the fake node (default 12, as on the chain)
 #   DRILL_SPEC           the runtime spec the node switches to (default 498)
+#   DRILL_HORIZONS       the loop's HORIZONS, short so that a forecast run ends in seconds (default 2,4)
+#   DRILL_SERVICE_LOG    the file that takes the service's output (default: one in the drill's temp
+#                        folder, removed at the end)
 # Usage: tools/drill/version-change.sh
 set -u
 export TZ=UTC
@@ -28,29 +32,35 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 P=${DRILL_PROJECT:-coldev-p3-drill}
 BS=${DRILL_BLOCK_SECONDS:-12}
 NEW_SPEC=${DRILL_SPEC:-498}
+HZ=${DRILL_HORIZONS:-2,4}
 IMAGE=$P-native
 T0=$(date -u +%s)
 say() { printf '%s +%ds %s\n' "$(date -u +%H:%M:%SZ)" "$(( $(date -u +%s) - T0 ))" "$*"; }
 
 case $P in coldev-*) ;; *) say "REFUSED: DRILL_PROJECT must start with coldev-"; exit 2 ;; esac
-if ! docker image inspect "$IMAGE" > /dev/null 2>&1; then
+if ! docker image inspect -f '{{.Id}}' "$IMAGE" > /dev/null 2>&1; then
   say "REFUSED: there is no image $IMAGE; build it first: docker build --network none -t $IMAGE ."
   exit 2
 fi
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/version-change.XXXXXX")
 COMPOSE=(docker compose -p "$P" -f "$ROOT/docker-compose.yml")
 NODE_PID=
+UP_PID=
+SERVICE_LOG=${DRILL_SERVICE_LOG:-$WORK/service.log}
 RESULT=FAIL
 
 cleanup() {
-  if [ "$RESULT" != PASS ]; then
-    say "the loop's log lines:"
-    "${COMPOSE[@]}" logs --no-color --no-log-prefix native 2> /dev/null | sed 's/^/    /' | tail -n 40
+  if [ "$RESULT" != PASS ] && [ -s "$SERVICE_LOG" ]; then
+    say "the service's last lines:"
+    tail -n 40 "$SERVICE_LOG" | sed 's/^/    /'
   fi
   if "${COMPOSE[@]}" down -v > "$WORK/down.log" 2>&1; then
     say "service stopped and its volume removed"
   else
     say "WARNING: compose down failed:"; sed 's/^/    /' "$WORK/down.log"
+  fi
+  if [ -n "$UP_PID" ]; then
+    kill "$UP_PID" 2> /dev/null; wait "$UP_PID" 2> /dev/null
   fi
   if [ -n "$NODE_PID" ]; then
     kill "$NODE_PID" 2> /dev/null; wait "$NODE_PID" 2> /dev/null
@@ -71,26 +81,34 @@ wait_until() {
   done
 }
 
-# The volume, seen from inside the container: the latest file's block and stale flag, and the
-# block files (how many, and the newest).
+# The volume, seen from inside the container: the latest file's block and stale flag, the block
+# files (how many, and the newest), and the forecast cells of its rows (filled / all).
 volume() {
   "${COMPOSE[@]}" exec -T native python3 -I -c '
-import json, os
+import json, os, re
 names = sorted(n for n in os.listdir("/data/blocks") if n.startswith("dtaostats-"))
 try:
-    meta = json.load(open("/data/dtaostats.json")).get("meta") or {}
+    doc = json.load(open("/data/dtaostats.json"))
+    meta = doc.get("meta") or {}
 except (OSError, ValueError):
-    meta = None
-print("latest_block=%s stale=%s block_files=%d newest=%s" % (
+    doc, meta = {}, None
+cells = filled = 0
+for key, row in doc.items():
+    if re.fullmatch("sn[0-9]+", key) and isinstance(row, dict):
+        for per in (row.get("sim") or {}).values():
+            for c in per.values():
+                cells += 1
+                filled += isinstance(c, dict) and any(v is not None for k, v in c.items() if k != "reason")
+print("latest_block=%s stale=%s block_files=%d newest=%s sim_cells=%d/%d" % (
     meta.get("block") if meta else "none", "yes" if meta and meta.get("stale") is True else "no",
-    len(names), names[-1] if names else "none"))
+    len(names), names[-1] if names else "none", filled, cells))
 ' 2> /dev/null
 }
 stale_fields() {
   "${COMPOSE[@]}" exec -T native python3 -I -c '
 import json
 meta = json.load(open("/data/dtaostats.json"))["meta"]
-for k in ("stale_since", "stale_reason", "stale_fix"):
+for k in ("stale", "stale_since", "stale_reason", "stale_fix"):
     print("%s=%s" % (k, meta.get(k)))
 ' 2> /dev/null
 }
@@ -141,7 +159,7 @@ fi
 
 # The fake node, on 127.0.0.1 only, on a free port.
 SPEC_FILE=$WORK/spec
-python3 -I -B "$ROOT/tools/drill/fake_node.py" --seed "$ROOT/tests/fixtures/golden2/seed-9631888.json" \
+nice -n 15 python3 -I -B "$ROOT/tools/drill/fake_node.py" --seed "$ROOT/tests/fixtures/golden2/seed-9631888.json" \
   --addon "$ROOT/tests/fixtures/gamma/golden2-gamma-9631888-arch.json" --chain 1000 \
   --block-seconds "$BS" --spec-file "$SPEC_FILE" --port 0 > "$WORK/node.log" 2>&1 &
 NODE_PID=$!
@@ -154,17 +172,19 @@ say "fake node: $(head -n 1 "$WORK/node.log")"
 
 # The service, with no build and no pull. The settings pass through docker-compose.yml.
 T_UP=$(date -u +%s)
-NODE_URL=$NODE_URL RETENTION_BLOCKS=3 HORIZONS=50,100 POLL_SECONDS=2 \
-  "${COMPOSE[@]}" up -d --no-build --pull never > "$WORK/up.log" 2>&1 ||
-  { sed 's/^/    /' "$WORK/up.log"; fail "compose up failed"; }
-CID=$("${COMPOSE[@]}" ps -q native)
-[ -n "$CID" ] || fail "no container for the service"
-say "service up: $(grep -ciE 'pull|build' "$WORK/up.log") pull or build lines in the output of up"
+NODE_URL=$NODE_URL RETENTION_BLOCKS=3 HORIZONS=$HZ POLL_SECONDS=2 \
+  "${COMPOSE[@]}" up --no-build --pull never --no-color --no-log-prefix > "$SERVICE_LOG" 2>&1 < /dev/null &
+UP_PID=$!
+container() { CID=$("${COMPOSE[@]}" ps -q native 2> /dev/null); [ -n "$CID" ]; }
+wait_until 60 container || { tail -n 20 "$SERVICE_LOG" | sed 's/^/    /'; fail "no container for the service within 60 s"; }
+say "service up, attached, horizons $HZ: $(grep -ciE 'pull|build' "$SERVICE_LOG") pull or build lines in its output so far"
 
 wait_until 300 has_output || fail "no dtaostats.json within 300 s"
 say "first dtaostats.json $(( $(date -u +%s) - T_UP )) s after up: $(volume)"
 wait_until 120 is_health healthy || fail "not healthy within 120 s of the first output (health: $(health))"
 say "health: healthy; restarts: $(restarts)"
+say "meta before the switch:"
+stale_fields | while IFS= read -r l; do say "    $l"; done
 wait_until $(( 3 * BS + 60 )) files_at_least 2 || fail "no second block file"
 say "blocks flow: $(volume)"
 
@@ -192,8 +212,9 @@ say "output resumed $(( $(date -u +%s) - T_BACK )) s after the switch back: $(vo
 wait_until 120 is_health healthy || fail "not healthy again within 120 s (health: $(health))"
 say "health: healthy again $(( $(date -u +%s) - T_BACK )) s after the switch back; restarts: $(restarts)"
 [ "$(restarts)" = 0 ] || fail "the container was restarted"
+say "meta after the switch back:"
+stale_fields | while IFS= read -r l; do say "    $l"; done
 
-say "the loop's own lines about the change:"
-"${COMPOSE[@]}" logs --no-color --no-log-prefix native 2> /dev/null |
-  grep -E 'output frozen|back on runtime spec' | sed 's/^/    /'
+say "the loop's WARN and ERROR lines, and its line on the way back (from the service's output):"
+grep -E '^[0-9TZ:-]+ (WARN|ERROR) |back on runtime spec' "$SERVICE_LOG" | sed 's/^/    /'
 RESULT=PASS
