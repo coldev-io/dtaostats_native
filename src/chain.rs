@@ -155,7 +155,24 @@ pub async fn load(args: &StateArgs) -> Result<(Ext, PathBuf), String> {
         }))
         .build()
         .await?;
+    prune_cache(&args.cache_dir, &path, kind);
     Ok((at_block(ext), path))
+}
+
+/// Keep only the newest snapshot of each kind: a full state is about 1 GB.
+fn prune_cache(dir: &Path, keep: &Path, kind: &str) {
+    let suffix = format!("-{kind}.snap");
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path != keep && name.starts_with("finney-") && name.ends_with(&suffix) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => log::info!("removed old snapshot {}", path.display()),
+                Err(e) => log::warn!("cannot remove {}: {e}", path.display()),
+            }
+        }
+    }
 }
 
 /// The native runtime must be the one deployed on chain, otherwise "exact chain logic"
