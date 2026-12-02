@@ -16,7 +16,7 @@ use subtensor_runtime_common::{NetUid, Token};
 use subtensor_swap_interface::SwapHandler;
 
 use crate::ext::{Gaps, Source};
-use crate::project::{HORIZONS, Projections};
+use crate::project::Projections;
 use crate::sim::{self, BLOCKS_PER_DAY, FirstBlock, netuids, pool_after_sale};
 use crate::state::Snapshot;
 
@@ -215,21 +215,63 @@ pub fn probe(snap: &Snapshot) -> Gaps {
     read(snap, None).1
 }
 
+/// The projected columns of one subnet: yields and price drops per horizon
+/// (`no_trade`), and the four-week combinations with the sell-pressure run.
+fn projected(p: &Projections, horizons: &[(String, u64)], id: u16, free: f64) -> serde_json::Map<String, Json> {
+    let change = |scenario: &str, horizon: &str| p.get(scenario, horizon)?.changes.get(&id).copied();
+    let mut yields = serde_json::Map::new();
+    let mut drops = serde_json::Map::new();
+    for (name, _) in horizons {
+        let c = change("no_trade", name);
+        yields.insert(name.clone(), pct(c.filter(|_| free > 0.0).map(|c| c.growth)));
+        drops.insert(name.clone(), pct(c.map(|c| 1.0 - c.price_ratio)));
+    }
+    let fpy = change("no_trade", "four_weeks").filter(|_| free > 0.0).map(|c| c.growth);
+    yields.insert("year".into(), pct(fpy.map(|y| y * 365.25 / 28.0)));
+    let d28 = change("no_trade", "four_weeks").map(|c| 1.0 - c.price_ratio);
+    let d28_pressure = change("sell_pressure", "four_weeks").map(|c| 1.0 - c.price_ratio);
+    let combine = |d: Option<f64>| fpy.zip(d).map(|(y, d)| (1.0 + y) * (1.0 - d) - 1.0);
+    let mut out = serde_json::Map::new();
+    out.insert("yield".into(), Json::Object(yields));
+    out.insert("price_drop".into(), Json::Object(drops));
+    out.insert("net_yield_4w".into(), pct(combine(d28)));
+    out.insert("est_yield_4w".into(), pct(combine(d28_pressure)));
+    out.insert("price_drop_sell_pressure_4w".into(), pct(d28_pressure));
+    out
+}
+
+/// Which block each scenario's horizons were projected from.
+fn origins(p: &Projections) -> Json {
+    let scenarios: serde_json::Map<String, Json> = p
+        .by_scenario
+        .iter()
+        .map(|(scenario, horizons)| {
+            let blocks: serde_json::Map<String, Json> =
+                horizons.iter().map(|(name, h)| (name.clone(), json!({"from_block": h.from_block}))).collect();
+            (scenario.to_string(), Json::Object(blocks))
+        })
+        .collect();
+    Json::Object(scenarios)
+}
+
 /// Build the schema 2 document: the state at `snap`, the next block's
-/// emissions (`first`) and the newest projections. `simulation` describes
-/// the settings; which block each horizon was projected from is added.
+/// emissions (`first`) and the projections for `horizons` - the fast ones of
+/// this block in the usual columns, the exact runtime runs (if any) under
+/// `exact` per subnet. `simulation` describes the settings; which block each
+/// horizon was projected from is added.
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     snap: &Snapshot,
     state: &State,
     timestamp: &str,
     first: &FirstBlock,
-    projections: &Projections,
+    horizons: &[(String, u64)],
+    fast: &Projections,
+    exact: Option<&Projections>,
     simulation: Json,
 ) -> Json {
     let State { rows, prune, immunity, refund_block } = state;
     let (prune, immunity, refund_block) = (*prune, *immunity, *refund_block);
-
-    let change = |scenario: &str, horizon: &str, id: u16| projections.get(scenario, horizon)?.changes.get(&id).copied();
 
     let mut subnets = Vec::new();
     let (mut tao_total, mut locked_total) = (0.0, 0.0);
@@ -250,21 +292,9 @@ pub fn build(
         } else {
             Json::Null
         };
-        let mut yields = serde_json::Map::new();
-        let mut drops = serde_json::Map::new();
-        for (name, _) in HORIZONS {
-            let c = change("no_trade", name, id);
-            yields.insert(name.into(), pct(c.filter(|_| free > 0.0).map(|c| c.growth)));
-            drops.insert(name.into(), pct(c.map(|c| 1.0 - c.price_ratio)));
-        }
-        let fpy = change("no_trade", "four_weeks", id).filter(|_| free > 0.0).map(|c| c.growth);
-        yields.insert("year".into(), pct(fpy.map(|y| y * 365.25 / 28.0)));
-        let d28 = change("no_trade", "four_weeks", id).map(|c| 1.0 - c.price_ratio);
-        let d28_pressure = change("sell_pressure", "four_weeks", id).map(|c| 1.0 - c.price_ratio);
-        let combine = |d: Option<f64>| fpy.zip(d).map(|(y, d)| (1.0 + y) * (1.0 - d) - 1.0);
         tao_total += r.tao_in;
         locked_total += r.tao_locked;
-        subnets.push(json!({
+        let mut row = json!({
             "netuid": id,
             "name": r.name,
             "registered_at": r.registered_at,
@@ -300,13 +330,16 @@ pub fn build(
             "chain_buy": first.excess_tao.get(&id).copied().unwrap_or(0) as f64 / RAO,
             "alpha_emission": first.alpha_out_emission.get(&id).copied().unwrap_or(0) as f64 / RAO,
             "gamma_share": r.gamma_share,
-            "yield": yields,
-            "price_drop": drops,
-            "net_yield_4w": pct(combine(d28)),
             "miner_burn": r.miner_burned * 100.0,
-            "est_yield_4w": pct(combine(d28_pressure)),
-            "price_drop_sell_pressure_4w": pct(d28_pressure),
-        }));
+        });
+        let fields = row.as_object_mut().expect("a JSON object");
+        fields.extend(projected(fast, horizons, id, free));
+        if let Some(exact) =
+            exact.filter(|e| e.by_scenario.values().any(|h| h.values().any(|x| x.changes.contains_key(&id))))
+        {
+            fields.insert("exact".into(), Json::Object(projected(exact, horizons, id, free)));
+        }
+        subnets.push(row);
     }
 
     let chain_buys: f64 = first.excess_tao.values().map(|v| *v as f64 / RAO).sum();
@@ -315,16 +348,10 @@ pub fn build(
     by_block.insert("tao_locked", json!(locked_total));
     by_block.insert("chain_buys_per_block", json!(chain_buys));
     let mut simulation = simulation;
-    let from: serde_json::Map<String, Json> = projections
-        .by_scenario
-        .iter()
-        .map(|(scenario, horizons)| {
-            let blocks: serde_json::Map<String, Json> =
-                horizons.iter().map(|(name, h)| (name.to_string(), json!({"from_block": h.from_block}))).collect();
-            (scenario.to_string(), Json::Object(blocks))
-        })
-        .collect();
-    simulation["projections"] = Json::Object(from);
+    simulation["projections"] = origins(fast);
+    if let Some(exact) = exact {
+        simulation["exact"] = origins(exact);
+    }
     json!({
         "schema_version": 2,
         "block": snap.block,

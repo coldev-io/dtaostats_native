@@ -8,6 +8,7 @@
 //! in the dtaostats schema 2.
 
 mod ext;
+mod fast;
 mod names;
 mod project;
 mod report;
@@ -27,7 +28,7 @@ use node_subtensor_runtime::Runtime;
 use serde_json::{Value as Json, json};
 use subtensor_runtime_common::NetUid;
 
-use crate::project::{HORIZONS, Shared};
+use crate::project::{Projections, Shared};
 use crate::rpc::Rpc;
 use crate::sim::{FirstBlock, Run, Scenario};
 use crate::state::{Plan, Snapshot};
@@ -50,13 +51,24 @@ struct Args {
     /// Snapshot block (default: finalized head; older blocks need an archive node).
     #[arg(long)]
     block: Option<u64>,
-    /// Keep running: report each new finalized block (at most every --interval
-    /// seconds) and keep projecting from the newest one.
+    /// Keep running: a report for every new finalized block (checked every
+    /// --interval seconds).
     #[arg(long = "loop", env = "DTAOSTATS_LOOP")]
     run_loop: bool,
-    /// Minimum seconds between two state updates.
-    #[arg(long, env = "DTAOSTATS_INTERVAL", default_value_t = 60)]
+    /// Seconds between checks for a new finalized block.
+    #[arg(long, env = "DTAOSTATS_INTERVAL", default_value_t = 12)]
     interval: u64,
+    /// Projection horizons in days; 1, 7 and 28 fill the page's columns.
+    #[arg(long, env = "DTAOSTATS_HORIZONS", value_delimiter = ',', default_value = "1,7,28")]
+    horizons: Vec<u64>,
+    /// Blocks per step of the fast projections (1 = block by block).
+    #[arg(long, env = "DTAOSTATS_STEP", default_value_t = 20)]
+    step: u64,
+    /// Also run the runtime's own block_step through every horizon in the
+    /// background (exact, but minutes per simulated day) and report it under
+    /// `exact` next to the fast projections.
+    #[arg(long, env = "DTAOSTATS_EXACT")]
+    exact: bool,
     /// Share of root dividends sold in the sell-pressure scenario.
     #[arg(long, default_value_t = 1.0)]
     root_sell_share: f64,
@@ -73,9 +85,10 @@ fn snapshot(rpc: &mut Rpc, plan: &mut Plan, plan_path: &Path, block: Option<u64>
     let number = rpc.block_number(&hash)?;
     let probe = |snap: &Snapshot| {
         let mut gaps = sim::probe(snap, false);
-        let reads = report::probe(snap);
-        gaps.missing.extend(reads.missing);
-        gaps.iterated.extend(reads.iterated);
+        for more in [report::probe(snap), fast::Inputs::read(snap, None).1] {
+            gaps.missing.extend(more.missing);
+            gaps.iterated.extend(more.iterated);
+        }
         gaps
     };
     let snap = state::discover(rpc, plan, plan_path, number, &hash, 12, probe)?;
@@ -121,11 +134,19 @@ struct Current {
     snap: Arc<Snapshot>,
     state: report::State,
     first: FirstBlock,
+    fast: Projections,
     timestamp: String,
 }
 
-/// Load the state at `block` (default: finalized head) and run one block.
-fn current(rpc: &mut Rpc, args: &Args, plan: &mut Plan, block: Option<u64>) -> Result<Current> {
+/// Load the state at `block` (default: finalized head), run the next block
+/// exactly and project every horizon with the fast model.
+fn current(
+    rpc: &mut Rpc,
+    args: &Args,
+    plan: &mut Plan,
+    horizons: &[(String, u64)],
+    block: Option<u64>,
+) -> Result<Current> {
     let started = Instant::now();
     let calls_before = rpc.stats.calls;
     let snap = snapshot(rpc, plan, &args.plan, block)?;
@@ -134,18 +155,26 @@ fn current(rpc: &mut Rpc, args: &Args, plan: &mut Plan, block: Option<u64>) -> R
     run.fetch_from(snap.source(rpc));
     run.advance_to(1).map_err(|e| anyhow::anyhow!("the runtime failed on block {}: {e}", snap.block + 1))?;
     let (state, reads) = report::read(&snap, Some(snap.source(rpc)));
-    if plan.absorb(&run.take_gaps()) + plan.absorb(&reads) > 0 {
+    let (inputs, inputs_read) = fast::Inputs::read(&snap, Some(snap.source(rpc)));
+    if plan.absorb(&run.take_gaps()) + plan.absorb(&reads) + plan.absorb(&inputs_read) > 0 {
         plan.save(&args.plan)?;
     }
     let timestamp = timestamp(rpc, &snap.hash)?;
+    let loaded = started.elapsed().as_secs_f64();
+    let fast = fast::project(&inputs, &scenarios(args), args.step, horizons);
     log::info!(
-        "block {}: {} entries loaded in {:.1} s ({} RPC calls)",
+        "block {}: {} entries loaded in {:.1} s ({} RPC calls), projections in {:.2} s",
         snap.block,
         snap.keys_loaded,
-        started.elapsed().as_secs_f64(),
-        rpc.stats.calls - calls_before
+        loaded,
+        rpc.stats.calls - calls_before,
+        started.elapsed().as_secs_f64() - loaded
     );
-    Ok(Current { snap: Arc::new(snap), state, first: run.first().clone(), timestamp })
+    Ok(Current { snap: Arc::new(snap), state, first: run.first().clone(), fast, timestamp })
+}
+
+fn scenarios(args: &Args) -> [Scenario; 2] {
+    [Scenario::NoTrade, Scenario::SellPressure { root_sell_share: args.root_sell_share }]
 }
 
 /// State only long runs need (every epoch's inputs, the basket queue), kept
@@ -154,45 +183,63 @@ fn projection_plan_path(args: &Args) -> PathBuf {
     args.plan.with_file_name("projection-plan.json")
 }
 
-fn settings(args: &Args) -> Json {
+fn settings(args: &Args, horizons: &[(String, u64)]) -> Json {
     json!({
         "engine": "subtensor runtime (native)",
-        "step_blocks": 1,
-        "horizon_blocks": HORIZONS[HORIZONS.len() - 1].1,
+        "step_blocks": args.step,
+        "horizon_blocks": horizons.last().map_or(0, |(_, b)| *b),
+        "horizons": horizons.iter().map(|(name, b)| (name.clone(), json!(b))).collect::<serde_json::Map<_, _>>(),
         "scenarios": ["no_trade", "sell_pressure"],
         "root_sell_share": args.root_sell_share,
     })
 }
 
-fn write_report(args: &Args, now: &Current, shared: &Shared) -> Result<()> {
-    let projections = shared.projections.lock().expect("projections lock").clone();
-    let doc = report::build(&now.snap, &now.state, &now.timestamp, &now.first, &projections, settings(args));
+fn write_report(args: &Args, horizons: &[(String, u64)], now: &Current, shared: Option<&Shared>) -> Result<()> {
+    let exact = shared.map(|s| s.projections.lock().expect("projections lock").clone());
+    let doc = report::build(
+        &now.snap,
+        &now.state,
+        &now.timestamp,
+        &now.first,
+        horizons,
+        &now.fast,
+        exact.as_ref(),
+        settings(args, horizons),
+    );
     let path = args.out.join("dtaostats.json");
     write_atomic(&path, &serde_json::to_vec(&doc)?)?;
     log::debug!("wrote {}", path.display());
     Ok(())
 }
 
-/// Report the current state, start the scenario workers, take a new
-/// snapshot for every new finalized block and rewrite the report whenever
-/// either changes. Without `--loop`, stop once both scenarios reached four
-/// weeks.
+/// Report every new finalized block (state, next block, fast projections).
+/// With `--exact`, scenario workers also run the runtime's own block_step
+/// through every horizon and the report is rewritten when one lands.
+/// Without `--loop`, one report (and, with `--exact`, until those are done).
 fn run(rpc: &mut Rpc, args: &Args, plan: &mut Plan) -> Result<()> {
+    let horizons = project::horizons(&args.horizons);
+    anyhow::ensure!(!horizons.is_empty(), "--horizons needs at least one horizon of a day or more");
     let shared = Arc::new(Shared::new(projection_plan_path(args))?);
-    let once = !args.run_loop;
-    let mut now = current(rpc, args, plan, args.block)?;
+    let exact = args.exact.then_some(&*shared);
+    let mut now = current(rpc, args, plan, &horizons, args.block)?;
     let first_block = now.snap.block;
-    shared.publish_snapshot(now.snap.clone());
-    write_report(args, &now, &shared)?;
-    log::info!("wrote {}; projections follow as the runtime gets there", args.out.join("dtaostats.json").display());
+    write_report(args, &horizons, &now, exact)?;
+    log::info!("wrote {}", args.out.join("dtaostats.json").display());
+    if !args.run_loop && !args.exact {
+        return Ok(());
+    }
 
     let (events, landed) = mpsc::channel();
-    let scenarios = [Scenario::NoTrade, Scenario::SellPressure { root_sell_share: args.root_sell_share }];
-    for scenario in scenarios {
-        let (rpc, shared, events) = (rpc.clone(), shared.clone(), events.clone());
-        std::thread::Builder::new()
-            .name(scenario.name().into())
-            .spawn(move || project::work(scenario, rpc, shared, events, once))?;
+    let keep_open = (!args.exact).then(|| events.clone());
+    if args.exact {
+        shared.publish_snapshot(now.snap.clone());
+        for scenario in scenarios(args) {
+            let (horizons, rpc, shared, events) = (horizons.clone(), rpc.clone(), shared.clone(), events.clone());
+            let once = !args.run_loop;
+            std::thread::Builder::new()
+                .name(scenario.name().into())
+                .spawn(move || project::work(scenario, horizons, rpc, shared, events, once))?;
+        }
     }
     drop(events);
 
@@ -203,21 +250,30 @@ fn run(rpc: &mut Rpc, args: &Args, plan: &mut Plan) -> Result<()> {
     loop {
         match landed.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(()) => {
-                write_report(args, &now, &shared)?;
-                let projections = shared.projections.lock().expect("projections lock");
-                if once && projections.complete_since(first_block, scenarios.len()) {
-                    log::info!("all projections done; wrote {}", args.out.join("dtaostats.json").display());
+                write_report(args, &horizons, &now, exact)?;
+                let done = shared.projections.lock().expect("projections lock").complete_since(
+                    first_block,
+                    scenarios(args).len(),
+                    &horizons,
+                );
+                if !args.run_loop && done {
+                    log::info!("exact projections done; wrote {}", args.out.join("dtaostats.json").display());
                     return Ok(());
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
                 next = Instant::now() + interval;
+                if !args.run_loop {
+                    continue;
+                }
                 match rpc.finalized_head().and_then(|h| rpc.block_number(&h)) {
-                    Ok(head) if head != now.snap.block => match current(rpc, args, plan, Some(head)) {
+                    Ok(head) if head != now.snap.block => match current(rpc, args, plan, &horizons, Some(head)) {
                         Ok(fresh) => {
                             now = fresh;
-                            shared.publish_snapshot(now.snap.clone());
-                            write_report(args, &now, &shared)?;
+                            if args.exact {
+                                shared.publish_snapshot(now.snap.clone());
+                            }
+                            write_report(args, &horizons, &now, exact)?;
                         }
                         Err(e) => log::error!("update failed: {e:#}"),
                     },
@@ -227,6 +283,7 @@ fn run(rpc: &mut Rpc, args: &Args, plan: &mut Plan) -> Result<()> {
             }
             Err(RecvTimeoutError::Disconnected) => bail!("the projection workers stopped"),
         }
+        let _ = &keep_open;
     }
 }
 

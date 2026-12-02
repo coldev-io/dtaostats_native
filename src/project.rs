@@ -21,9 +21,26 @@ use crate::rpc::Rpc;
 use crate::sim::{self, BLOCKS_PER_DAY, Run, Scenario, SubnetSample};
 use crate::state::{self, Plan, Snapshot};
 
-/// Reported horizons, in blocks.
-pub const HORIZONS: [(&str, u64); 3] =
-    [("day", BLOCKS_PER_DAY), ("week", 7 * BLOCKS_PER_DAY), ("four_weeks", 28 * BLOCKS_PER_DAY)];
+/// Horizons (in days) as report keys and blocks. 1, 7 and 28 days keep the
+/// names the page reads (`day`, `week`, `four_weeks`); others are `<n>d`.
+pub fn horizons(days: &[u64]) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = days
+        .iter()
+        .filter(|d| **d > 0)
+        .map(|&d| {
+            let name = match d {
+                1 => "day".to_string(),
+                7 => "week".to_string(),
+                28 => "four_weeks".to_string(),
+                _ => format!("{d}d"),
+            };
+            (name, d * BLOCKS_PER_DAY)
+        })
+        .collect();
+    out.sort_by_key(|(_, blocks)| *blocks);
+    out.dedup();
+    out
+}
 
 /// Rounds of the horizon probe before day one.
 const PROBE_ROUNDS: usize = 6;
@@ -62,7 +79,7 @@ impl Horizon {
 /// The newest result for each scenario and horizon.
 #[derive(Clone, Debug, Default)]
 pub struct Projections {
-    pub by_scenario: BTreeMap<&'static str, BTreeMap<&'static str, Horizon>>,
+    pub by_scenario: BTreeMap<&'static str, BTreeMap<String, Horizon>>,
 }
 
 impl Projections {
@@ -71,12 +88,12 @@ impl Projections {
     }
 
     /// Whether every horizon of every scenario was computed from `block` or later.
-    pub fn complete_since(&self, block: u64, scenarios: usize) -> bool {
+    pub fn complete_since(&self, block: u64, scenarios: usize, horizons: &[(String, u64)]) -> bool {
         self.by_scenario.len() == scenarios
             && self
                 .by_scenario
                 .values()
-                .all(|h| HORIZONS.iter().all(|(name, _)| h.get(name).is_some_and(|x| x.from_block >= block)))
+                .all(|h| horizons.iter().all(|(name, _)| h.get(name).is_some_and(|x| x.from_block >= block)))
     }
 }
 
@@ -219,7 +236,14 @@ fn start_run(
 
 /// A scenario worker: runs from the newest snapshot through every horizon,
 /// publishing each, and starts again. With `once`, stops after one run.
-pub fn work(scenario: Scenario, mut rpc: Rpc, shared: Arc<Shared>, events: Sender<()>, once: bool) {
+pub fn work(
+    scenario: Scenario,
+    horizons: Vec<(String, u64)>,
+    mut rpc: Rpc,
+    shared: Arc<Shared>,
+    events: Sender<()>,
+    once: bool,
+) {
     let mut last = 0;
     loop {
         let snap = shared.snapshot_after(last);
@@ -229,9 +253,12 @@ pub fn work(scenario: Scenario, mut rpc: Rpc, shared: Arc<Shared>, events: Sende
             continue;
         };
         let start = run.start().clone();
-        for (name, blocks) in HORIZONS {
+        for (name, blocks) in &horizons {
+            let blocks = *blocks;
             let end = if blocks == BLOCKS_PER_DAY {
                 day.clone()
+            } else if blocks < BLOCKS_PER_DAY {
+                continue; // day one has passed it already
             } else {
                 match run.advance_to(blocks) {
                     Ok(end) => end,
@@ -249,7 +276,7 @@ pub fn work(scenario: Scenario, mut rpc: Rpc, shared: Arc<Shared>, events: Sende
                 .by_scenario
                 .entry(scenario.name())
                 .or_default()
-                .insert(name, horizon);
+                .insert(name.clone(), horizon);
             log::info!(
                 "{}: {name} from block {} done after {:.0} s ({} node calls while running)",
                 scenario.name(),
@@ -273,5 +300,18 @@ pub fn work(scenario: Scenario, mut rpc: Rpc, shared: Arc<Shared>, events: Sende
         if once {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn horizons_keep_the_page_names() {
+        let h = horizons(&[28, 1, 7, 3, 7]);
+        let names: Vec<&str> = h.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["day", "3d", "week", "four_weeks"]);
+        assert_eq!(h[3].1, 28 * BLOCKS_PER_DAY);
     }
 }
