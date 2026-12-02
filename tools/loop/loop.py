@@ -662,9 +662,12 @@ def settings(argv=None, env=None):
         env["MAX_CALLS"] = str(args.max_calls)
     if args.no_sim:
         env["SIM_CMD"] = "off"
-    for name in config.CHOICES:
-        if getattr(args, name) is not None:
-            env[name] = getattr(args, name)
+    for name, (allowed, _) in config.CHOICES.items():
+        value = getattr(args, name)
+        if value is not None and not value.strip():  # a blank flag is refused, not taken as unset
+            raise config.ConfigError(f"{name} must be one of {', '.join(allowed)}, not {value!r}")
+        if value is not None:
+            env[name] = value
     return config.load(env)
 
 
