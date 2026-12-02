@@ -40,6 +40,10 @@ import math
 import re
 import sys
 
+# The spec whose runtime source the emit and drain rules below were written from. Another spec is
+# still checked, with one WARN line: a person compares these rules with that spec's source.
+RULES_SPEC = 497
+
 # The 13 counters, in output order: (item, value type, phase). The phase says where block_step
 # (coinbase/block_step.rs) writes the item in block B+1, and so how it is compared:
 #   gate       one global value with no netuid; always compared;
@@ -393,6 +397,9 @@ def run(seed_path, cand_path, child_path, spec=None):
         raise BadInput(f"seed: spec_version {seed['spec_version']}; the binary's runtime is spec {spec}")
     spec_from = "the binary" if spec is not None else "the seed"
     spec = seed["spec_version"]
+    if spec != RULES_SPEC:
+        print(f"WARN spec {spec}: the emit and drain rules here were written from the runtime source at "
+              f"spec {RULES_SPEC}; check them against the source of spec {spec}")
     if not isinstance(seed.get("hash"), str):
         raise BadInput("seed: hash is not a string")
     for doc, label in ((cand, "candidate"), (child, "child")):
