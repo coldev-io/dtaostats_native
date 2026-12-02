@@ -1476,6 +1476,39 @@ class SimResultFile(unittest.TestCase):
                 # read while the run goes on, the same file is carried (as not complete)
                 self.assertEqual(simrunner.parse_result(doc, (10, 20), 5)["horizons_reached"], [10, 20])
 
+    def test_only_a_saved_result_marked_complete_is_loaded(self):
+        runner, _ = self.runner()
+        cell = {"alpha_yield_pct": 1.0, "price_drop_pct": None, "reason": "r"}
+        sim = {"sim_block": 5, "sim_s": 1.5, "label": "b5", "horizons_reached": [10, 20],
+               "subnets": {"1": {"none": {"10": cell, "20": cell}}}}
+        runner._save(sim)
+        path = os.path.join(runner.dir, simrunner.LATEST)
+        saved = read_json(path)
+        self.assertIs(saved["complete"], True)
+        loaded = runner.load()
+        self.assertEqual((loaded["sim_block"], loaded["subnets"], loaded["complete"]), (5, sim["subnets"], True))
+        self.assertIs(runner.current, loaded)
+        # a file not marked complete (one an older build saved, partial results included) is not loaded
+        for bad in (False, "absent", "true", 1, None):
+            doc = {k: v for k, v in saved.items() if k != "complete"}
+            if bad != "absent":
+                doc["complete"] = bad
+            with open(path, "w") as f:
+                json.dump(doc, f)
+            runner.current = None
+            with self.subTest(complete=bad):
+                with self.assertLogs(loop.log, "WARNING") as logs:
+                    self.assertIsNone(runner.load())
+                self.assertIn("not complete: its meta.complete is not true", logs.output[0])
+                self.assertIsNone(runner.current)
+        for bad in ([], "x", 5):  # not an object: refused with one line, not a crash at start
+            with open(path, "w") as f:
+                json.dump(bad, f)
+            with self.subTest(saved=bad):
+                with self.assertLogs(loop.log, "WARNING") as logs:
+                    self.assertIsNone(runner.load())
+                self.assertIn("it is not a JSON object", logs.output[0])
+
     def test_no_checkpoint_is_read_while_a_complete_result_is_held_and_none_is_saved(self):
         runner, path = self.runner()
         upto = os.path.join(os.path.dirname(path), "sim-b5.upto-10.json")
@@ -2215,7 +2248,7 @@ class Simulation(unittest.TestCase):
         out = os.path.join(tempfile.mkdtemp(prefix="loop-test-"), "out")
         self.addCleanup(shutil.rmtree, os.path.dirname(out), True)
         os.makedirs(os.path.join(out, "sim"))
-        saved = {"sim_block": B - age, "sim_s": 12.5, "label": f"b{B - age}",
+        saved = {"complete": True, "sim_block": B - age, "sim_s": 12.5, "label": f"b{B - age}",
                  "horizons": [7200, 50400, 201600], "horizons_reached": [7200, 50400, 201600],
                  "subnets": {"1": {"none": {str(x): {"alpha_yield_pct": 2.0, "price_drop_pct": 0.5}
                                             for x in (7200, 50400, 201600)}}}}
@@ -2325,7 +2358,7 @@ class Simulation(unittest.TestCase):
                 out = os.path.join(tempfile.mkdtemp(prefix="loop-test-"), "out")
                 self.addCleanup(shutil.rmtree, os.path.dirname(out), True)
                 os.makedirs(os.path.join(out, "sim"))
-                saved = {"sim_block": B - age, "sim_s": 12.5, "label": f"b{B - age}",
+                saved = {"complete": True, "sim_block": B - age, "sim_s": 12.5, "label": f"b{B - age}",
                          "horizons": [7200, 50400, 201600], "horizons_reached": [7200, 50400, 201600],
                          "subnets": {"1": {"none": {str(x): {"alpha_yield_pct": 2.0, "price_drop_pct": 0.5}
                                                     for x in (7200, 50400, 201600)}}}}

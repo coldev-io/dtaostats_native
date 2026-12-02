@@ -18,7 +18,7 @@ It is not yet checked: the run's end checks (drains against epochs, bucket conse
 after the last checkpoint, and a run that fails them exits non-zero with no final file.
 
 A complete result is the final file of a run that exited 0, with meta.complete true (or the one
-saved in OUT_DIR/sim/latest.json). Once one is held it stays carried until the
+saved in OUT_DIR/sim/latest.json, marked complete). Once one is held it stays carried until the
 next complete result replaces it: the checkpoints of later runs are not read. Only while no
 complete result is held (a cold start, or nothing carried from latest.json) does the loop carry
 the running process's newest file present (the final one, else the checkpoint of the highest
@@ -30,9 +30,10 @@ checkpoint's meta.run_checks_pending when it has one. So a fresh start fills in 
 and a later run never blanks a horizon. A final file may also be rewritten in place as horizons are
 reached (with those reasons and meta.horizons_reached); each change is carried the same way. A
 carried result's meta.sim_block must be the run's block. Only a complete result is saved to
-latest.json (loaded again at start, so a restart keeps publishing it); a checkpoint never is. A
-run's final file whose meta.complete is not true is not complete: it is not used, the same as a
-final file that does not parse.
+latest.json, with "complete": true (loaded again at start, so a restart keeps publishing it); a
+checkpoint never is, and a latest.json not marked complete (older builds of this loop saved
+partial results there too) is not loaded. A run's final file whose meta.complete is not true is
+not complete: it is not used, the same as a final file that does not parse.
 When a run whose checkpoint was carried ends without a usable final file (a non-zero exit, no
 file, a final file that is not complete or does not parse, the time limit), what was carried
 before the run started is put back; when that was nothing, every cell is null with a reason that
@@ -110,8 +111,8 @@ def _number_or_null(x):
 def parse_result(doc, horizons, block=None, complete=False):
     """{"sim_block": B, "subnets": {...}, "horizons_reached": [...]} keeping the configured horizons
     only; BadResult if the result does not hold every configured horizon in the agreed shape, or (with
-    `block`) if its meta.sim_block is not that block, or (with complete=True: a run's final file) if
-    its meta.complete is not true. A checkpoint (meta.complete false) holds only
+    `block`) if its meta.sim_block is not that block, or (with complete=True: a run's final file, or
+    the saved result) if its meta.complete is not true. A checkpoint (meta.complete false) holds only
     the horizons its meta.horizons lists, each a configured one: those are the reached ones (meta.horizons
     wins over any meta.horizons_reached), and every other configured horizon is filled in with both
     values null and the reason "not reached yet". A checkpoint's meta.run_checks_pending, when it has
@@ -222,9 +223,12 @@ class SimRunner:
             return None
         try:
             saved = _strict_json(path)
+            if not isinstance(saved, dict):
+                raise BadResult("it is not a JSON object")
             sim = parse_result({"meta": {"sim_block": saved.get("sim_block"),
+                                         "complete": saved.get("complete"),
                                          "horizons_reached": saved.get("horizons_reached")},
-                                "subnets": saved.get("subnets")}, self.horizons)
+                                "subnets": saved.get("subnets")}, self.horizons, complete=True)
             sim["sim_s"] = float(saved["sim_s"])
             sim["label"] = str(saved.get("label"))
             sim["complete"] = True  # only a complete result is saved
@@ -422,7 +426,8 @@ class SimRunner:
         return tail[-chars:] or "(no error output)"
 
     def _save(self, sim):
-        data = json.dumps({"sim_block": sim["sim_block"], "sim_s": sim["sim_s"], "label": sim["label"],
+        data = json.dumps({"complete": True,  # load() takes only a file marked complete
+                           "sim_block": sim["sim_block"], "sim_s": sim["sim_s"], "label": sim["label"],
                            "horizons": list(self.horizons), "horizons_reached": sim["horizons_reached"],
                            "subnets": sim["subnets"]},
                           sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
