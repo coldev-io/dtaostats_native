@@ -1,38 +1,63 @@
-//! The drain observer of `run --drain-log`: the validator alpha drained at each epoch.
+//! The drain observer: the pending emission drained at each epoch, per watched item.
 //!
 //! In spec 497, run_coinbase (pallets/subtensor/src/coinbase/run_coinbase.rs) first accrues, for
-//! every subnet it emits to, PendingValidatorEmission[n] += the validator slot after root's
-//! carve-off (emit_to_subnets, rc:357-397; the write is the mutate at rc:394). Then drain_pending
-//! (rc:68) walks every subnet: it first bumps BlocksSinceLastStep[n] (rc:479), and for each subnet
-//! whose epoch runs it reads PendingValidatorEmission[n] and writes ZERO (rc:509-510). So the value
-//! a zero write overwrites in the drain phase of block t is the validator alpha drained at t.
+//! every subnet it emits to (emit_to_subnets, run_coinbase.rs:62 -> :289):
+//! - PendingServerEmission[n] += the miner slot (the mutate at :379, every emitting subnet);
+//! - PendingValidatorEmission[n] += the validator slot after root's carve-off (:394, every
+//!   emitting subnet);
+//! - PendingRootAlphaDivs[n] += root's share (:400), only while the root sell flag is on; with
+//!   the flag off root's share is recycled at once (:405) and nothing accrues.
 //!
-//! `DrainExt` forwards every Externalities call unchanged to the inner externalities (the shape of
-//! S4b's CountExt). For each write to a key under PendingValidatorEmission's 32-byte prefix (set,
-//! clear, place) it records (netuid, old value read from the inner ext before the write, new
-//! value). The block's first write under BlocksSinceLastStep's prefix marks the start of the drain
-//! phase. Writes inside a storage transaction that is rolled back are dropped with it.
-//! `analyze_block` turns one block's record into drain rows and checks it.
+//! Then drain_pending (:70 -> :458) walks every subnet: it first bumps BlocksSinceLastStep[n]
+//! (:479), and for each subnet whose epoch runs it reads each pending and writes ZERO (:506-516).
+//! So the value a zero write overwrites in the drain phase of block t is that item's alpha
+//! drained at t.
+//!
+//! `DrainExt` forwards every Externalities call unchanged to the inner externalities. For each
+//! write to a key under one of the watched 32-byte item prefixes (set, clear, place) it records
+//! (item, netuid, old value read from the inner ext before the write, new value). The block's
+//! first write under BlocksSinceLastStep's prefix marks the start of the drain phase. Writes
+//! inside a storage transaction that is rolled back are dropped with it. `analyze_item` turns one
+//! block's record into drain rows for one item and checks it.
+//!
+//! Optionally `DrainExt` also feeds a `ReadLog`: the reads of keys the seed never held.
 
 use sp_core::storage::{ChildInfo, StateVersion, TrackedStorageKey};
 use sp_externalities::{Extension, ExtensionStore, Externalities, MultiRemovalResults};
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+/// Item index of PendingValidatorEmission in a trace built by `Trace::new`, and the first
+/// item of the pending set.
+pub const VALIDATOR: u8 = 0;
+/// PendingServerEmission in the pending set.
+pub const SERVER: u8 = 1;
+/// PendingRootAlphaDivs in the pending set.
+pub const ROOT: u8 = 2;
+
+/// One watched storage item: its 32-byte prefix and the length of its keys. The netuid is the
+/// key's last two bytes (Identity and Twox64Concat maps of NetUid both end with it).
+#[derive(Clone, Debug)]
+pub struct Watched {
+    pub name: &'static str,
+    pub prefix: Vec<u8>,
+    pub key_len: usize,
+}
 
 /// One recorded event, in the order the runtime did it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ev {
-    /// A write to PendingValidatorEmission[netuid]. Values in rao; an absent key reads as 0
-    /// (ValueQuery, DefaultZeroAlpha); `removed` = the write deleted the key (new = 0).
-    Write { netuid: u16, old: u64, new: u64, removed: bool },
-    /// The block's first write under BlocksSinceLastStep (drain_pending, rc:479).
+    /// A write to a watched item. Values in rao; an absent key reads as 0 (ValueQuery,
+    /// DefaultZeroAlpha); `removed` = the write deleted the key (new = 0).
+    Write { item: u8, netuid: u16, old: u64, new: u64, removed: bool },
+    /// The block's first write under BlocksSinceLastStep (drain_pending, run_coinbase.rs:479).
     PhaseMark,
-    /// Anything else that touches the PendingValidatorEmission prefix (never expected).
+    /// Anything else that touches a watched prefix (never expected).
     Unexpected(String),
 }
 
-/// One drain: block, netuid, the validator alpha drained (rao).
+/// One drain: block, netuid, the alpha drained (rao).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrainRow {
     pub block: u32,
@@ -49,7 +74,7 @@ pub fn csv_row(d: &DrainRow) -> String {
 
 /// The record of the current block plus the transaction marks (shared by DrainExt and the run).
 pub struct Trace {
-    pve: Vec<u8>,
+    pub items: Vec<Watched>,
     bsls: Vec<u8>,
     pub evs: Vec<Ev>,
     mark_pos: Option<usize>,
@@ -58,11 +83,22 @@ pub struct Trace {
 }
 
 impl Trace {
-    /// `pve`, `bsls`: the 32-byte prefixes of SubtensorModule.PendingValidatorEmission and
-    /// SubtensorModule.BlocksSinceLastStep.
+    /// The validator observer of `run --drain-log`: `pve`, `bsls` are the 32-byte prefixes of
+    /// SubtensorModule.PendingValidatorEmission and SubtensorModule.BlocksSinceLastStep.
     pub fn new(pve: Vec<u8>, bsls: Vec<u8>) -> Self {
-        assert!(pve.len() == 32 && bsls.len() == 32, "32-byte item prefixes");
-        Trace { pve, bsls, evs: Vec::new(), mark_pos: None, tx: Vec::new(), rolled_back: 0 }
+        Self::with_items(vec![Watched { name: "PendingValidatorEmission", prefix: pve, key_len: 34 }], bsls)
+    }
+
+    /// A trace over any watched items (item index = position in `items`).
+    pub fn with_items(items: Vec<Watched>, bsls: Vec<u8>) -> Self {
+        assert!(items.iter().all(|w| w.prefix.len() == 32) && bsls.len() == 32, "32-byte item prefixes");
+        assert!(items.len() < 256, "item index fits a u8");
+        Trace { items, bsls, evs: Vec::new(), mark_pos: None, tx: Vec::new(), rolled_back: 0 }
+    }
+
+    /// The watched item a key belongs to.
+    pub fn item_of(&self, key: &[u8]) -> Option<usize> {
+        self.items.iter().position(|w| key.starts_with(&w.prefix))
     }
 
     /// The events since the last take (the block's record); the phase mark is reset with them.
@@ -90,17 +126,25 @@ impl Trace {
         }
     }
 
-    fn on_write(&mut self, key: &[u8], old: Option<Option<Vec<u8>>>, new: Option<&[u8]>) {
-        if key.starts_with(&self.pve) {
-            let old = old.expect("old value read for a PendingValidatorEmission key");
-            let ev = match (key.len(), u64_of(old.as_deref()), u64_of(new)) {
-                (34, Some(o), Some(n)) => Ev::Write {
-                    netuid: u16::from_le_bytes([key[32], key[33]]),
+    pub fn on_write(&mut self, key: &[u8], old: Option<Option<Vec<u8>>>, new: Option<&[u8]>) {
+        if let Some(i) = self.item_of(key) {
+            let old = old.expect("old value read for a watched key");
+            let w = &self.items[i];
+            let len = key.len();
+            let ev = match (len == w.key_len, u64_of(old.as_deref()), u64_of(new)) {
+                (true, Some(o), Some(n)) => Ev::Write {
+                    item: i as u8,
+                    netuid: u16::from_le_bytes([key[len - 2], key[len - 1]]),
                     old: o,
                     new: n,
                     removed: new.is_none(),
                 },
-                (len, o, n) => Ev::Unexpected(format!("write key_len={len} old_ok={} new_ok={}", o.is_some(), n.is_some())),
+                (_, o, n) => Ev::Unexpected(format!(
+                    "write on {} key_len={len} old_ok={} new_ok={}",
+                    w.name,
+                    o.is_some(),
+                    n.is_some()
+                )),
             };
             self.evs.push(ev);
         } else if key.starts_with(&self.bsls) && self.mark_pos.is_none() {
@@ -122,29 +166,37 @@ fn u64_of(v: Option<&[u8]>) -> Option<u64> {
 #[derive(Debug, Default)]
 pub struct BlockResult {
     pub drains: Vec<DrainRow>,
+    /// The accrual-phase writes: netuid -> (old, new).
+    pub accrual: BTreeMap<u16, (u64, u64)>,
     pub accruals: u32,
     /// Accrual-phase writes that wrote 0 (0 -> 0): a zero accrual, not a drain.
     pub zero_accruals: u32,
     /// Drains whose block had no accrual write for that netuid (subnets outside the emit set:
-    /// rc:394 runs over subnets_to_emit_to only, drain_pending over every subnet).
+    /// run_coinbase.rs:394 runs over subnets_to_emit_to only, drain_pending over every subnet).
     pub no_accrual: Vec<u16>,
     /// Human-readable trail of each drain: accrual old -> new, drain old -> 0.
     pub trails: Vec<String>,
     pub errors: Vec<String>,
 }
 
-/// Classify one block's record. `stepped`: the netuids with LastMechansimStepBlock == t after the
-/// step (written for every drained netuid, rc:574). Rules (each failure is an error line):
-/// - before the phase mark (accrual phase): one write per netuid at most, new >= old;
+/// Classify one block's record for PendingValidatorEmission (item 0 of the trace).
+pub fn analyze_block(t: u32, evs: &[Ev], stepped: &[u16]) -> BlockResult {
+    analyze_item(t, evs, stepped, VALIDATOR, "PendingValidatorEmission")
+}
+
+/// Classify one block's record for one watched item. `stepped`: the netuids with
+/// LastMechansimStepBlock == t after the step (written for every drained netuid,
+/// run_coinbase.rs:574). Rules (each failure is an error line):
+/// - before the phase mark (accrual phase): one write per netuid at most, new >= old, never a
+///   remove;
 /// - after it (drain phase): one write per netuid at most, and it must write zero (or remove):
 ///   that write is the drain, and the value it overwrites (old) is the drained alpha;
 /// - when the netuid also had an accrual in t, the trail is [x -> x+acc] then [x+acc -> 0]:
 ///   the drain's old value equals the accrual's new value;
 /// - the drained netuids equal `stepped`, one to one.
-pub fn analyze_block(t: u32, evs: &[Ev], stepped: &[u16]) -> BlockResult {
+pub fn analyze_item(t: u32, evs: &[Ev], stepped: &[u16], item: u8, name: &str) -> BlockResult {
     let mut r = BlockResult::default();
     let mut drain_phase = false;
-    let mut accrual: BTreeMap<u16, (u64, u64)> = BTreeMap::new();
     let mut drained: BTreeSet<u16> = BTreeSet::new();
     for ev in evs {
         match ev {
@@ -154,50 +206,50 @@ pub fn analyze_block(t: u32, evs: &[Ev], stepped: &[u16]) -> BlockResult {
                 }
                 drain_phase = true;
             }
-            Ev::Unexpected(s) => r.errors.push(format!("block {t}: unexpected PendingValidatorEmission access: {s}")),
-            Ev::Write { netuid, old, new, removed } if !drain_phase => {
+            Ev::Unexpected(s) => r.errors.push(format!("block {t}: unexpected access to a watched item: {s}")),
+            Ev::Write { item: i, .. } if *i != item => {}
+            Ev::Write { netuid, old, new, removed, .. } if !drain_phase => {
                 if *removed || new < old {
-                    r.errors.push(format!("block {t} netuid {netuid}: accrual-phase write {old} -> {new} removed={removed}"));
+                    r.errors.push(format!("block {t} netuid {netuid}: {name} accrual-phase write {old} -> {new} removed={removed}"));
                 }
-                if accrual.insert(*netuid, (*old, *new)).is_some() {
-                    r.errors.push(format!("block {t} netuid {netuid}: second accrual write"));
+                if r.accrual.insert(*netuid, (*old, *new)).is_some() {
+                    r.errors.push(format!("block {t} netuid {netuid}: {name} second accrual write"));
                 }
                 r.accruals += 1;
                 if *new == 0 {
                     r.zero_accruals += 1;
                 }
             }
-            Ev::Write { netuid, old, new, removed } => {
+            Ev::Write { netuid, old, new, removed, .. } => {
                 // The zero-write rule: a drain-phase write of zero (or a remove) is the drain, and
                 // the value it overwrites is the drained alpha.
                 if *new != 0 {
-                    r.errors.push(format!("block {t} netuid {netuid}: drain-phase write {old} -> {new} is not a zero write"));
+                    r.errors.push(format!("block {t} netuid {netuid}: {name} drain-phase write {old} -> {new} is not a zero write"));
                     continue;
                 }
                 if !drained.insert(*netuid) {
-                    r.errors.push(format!("block {t} netuid {netuid}: second drain write"));
+                    r.errors.push(format!("block {t} netuid {netuid}: {name} second drain write"));
                     continue;
                 }
                 let row = DrainRow { block: t, netuid: *netuid, drained_rao: *old };
-                match accrual.get(netuid) {
+                let how = if *removed { " (remove)" } else { "" };
+                match r.accrual.get(netuid) {
                     Some(&(a_old, a_new)) => {
                         if row.drained_rao != a_new {
                             r.errors.push(format!(
-                                "block {t} netuid {netuid}: drained {} != the accrual's new value {a_new}",
+                                "block {t} netuid {netuid}: {name} drained {} != the accrual's new value {a_new}",
                                 row.drained_rao
                             ));
                         }
                         r.trails.push(format!(
-                            "block={t} netuid={netuid} accrual={a_old}->{a_new} drain={old}->0{} drained_rao={}",
-                            if *removed { " (remove)" } else { "" },
+                            "block={t} netuid={netuid} accrual={a_old}->{a_new} drain={old}->0{how} drained_rao={}",
                             row.drained_rao
                         ));
                     }
                     None => {
                         r.no_accrual.push(*netuid);
                         r.trails.push(format!(
-                            "block={t} netuid={netuid} accrual=none drain={old}->0{} drained_rao={}",
-                            if *removed { " (remove)" } else { "" },
+                            "block={t} netuid={netuid} accrual=none drain={old}->0{how} drained_rao={}",
                             row.drained_rao
                         ));
                     }
@@ -211,7 +263,7 @@ pub fn analyze_block(t: u32, evs: &[Ev], stepped: &[u16]) -> BlockResult {
         let only_drain: Vec<&u16> = drained.difference(&stepped).collect();
         let only_step: Vec<&u16> = stepped.difference(&drained).collect();
         r.errors.push(format!(
-            "block {t}: drains vs LastMechansimStepBlock == t differ: drained only {only_drain:?}, stepped only {only_step:?}"
+            "block {t}: {name} drains vs LastMechansimStepBlock == t differ: drained only {only_drain:?}, stepped only {only_step:?}"
         ));
     }
     r
@@ -224,6 +276,8 @@ pub struct RunTotals {
     pub drains: u64,
     pub drain_blocks: u64,
     pub netuids: BTreeSet<u16>,
+    /// Drains per netuid, for the run-level check against the epochs that ran.
+    pub per_netuid: BTreeMap<u16, u64>,
     pub drained_rao: u128,
     pub accruals: u64,
     pub zero_accruals: u64,
@@ -244,6 +298,7 @@ impl RunTotals {
         for d in &r.drains {
             self.drains += 1;
             self.netuids.insert(d.netuid);
+            *self.per_netuid.entry(d.netuid).or_default() += 1;
             self.drained_rao += u128::from(d.drained_rao);
         }
         self.rows.extend(r.drains);
@@ -264,19 +319,139 @@ impl RunTotals {
     }
 }
 
+/// The run-level check: with the observer on, the drains seen per netuid must equal the epochs
+/// that ran per netuid (LastMechansimStepBlock == t after each block, counted without the
+/// observer). Returns one error line per netuid that differs.
+pub fn drains_vs_epochs(drains: &BTreeMap<u16, u64>, epochs: &BTreeMap<u16, u64>) -> Vec<String> {
+    let keys: BTreeSet<u16> = drains.keys().chain(epochs.keys()).copied().collect();
+    keys.into_iter()
+        .filter_map(|n| {
+            let (d, e) = (drains.get(&n).copied().unwrap_or(0), epochs.get(&n).copied().unwrap_or(0));
+            (d != e).then(|| format!("netuid {n}: {d} drain(s) seen, {e} epoch(s) ran"))
+        })
+        .collect()
+}
+
+/// Reads of keys the seed never held. A read counts when its key is not in the seed (neither
+/// present nor read-and-absent), not under a prefix the seed read in full, not written or
+/// cleared earlier in the run, and the log is on (the harness turns it on around chain code
+/// only). Iterations (next_key) are counted apart, per item.
+pub struct ReadLog {
+    seed_keys: HashSet<Vec<u8>>,
+    full: Vec<Vec<u8>>,
+    written: HashSet<Vec<u8>>,
+    cleared: Vec<Vec<u8>>,
+    pub on: bool,
+    pub block: u32,
+    /// The width of a block range in the per-range counts.
+    pub range: u32,
+    pub first: u32,
+    /// Per item (its 32-byte prefix, or the whole key when shorter).
+    pub items: BTreeMap<Vec<u8>, ItemReads>,
+}
+
+#[derive(Default, Debug)]
+pub struct ItemReads {
+    pub reads: u64,
+    pub keys: BTreeSet<Vec<u8>>,
+    pub first_block: u32,
+    pub last_block: u32,
+    /// Range start block -> reads.
+    pub by_range: BTreeMap<u32, u64>,
+    pub iters: u64,
+}
+
+impl ReadLog {
+    /// `seed_keys`: every key the run started with (the seed's keys, null ones included, and the
+    /// harness's own setup keys); `full`: the prefixes the seed read in full; `first`: the first
+    /// simulated block; `range`: the width of a block range.
+    pub fn new(seed_keys: HashSet<Vec<u8>>, full: Vec<Vec<u8>>, first: u32, range: u32) -> Self {
+        assert!(range > 0, "block range width");
+        ReadLog {
+            seed_keys,
+            full,
+            written: HashSet::new(),
+            cleared: Vec::new(),
+            on: false,
+            block: first,
+            range,
+            first,
+            items: BTreeMap::new(),
+        }
+    }
+
+    fn covered(&self, key: &[u8]) -> bool {
+        self.seed_keys.contains(key)
+            || self.written.contains(key)
+            || self.full.iter().any(|p| key.starts_with(p))
+            || self.cleared.iter().any(|p| key.starts_with(p))
+    }
+
+    fn entry(&mut self, key: &[u8]) -> &mut ItemReads {
+        let id = key[..key.len().min(32)].to_vec();
+        let b = self.block;
+        self.items.entry(id).or_insert_with(|| ItemReads { first_block: b, last_block: b, ..Default::default() })
+    }
+
+    pub fn on_read(&mut self, key: &[u8]) {
+        if !self.on || self.covered(key) {
+            return;
+        }
+        let b = self.block;
+        let start = self.first + (b - self.first) / self.range * self.range;
+        let e = self.entry(key);
+        e.reads += 1;
+        e.keys.insert(key.to_vec());
+        e.last_block = b;
+        *e.by_range.entry(start).or_default() += 1;
+    }
+
+    pub fn on_iter(&mut self, key: &[u8]) {
+        if !self.on || self.full.iter().any(|p| key.starts_with(p)) {
+            return;
+        }
+        self.entry(key).iters += 1;
+    }
+
+    pub fn on_write(&mut self, key: &[u8]) {
+        if !self.seed_keys.contains(key) && !self.written.contains(key) {
+            self.written.insert(key.to_vec());
+        }
+    }
+
+    pub fn on_clear_prefix(&mut self, prefix: &[u8]) {
+        if !self.cleared.iter().any(|p| p.as_slice() == prefix) {
+            self.cleared.push(prefix.to_vec());
+        }
+    }
+}
+
 /// Forwards every Externalities / ExtensionStore call to `inner` unchanged. The only extra work:
-/// before a write under one of the two watched prefixes, a read of the old value from `inner`
-/// (PendingValidatorEmission only), and a push to `tr`.
+/// before a write under a watched prefix, a read of the old value from `inner` and a push to
+/// `tr`; with `rl`, each read and write is also reported to the unseeded-read log.
 pub struct DrainExt<'a> {
     pub inner: &'a mut dyn Externalities,
     pub tr: &'a RefCell<Trace>,
+    pub rl: Option<&'a RefCell<ReadLog>>,
 }
 
 impl DrainExt<'_> {
     /// The old value, read from the inner ext before the write; None when the key is not watched.
-    fn old_if_pve(&mut self, key: &[u8]) -> Option<Option<Vec<u8>>> {
-        let watched = key.starts_with(&self.tr.borrow().pve);
+    fn old_if_watched(&mut self, key: &[u8]) -> Option<Option<Vec<u8>>> {
+        let watched = self.tr.borrow().item_of(key).is_some();
         watched.then(|| self.inner.storage(key))
+    }
+
+    fn note_read(&mut self, key: &[u8]) {
+        if let Some(rl) = self.rl {
+            rl.borrow_mut().on_read(key);
+        }
+    }
+
+    fn note_write(&mut self, key: &[u8]) {
+        if let Some(rl) = self.rl {
+            rl.borrow_mut().on_write(key);
+        }
     }
 }
 
@@ -301,9 +476,11 @@ impl Externalities for DrainExt<'_> {
         self.inner.set_offchain_storage(key, value)
     }
     fn storage(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        self.note_read(key);
         self.inner.storage(key)
     }
     fn storage_hash(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        self.note_read(key);
         self.inner.storage_hash(key)
     }
     fn child_storage_hash(&mut self, child_info: &ChildInfo, key: &[u8]) -> Option<Vec<u8>> {
@@ -313,28 +490,34 @@ impl Externalities for DrainExt<'_> {
         self.inner.child_storage(child_info, key)
     }
     fn set_storage(&mut self, key: Vec<u8>, value: Vec<u8>) {
-        let old = self.old_if_pve(&key);
+        let old = self.old_if_watched(&key);
         self.tr.borrow_mut().on_write(&key, old, Some(&value));
+        self.note_write(&key);
         self.inner.set_storage(key, value)
     }
     fn set_child_storage(&mut self, child_info: &ChildInfo, key: Vec<u8>, value: Vec<u8>) {
         self.inner.set_child_storage(child_info, key, value)
     }
     fn clear_storage(&mut self, key: &[u8]) {
-        let old = self.old_if_pve(key);
+        let old = self.old_if_watched(key);
         self.tr.borrow_mut().on_write(key, old, None);
+        self.note_write(key);
         self.inner.clear_storage(key)
     }
     fn clear_child_storage(&mut self, child_info: &ChildInfo, key: &[u8]) {
         self.inner.clear_child_storage(child_info, key)
     }
     fn exists_storage(&mut self, key: &[u8]) -> bool {
+        self.note_read(key);
         self.inner.exists_storage(key)
     }
     fn exists_child_storage(&mut self, child_info: &ChildInfo, key: &[u8]) -> bool {
         self.inner.exists_child_storage(child_info, key)
     }
     fn next_storage_key(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        if let Some(rl) = self.rl {
+            rl.borrow_mut().on_iter(key);
+        }
         self.inner.next_storage_key(key)
     }
     fn next_child_storage_key(&mut self, child_info: &ChildInfo, key: &[u8]) -> Option<Vec<u8>> {
@@ -357,9 +540,13 @@ impl Externalities for DrainExt<'_> {
         {
             let mut tr = self.tr.borrow_mut();
             let n = prefix.len().min(32);
-            if prefix[..n] == tr.pve[..n] {
-                tr.evs.push(Ev::Unexpected(format!("clear_prefix len={}", prefix.len())));
+            if let Some(i) = tr.items.iter().position(|w| prefix[..n] == w.prefix[..n]) {
+                let name = tr.items[i].name;
+                tr.evs.push(Ev::Unexpected(format!("clear_prefix on {name} len={}", prefix.len())));
             }
+        }
+        if let Some(rl) = self.rl {
+            rl.borrow_mut().on_clear_prefix(prefix);
         }
         self.inner.clear_prefix(prefix, maybe_limit, maybe_cursor)
     }
@@ -373,8 +560,9 @@ impl Externalities for DrainExt<'_> {
         self.inner.clear_child_prefix(child_info, prefix, maybe_limit, maybe_cursor)
     }
     fn place_storage(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) {
-        let old = self.old_if_pve(&key);
+        let old = self.old_if_watched(&key);
         self.tr.borrow_mut().on_write(&key, old, value.as_deref());
+        self.note_write(&key);
         self.inner.place_storage(key, value)
     }
     fn place_child_storage(&mut self, child_info: &ChildInfo, key: Vec<u8>, value: Option<Vec<u8>>) {
@@ -389,10 +577,12 @@ impl Externalities for DrainExt<'_> {
     fn storage_append(&mut self, key: Vec<u8>, value: Vec<u8>) {
         {
             let mut tr = self.tr.borrow_mut();
-            if key.starts_with(&tr.pve) {
-                tr.evs.push(Ev::Unexpected("storage_append".into()));
+            if let Some(i) = tr.item_of(&key) {
+                let name = tr.items[i].name;
+                tr.evs.push(Ev::Unexpected(format!("storage_append on {name}")));
             }
         }
+        self.note_write(&key);
         self.inner.storage_append(key, value)
     }
     fn storage_start_transaction(&mut self) {
@@ -450,7 +640,7 @@ mod tests {
     use super::*;
 
     fn w(netuid: u16, old: u64, new: u64) -> Ev {
-        Ev::Write { netuid, old, new, removed: false }
+        Ev::Write { item: VALIDATOR, netuid, old, new, removed: false }
     }
 
     #[test]
@@ -477,7 +667,7 @@ mod tests {
     #[test]
     fn drain_without_accrual_and_remove() {
         // A subnet outside the emit set: no accrual write; its drain is a remove of 42.
-        let evs = [Ev::PhaseMark, Ev::Write { netuid: 57, old: 42, new: 0, removed: true }];
+        let evs = [Ev::PhaseMark, Ev::Write { item: VALIDATOR, netuid: 57, old: 42, new: 0, removed: true }];
         let r = analyze_block(1002, &evs, &[57]);
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(r.drains, vec![DrainRow { block: 1002, netuid: 57, drained_rao: 42 }]);
@@ -527,5 +717,111 @@ mod tests {
         // A value that is not 8 bytes is unexpected.
         tr.on_write(&key(&pve, 4), Some(None), Some(&[0u8; 4]));
         assert!(matches!(tr.take().0[..], [Ev::Unexpected(_)]));
+    }
+
+    #[test]
+    fn accrual_phase_remove_is_an_error() {
+        // A remove before the phase mark is never an accrual, even when the value was 0.
+        let rm = Ev::Write { item: VALIDATOR, netuid: 3, old: 0, new: 0, removed: true };
+        let e = analyze_block(1, &[rm, Ev::PhaseMark], &[]).errors;
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].contains("accrual-phase write 0 -> 0 removed=true"), "{e:?}");
+    }
+
+    #[test]
+    fn items_are_analyzed_apart() {
+        // Server (item 1) and root (item 2) writes of netuid 7 in one block: each item's drain
+        // is its own accrual's new value; the validator item sees no write of netuid 7.
+        let s = |old, new| Ev::Write { item: SERVER, netuid: 7, old, new, removed: false };
+        let r = |old, new| Ev::Write { item: ROOT, netuid: 7, old, new, removed: false };
+        let evs = [s(0, 11), r(5, 9), Ev::PhaseMark, s(11, 0), r(9, 0)];
+        let srv = analyze_item(50, &evs, &[7], SERVER, "PendingServerEmission");
+        assert!(srv.errors.is_empty(), "{:?}", srv.errors);
+        assert_eq!(srv.drains, vec![DrainRow { block: 50, netuid: 7, drained_rao: 11 }]);
+        assert_eq!(srv.accrual.get(&7), Some(&(0, 11)));
+        let root = analyze_item(50, &evs, &[7], ROOT, "PendingRootAlphaDivs");
+        assert!(root.errors.is_empty(), "{:?}", root.errors);
+        assert_eq!(root.drains, vec![DrainRow { block: 50, netuid: 7, drained_rao: 9 }]);
+        // The validator item saw no drain of netuid 7, yet it stepped: an error.
+        assert_eq!(analyze_block(50, &evs, &[7]).errors.len(), 1);
+    }
+
+    #[test]
+    fn drains_must_match_epochs_per_netuid() {
+        let m = |v: &[(u16, u64)]| v.iter().copied().collect::<BTreeMap<u16, u64>>();
+        assert!(drains_vs_epochs(&m(&[(1, 3), (2, 1)]), &m(&[(1, 3), (2, 1)])).is_empty());
+        // An observer that saw nothing (never wired) against epochs that ran.
+        let e = drains_vs_epochs(&m(&[]), &m(&[(1, 3), (2, 1)]));
+        assert_eq!(e, vec!["netuid 1: 0 drain(s) seen, 3 epoch(s) ran", "netuid 2: 0 drain(s) seen, 1 epoch(s) ran"]);
+        assert_eq!(drains_vs_epochs(&m(&[(4, 1)]), &m(&[])).len(), 1);
+    }
+
+    /// DrainExt over a real (empty) TestExternalities: every write path of a watched key is
+    /// recorded with the old value read from the inner ext; other keys are not.
+    #[test]
+    fn drain_ext_records_set_clear_and_place() {
+        let watched = [9u8; 32].to_vec();
+        let bsls = [8u8; 32].to_vec();
+        let key = |n: u16| [watched.clone(), n.to_le_bytes().to_vec()].concat();
+        let tr = RefCell::new(Trace::with_items(
+            vec![Watched { name: "W", prefix: watched.clone(), key_len: 34 }],
+            bsls.clone(),
+        ));
+        let mut t = sp_io::TestExternalities::new_empty();
+        let mut e = t.ext();
+        let mut de = DrainExt { inner: &mut e, tr: &tr, rl: None };
+        // An absent key: its old value reads as 0.
+        de.set_storage(key(1), 40u64.to_le_bytes().to_vec());
+        de.set_storage(key(1), 45u64.to_le_bytes().to_vec());
+        de.set_storage([bsls.clone(), vec![1, 0]].concat(), 1u64.to_le_bytes().to_vec());
+        // A clear (StorageMap::remove) and a place of None are removes of the old value.
+        de.clear_storage(&key(1));
+        de.set_storage(key(2), 7u64.to_le_bytes().to_vec());
+        de.place_storage(key(2), None);
+        // An unwatched key is not recorded.
+        de.set_storage([7u8; 34].to_vec(), vec![1]);
+        let (evs, open) = tr.borrow_mut().take();
+        assert_eq!(open, 0);
+        let wr = |netuid, old, new, removed| Ev::Write { item: 0, netuid, old, new, removed };
+        assert_eq!(
+            evs,
+            vec![
+                wr(1, 0, 40, false),
+                wr(1, 40, 45, false),
+                Ev::PhaseMark,
+                wr(1, 45, 0, true),
+                wr(2, 0, 7, false),
+                wr(2, 7, 0, true),
+            ]
+        );
+        // The writes reached the inner ext.
+        assert_eq!(de.storage(&key(1)), None);
+        assert_eq!(de.storage(&[7u8; 34]), Some(vec![1]));
+    }
+
+    #[test]
+    fn read_log_counts_only_unseeded_reads() {
+        let seeded: HashSet<Vec<u8>> = [vec![1u8; 34], vec![2u8; 34]].into_iter().collect();
+        let full = vec![[3u8; 32].to_vec()];
+        let mut rl = ReadLog::new(seeded, full, 100, 10);
+        rl.on_read(&[5u8; 34]); // off: not counted
+        rl.on = true;
+        rl.on_read(&[1u8; 34]); // in the seed
+        rl.on_read(&[3u8; 40]); // under a prefix read in full
+        rl.block = 101;
+        rl.on_read(&[5u8; 34]);
+        rl.on_read(&[5u8; 34]);
+        rl.block = 112;
+        rl.on_read(&[5u8; 33]);
+        rl.on_write(&[6u8; 34]);
+        rl.on_read(&[6u8; 34]); // written by the run first
+        rl.on_clear_prefix(&[4u8; 32]);
+        rl.on_read(&[4u8; 36]); // cleared by the run
+        rl.on_iter(&[5u8; 32]);
+        rl.on_iter(&[3u8; 32]); // a full prefix: not counted
+        assert_eq!(rl.items.len(), 1);
+        let it = &rl.items[&[5u8; 32].to_vec()];
+        assert_eq!((it.reads, it.keys.len(), it.first_block, it.last_block, it.iters), (3, 2, 101, 112, 1));
+        assert_eq!(it.by_range.iter().map(|(a, b)| (*a, *b)).collect::<Vec<_>>(), vec![(100, 2), (110, 1)]);
     }
 }
