@@ -191,7 +191,7 @@ State options for every command: `--rpc URL` (env `DTAOSTATS_RPC`, default
 `ws://127.0.0.1:9944`), `--at BLOCK`, `--snapshot FILE`, `--full`, `--cache-dir DIR`
 (env `DTAOSTATS_CACHE`, default `data`); `report` and `serve` take `--json-extras`.
 `report` without `--full` fetches only the storage the runtime needs for blocks without
-extrinsics (2.9 M keys, see `src/chain.rs`). `report --snapshot FILE` needs no node at all.
+extrinsics (3.2 M keys, see `src/chain.rs`). `report --snapshot FILE` needs no node at all.
 
 Please point the tool at your own node: a full-state fetch is millions of requests.
 

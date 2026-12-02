@@ -56,8 +56,9 @@ node (RPC) --state, once--> chain.rs (remote-externalities, snapshot cache)
 `chain.rs` builds the storage plan from the runtime's own `storage_info()`: every map
 prefix and every storage value of every pallet (values are fetched as keys, because a
 prefix scan never returns the value stored at exactly its prefix). `report` can skip a
-few big items the hooks never read (EVM/contract code and storage, per-coldkey stake
-shares, RPC-only history): 2.9 M instead of 3.56 M keys. `serve` and `verify` fetch
+few big items the hooks never read (EVM/contract code and storage, RPC-only history):
+3.2 M instead of 3.56 M keys (3 min and 4.8 GB peak resident from a local node, against
+2 min 44 s and 4.5 GB before the fix below). `serve` and `verify` fetch
 everything, because real blocks may touch any key. A fetched state is cached as a
 snapshot file (raw trie nodes, 1.0 GB, loads in ~8 s); only the newest one per kind is
 kept.
@@ -526,6 +527,27 @@ Validating them against the chain would mean predicting the trades.
 Every block imported by `serve`/`verify` is checked bit for bit against the chain's state
 root; 60 consecutive finney blocks (9630370-9630429, 6-35 extrinsics each) and the
 blocks of a 15-minute `serve` run all reproduced.
+
+### Fixed: root sells on the lean state (found by a cross-benchmark at block 9635978)
+
+Until commit e57dd07 the lean state (`report` without `--full`, `backtest`,
+`trace-root`, `scripts/fetch_state.py`) skipped the per-coldkey stake shares
+(`SubtensorModule::AlphaV2`). The per-block basket flush
+(`flush_pending_basket_deposits_block`) values and credits each queued root dividend
+through the basket escrow coldkey's stake; without those rows the pallet re-queued every
+credit (with a debug log only), no root dividend reached a basket, and the root-sells
+scenario sold nothing: its price drops equalled the hold scenario. `serve` and `verify`
+fetch the full state and were not affected, nor were the hold columns, the yields, the
+current metrics and the 6-day backtest (hold scenario).
+
+It showed up when the forecasts of all public implementations were compared at one
+block: our one-shot `report` had zero 1-day root-sell drop on every subnet. `trace-root`
+over 700 blocks from block 9635978 credited 0 α on the old lean state and 8,522 α (8,474 α
+sold, 65.5 τ) on the full state; on the fixed lean state the trace is identical to the
+full one, row for row. The scrape now keeps `AlphaV2` (+338 k keys, +17 s, +0.3 GB, see
+Loading state), and each run counts the basket flushes that found queued root dividends
+and those that credited any: 200 flushes without a credit log a warning, so a state
+missing storage the flush reads cannot hide again.
 
 ## Known gaps
 
