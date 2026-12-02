@@ -147,14 +147,75 @@ pub fn run_scenarios(base: &flat::Base, header: &Header, days: u32) -> Vec<sim::
     })
 }
 
+/// Block bodies a node keeps by default (`--blocks-pruning`) bound how far a cached
+/// state can be caught up by importing blocks.
+const MAX_CATCH_UP: u32 = 1_500;
+
+/// Wait until the node has finished syncing (a fresh node needs a few minutes of warp
+/// sync before its state can be read).
+async fn wait_synced(client: &WsClient) -> Result<(), String> {
+    let mut last_log = Instant::now() - Duration::from_secs(60);
+    loop {
+        let health: serde_json::Value =
+            client.request("system_health", rpc_params![]).await.map_err(|e| e.to_string())?;
+        if health["isSyncing"] == false && health["peers"].as_u64().unwrap_or(0) > 0 {
+            return Ok(());
+        }
+        if last_log.elapsed() > Duration::from_secs(30) {
+            log::info!("waiting for the node to sync ({health})");
+            last_log = Instant::now();
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Newest cached full state, as (block, path).
+fn newest_full_snapshot(dir: &std::path::Path) -> Option<(u32, PathBuf)> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let n = name.strip_prefix("finney-")?.strip_suffix("-full.snap")?.parse().ok()?;
+            Some((n, e.path()))
+        })
+        .max()
+}
+
+/// The state to follow from: a cached full state close enough to the head to be caught
+/// up by importing blocks, else a fresh one from the node.
+async fn initial_state(state: &StateArgs, head: u32) -> Result<Ext, String> {
+    let full = StateArgs { full: true, ..state.clone() };
+    if state.snapshot.is_none() && state.at.is_none() {
+        if let Some((n, path)) = newest_full_snapshot(&state.cache_dir) {
+            if n <= head && head - n <= MAX_CATCH_UP {
+                log::info!("resuming from cached state at #{n}, {} blocks behind", head - n);
+                return Ok(chain::load(&StateArgs { snapshot: Some(path), ..full }).await?.0);
+            }
+        }
+    }
+    Ok(chain::load(&full).await?.0)
+}
+
 /// `serve`: follow the finalized chain and rewrite the output after every block.
 pub async fn serve(state: StateArgs, out: PathBuf, days: u32) -> Result<(), String> {
-    let (mut ext, _) = chain::load(&StateArgs { full: true, ..state.clone() }).await?;
     let client = ws_client(&state.rpc).await?;
-    let mut head_hash = block_hash(&client, ext.header.number).await?;
+    wait_synced(&client).await?;
+    let (_, head) = chain::resolve_block(&client, None).await?;
+    let mut ext = initial_state(&state, head).await?;
+    let mut head_hash;
     let forecast: Arc<Mutex<Option<Forecast>>> = Default::default();
     let mut job: Option<JoinHandle<()>> = None;
     loop {
+        // Import every block finalized since the last round.
+        let (hash, head) = chain::resolve_block(&client, None).await?;
+        if head <= ext.header.number {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        chain::check_spec_version(spec_version_at(&client, hash).await?)?;
+        head_hash = import_range(&client, &mut ext, head).await?;
+
         if days > 0 && job.as_ref().is_none_or(|j| j.is_finished()) {
             job = Some(start_forecast(&mut ext, days, forecast.clone())?);
         }
@@ -167,16 +228,5 @@ pub async fn serve(state: StateArgs, out: PathBuf, days: u32) -> Result<(), Stri
         let doc = report::dtaostats_json(&snapshot, forecast.lock().expect("ok").as_ref(), &meta);
         report::write(&out, &doc)?;
         log::info!("#{}: metrics in {:.0?}", snapshot.block, t.elapsed());
-
-        // Wait for the next finalized block(s) and import them.
-        loop {
-            let (hash, head) = chain::resolve_block(&client, None).await?;
-            if head > ext.header.number {
-                chain::check_spec_version(spec_version_at(&client, hash).await?)?;
-                head_hash = import_range(&client, &mut ext, head).await?;
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
     }
 }
