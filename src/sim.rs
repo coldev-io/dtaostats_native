@@ -1,7 +1,8 @@
-//! `simulate`: a multi-block forecast from a seed at block B with no trades (scenario `none`).
+//! `simulate`: a multi-block forecast from a seed at block B with no trades (scenario `none`, the
+//! default; or `root-basket`, below).
 //!
 //! `simulate <seed.json> <decls.txt> <out_dir> --label L --blocks N [--horizons h1,h2,...]
-//! [--scenario none] [--oracle maintained|frozen] [--corrections on|off] [--state-dump <file>]
+//! [--scenario none|root-basket] [--oracle maintained|frozen] [--corrections on|off] [--state-dump <file>]
 //! [--unseeded-log <file>]`
 //!
 //! It runs blocks B+1 .. B+N with the per-block path of `run` in its default store (the flat
@@ -34,6 +35,16 @@
 //!      when the bucket is 0 (run_coinbase.rs:887-892). The empty-neuron epoch has no incentive
 //!      to divide and writes 0, so the harness writes the runtime's value for x.
 //!    - root held, at each drain: the root bucket is alpha held, unsold (no write).
+//!    - root basket (`--scenario root-basket` only), at each drain of a subnet with a record in
+//!      RootAlphaDividendsPerSubnet at B, in place of root held: the root bucket is paid by the
+//!      runtime's own distribute_dividends_and_incentives (run_coinbase.rs:782, root part
+//!      :940-975) with no owner cut, no incentives and no alpha dividends. Each validator's take is
+//!      staked and the rest queued for its basket (enqueue_root_dividend); the chain's per-block
+//!      flush deposits it. The ONE assumption beyond the runtime is the split: the chain derives
+//!      it from each epoch, the harness takes it from that record at B, in fixed proportions of
+//!      each hotkey's recorded amount grossed up by its take (the record holds the amount after
+//!      the take). The call runs before the MinerBurned write below, since it writes MinerBurned
+//!      from its empty incentives. A subnet with no record at B keeps root held.
 //! 2. The TAO/USD oracle (`--oracle maintained`, the default): the feed transition the feed
 //!    extrinsic writes (subnets/tao_usd_price.rs:38-51), re-sent every block with the start
 //!    block's feed value. `frozen` writes nothing, so the start record ages out.
@@ -101,8 +112,26 @@ pub struct SimArgs {
     pub horizons: Vec<u32>,
     pub oracle: Oracle,
     pub corrections: bool,
+    pub scenario: Scenario,
     pub state_dump: Option<String>,
     pub unseeded_log: Option<String>,
+}
+
+/// `--scenario`: none (the default: root dividends held) or root-basket (root dividends paid into
+/// the validators' baskets by the runtime, with one assumed split).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scenario {
+    None,
+    RootBasket,
+}
+
+impl Scenario {
+    fn name(self) -> &'static str {
+        match self {
+            Scenario::None => "none",
+            Scenario::RootBasket => "root-basket",
+        }
+    }
 }
 
 /// `--horizons`: a strictly increasing list of positive block counts, each at most `blocks`.
@@ -132,6 +161,7 @@ pub fn parse_args(a: &[String]) -> Result<SimArgs, String> {
     }
     let (mut label, mut blocks, mut horizons) = (None, None, None);
     let (mut oracle, mut corrections) = (Oracle::Maintained, true);
+    let mut scenario = Scenario::None;
     let (mut state_dump, mut unseeded_log) = (None, None);
     let mut i = 3;
     while i < a.len() {
@@ -143,9 +173,16 @@ pub fn parse_args(a: &[String]) -> Result<SimArgs, String> {
             "--label" => label = Some(v),
             "--blocks" => blocks = Some(v.parse::<u32>().map_err(|_| format!("--blocks {v} is not a block count"))?),
             "--horizons" => horizons = Some(v),
-            "--scenario" if v == "none" => {}
             "--scenario" => {
-                return Err(format!("scenario {v} is not built in this binary: only none (no discretionary sales) is"));
+                scenario = match v.as_str() {
+                    "none" => Scenario::None,
+                    "root-basket" => Scenario::RootBasket,
+                    other => {
+                        return Err(format!(
+                            "scenario {other} is not built in this binary: only none (no discretionary sales, the default) and root-basket (root dividends paid into the validators' baskets by the runtime, with one assumed split) are"
+                        ));
+                    }
+                }
             }
             "--oracle" => {
                 oracle = match v.as_str() {
@@ -185,6 +222,7 @@ pub fn parse_args(a: &[String]) -> Result<SimArgs, String> {
         horizons,
         oracle,
         corrections,
+        scenario,
         state_dump,
         unseeded_log,
     })
@@ -298,8 +336,9 @@ pub fn readout(
     out
 }
 
-/// The subnets part of the result: {"<netuid>": {"none": {"<h>": cell}}}.
-pub fn subnets_json(cells: &BTreeMap<u16, BTreeMap<u32, Cell>>) -> Value {
+/// The subnets part of the result: {"<netuid>": {"<scenario>": {"<h>": cell}}}, keyed by the
+/// scenario's own name ("none" or "root-basket").
+pub fn subnets_json(cells: &BTreeMap<u16, BTreeMap<u32, Cell>>, scenario: &str) -> Value {
     let num = |x: Option<f64>| x.filter(|v| v.is_finite()).map(|v| json!(v)).unwrap_or(Value::Null);
     let mut subnets = Map::new();
     for (n, row) in cells {
@@ -314,7 +353,7 @@ pub fn subnets_json(cells: &BTreeMap<u16, BTreeMap<u32, Cell>>) -> Value {
             hm.insert(h.to_string(), Value::Object(cm));
         }
         let mut sc = Map::new();
-        sc.insert("none".into(), Value::Object(hm));
+        sc.insert(scenario.into(), Value::Object(hm));
         subnets.insert(n.to_string(), Value::Object(sc));
     }
     Value::Object(subnets)
@@ -420,7 +459,7 @@ fn item_names() -> BTreeMap<Vec<u8>, String> {
 }
 
 /// The assumptions this run applies, in plain words.
-fn assumptions(oracle: Oracle, corrections: bool) -> Vec<&'static str> {
+fn assumptions(oracle: Oracle, corrections: bool, scenario: Scenario) -> Vec<&'static str> {
     let mut a = vec![
         "every value names its phase: start prices are read on the seeded state before any step, later prices after the block's subtensor hook and the harness writes",
         "no discretionary sales: miners and validators keep their alpha, root dividends stay unsold",
@@ -440,7 +479,12 @@ fn assumptions(oracle: Oracle, corrections: bool) -> Vec<&'static str> {
             "at a drain, the drain block's own server and root amounts are set aside and the root recycle is undone",
             "miner burned as the runtime's drain writes it: the withheld share over the server alpha, U96F32, truncating",
             "at a drain, the withheld miner share of the set-aside server alpha is recycled or burned per the subnet's recycle-or-burn setting (unset means burn); the rest is alpha held",
-            "root dividends are alpha held, unsold",
+            match scenario {
+                Scenario::None => "root dividends are alpha held, unsold",
+                Scenario::RootBasket => {
+                    "root basket (the one assumption of this scenario): at a drain, the runtime's own distribute_dividends_and_incentives pays the root alpha, split over the hotkeys of RootAlphaDividendsPerSubnet at the start block in fixed proportions of each recorded amount grossed up by the hotkey's take (the chain derives the split from each epoch); each take is staked, the rest is queued for the validator's basket and the chain's flush deposits it; a subnet with no record at the start block keeps its root alpha held"
+                }
+            },
             "after a drain correction the stored root proportion is recomputed from the corrected alpha outstanding",
             "validator alpha credited to nobody by the empty-neuron epoch stays outstanding, as real stake would",
         ]);
@@ -458,6 +502,7 @@ struct Corr {
     mb_held: u64,
     split: u64,
     root_held: u64,
+    root_basket: u64,
     oracle: u64,
     server_set_aside_rao: u128,
     root_set_aside_rao: u128,
@@ -467,6 +512,7 @@ struct Corr {
     miner_burned_rao: u128,
     server_held_rao: u128,
     root_held_rao: u128,
+    root_basket_rao: u128,
 }
 
 impl Corr {
@@ -492,6 +538,34 @@ impl Corr {
             "root_held": s(self.root_held_rao),
         })
     }
+}
+
+/// RootAlphaDividendsPerSubnet (netuid Identity, hotkey Blake2_128Concat, u64) at B per subnet,
+/// nonzero entries in key order; and the hotkeys of that record and of PendingBasketDeposits
+/// (hotkey Blake2_128Concat, netuid Identity) at B.
+fn basket_at_b(kv: &Map<String, Value>) -> (BTreeMap<u16, Vec<([u8; 32], u64)>>, Vec<[u8; 32]>) {
+    let radps = crate::tohex(&crate::prefix("SubtensorModule", "RootAlphaDividendsPerSubnet"));
+    let pbd = crate::tohex(&crate::prefix("SubtensorModule", "PendingBasketDeposits"));
+    let mut split: BTreeMap<u16, Vec<([u8; 32], u64)>> = BTreeMap::new();
+    let mut hot: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for (k, v) in kv {
+        let raw = crate::unhex(k);
+        if k.starts_with(&radps) && raw.len() == 32 + 2 + 16 + 32 {
+            let n = u16::from_le_bytes([raw[32], raw[33]]);
+            let h: [u8; 32] = raw[50..82].try_into().expect("32 bytes");
+            let w = match v {
+                Value::String(s) => <[u8; 8]>::try_from(crate::unhex(s).as_slice()).map(u64::from_le_bytes).unwrap_or(0),
+                _ => 0,
+            };
+            if w > 0 {
+                split.entry(n).or_default().push((h, w));
+                hot.insert(h);
+            }
+        } else if k.starts_with(&pbd) && raw.len() == 32 + 16 + 32 + 2 && !v.is_null() {
+            hot.insert(raw[48..80].try_into().expect("32 bytes"));
+        }
+    }
+    (split, hot.into_iter().collect())
 }
 
 fn id_key(pallet: &str, item: &str, n: u16) -> Vec<u8> {
@@ -644,6 +718,10 @@ struct Plan {
     queues: Value,
     queue_flag: Value,
     paged_notes: Vec<String>,
+    /// RootAlphaDividendsPerSubnet at B per subnet: (hotkey, recorded alpha), in key order.
+    root_split: BTreeMap<u16, Vec<([u8; 32], u64)>>,
+    /// The hotkeys of that record and of PendingBasketDeposits at B (the basket counters).
+    basket_hot: Vec<[u8; 32]>,
 }
 
 fn plan(a: &SimArgs, seed: &crate::Seed, decls: &str, at: AtB, log_path: &Path) -> Plan {
@@ -744,6 +822,10 @@ fn plan(a: &SimArgs, seed: &crate::Seed, decls: &str, at: AtB, log_path: &Path) 
             }
         }
     }
+    let (root_split, basket_hot) = basket_at_b(&seed.kv);
+    if a.scenario == Scenario::RootBasket && root_split.is_empty() {
+        refuse("--scenario root-basket needs RootAlphaDividendsPerSubnet in the seed, and the seed holds none of its keys".into());
+    }
     Plan {
         b0,
         emit: at.emit,
@@ -759,6 +841,8 @@ fn plan(a: &SimArgs, seed: &crate::Seed, decls: &str, at: AtB, log_path: &Path) 
         queues,
         queue_flag,
         paged_notes,
+        root_split,
+        basket_hot,
     }
 }
 
@@ -782,6 +866,12 @@ struct Run<'a> {
     acc_r: BTreeMap<u16, u128>,
     held_s: BTreeMap<u16, u128>,
     held_r: BTreeMap<u16, u128>,
+    /// root-basket: the root bucket paid through the runtime's payout, per subnet.
+    basket_r: BTreeMap<u16, u128>,
+    /// The basket counters (escrow alpha of the basket hotkeys, pending deposits, entries): at B
+    /// and at the latest mark.
+    bk0: Option<(u128, u128, u64)>,
+    bk_now: Option<(u32, u128, u128, u64)>,
     miner_x: BTreeMap<u16, u128>,
     /// MinerBurned of each subnet as it stands (U96F32 bits): its value at B, then each drain's write.
     mb_now: BTreeMap<u16, u128>,
@@ -825,11 +915,36 @@ impl Run<'_> {
         m.insert("blocks".into(), json!(self.a.blocks));
         m.insert("blocks_run".into(), json!(blocks_run));
         m.insert("sim_s".into(), json!((self.t_all.elapsed().as_secs_f64() * 1000.0).round() / 1000.0));
-        m.insert("scenario".into(), json!("none"));
+        m.insert("scenario".into(), json!(self.a.scenario.name()));
         m.insert("oracle".into(), json!(if self.a.oracle == Oracle::Maintained { "maintained" } else { "frozen" }));
         m.insert("corrections_enabled".into(), json!(self.a.corrections));
         m.insert("corrections".into(), self.corr.counts());
         m.insert("correction_amounts_rao".into(), self.corr.amounts());
+        if self.a.scenario == Scenario::RootBasket {
+            if let Some(Value::Object(c)) = m.get_mut("corrections") {
+                c.insert("root_basket".into(), json!(self.corr.root_basket));
+            }
+            if let Some(Value::Object(c)) = m.get_mut("correction_amounts_rao") {
+                c.insert("root_basket".into(), json!(self.corr.root_basket_rao.to_string()));
+            }
+            let (e0, p0, c0) = self.bk0.unwrap_or_default();
+            let (at, e, p, c) = self.bk_now.unwrap_or((self.p.b0, e0, p0, c0));
+            m.insert(
+                "basket".into(),
+                json!({
+                    "hotkeys": self.p.basket_hot.len(),
+                    "split_subnets": self.p.root_split.len(),
+                    "at_block": at,
+                    "escrow_alpha_start": e0.to_string(),
+                    "escrow_alpha_now": e.to_string(),
+                    "escrow_alpha_credited": (i128::try_from(e).unwrap_or(i128::MAX) - i128::try_from(e0).unwrap_or(i128::MAX)).to_string(),
+                    "pending_deposits_start": p0.to_string(),
+                    "pending_deposits_now": p.to_string(),
+                    "pending_entries_start": c0,
+                    "pending_entries_now": c,
+                }),
+            );
+        }
         m.insert("oracle_writes".into(), json!(self.corr.oracle));
         m.insert("root_prop_refreshes".into(), json!(self.root_prop_refreshes));
         m.insert("gamma_conversions_committed".into(), json!(self.kinds.get("gamma_emission_minted").copied().unwrap_or(0)));
@@ -840,7 +955,7 @@ impl Run<'_> {
         m.insert("queues_at_start".into(), self.p.queues.clone());
         m.insert("queued_work_flag".into(), self.p.queue_flag.clone());
         m.insert("emit_set_size".into(), json!(self.p.emit.len()));
-        m.insert("assumptions".into(), json!(assumptions(self.a.oracle, self.a.corrections)));
+        m.insert("assumptions".into(), json!(assumptions(self.a.oracle, self.a.corrections, self.a.scenario)));
         m.insert("seed_notes".into(), json!(self.p.paged_notes));
         m.insert(
             "author".into(),
@@ -853,7 +968,7 @@ impl Run<'_> {
         let cells = readout(self.p.b0, hs, &self.p.s0, &self.drains_v, &self.prices);
         let mut top = Map::new();
         top.insert("meta".into(), self.meta(hs, complete, blocks_run));
-        top.insert("subnets".into(), subnets_json(&cells));
+        top.insert("subnets".into(), subnets_json(&cells, self.a.scenario.name()));
         let mut s = serde_json::to_string(&Value::Object(top)).expect("result json");
         s.push('\n');
         s.into_bytes()
@@ -1125,6 +1240,24 @@ impl Run<'_> {
         let get = |f: fn(NetUid) -> AlphaBalance, n: u16| alpha_u64(f(NetUid::from(n)));
         let dn = NetUid::from(d);
 
+        // Root basket (--scenario root-basket): the root bucket through the runtime's own payout,
+        // before the MinerBurned write below (the call writes MinerBurned from its empty incentives).
+        let mut rb_paid = false;
+        if self.a.scenario == Scenario::RootBasket {
+            let rb = self.root_bucket.get(&d).copied().unwrap_or(0);
+            if let (Some(split), true) = (self.p.root_split.get(&d), rb > 0) {
+                let divs = root_basket_split(split, u64::try_from(rb).unwrap_or(u64::MAX));
+                if !divs.is_empty() {
+                    SubtensorModule::distribute_dividends_and_incentives(dn, AlphaBalance::from(0u64), BTreeMap::new(), BTreeMap::new(), divs);
+                    self.root_bucket.remove(&d);
+                    *self.basket_r.entry(d).or_default() += rb;
+                    self.corr.root_basket += 1;
+                    self.corr.root_basket_rao += rb;
+                    rb_paid = true;
+                }
+            }
+        }
+
         // Miner burn split: floor(MinerBurned x the server bucket), MinerBurned as it stood before
         // this drain, recycled or burned.
         let bucket = self.server_bucket.remove(&d).unwrap_or(0);
@@ -1185,12 +1318,14 @@ impl Run<'_> {
         self.corr.split += 1;
         bc[3] += 1;
 
-        // Root held: the bucket is alpha held, unsold; no write.
-        let rb = self.root_bucket.remove(&d).unwrap_or(0);
-        *self.held_r.entry(d).or_default() += rb;
-        self.corr.root_held_rao += rb;
-        self.corr.root_held += 1;
-        bc[4] += 1;
+        // Root held: the bucket is alpha held, unsold; no write (unless root basket paid it above).
+        if !rb_paid {
+            let rb = self.root_bucket.remove(&d).unwrap_or(0);
+            *self.held_r.entry(d).or_default() += rb;
+            self.corr.root_held_rao += rb;
+            self.corr.root_held += 1;
+            bc[4] += 1;
+        }
 
         // AlphaRecycled and TotalAlphaIssuance are back at their values before the drain, moved
         // only by the withheld share's recycle; the issuance gap is as before the block.
@@ -1302,9 +1437,10 @@ pub fn cmd_simulate(argv: &[String]) {
     let p = plan(&a, &seed, &decls, at, &log_path);
     let b0 = p.b0;
     println!(
-        "INFO simulate start label={label} sim_block={b0} blocks={} horizons={:?} scenario=none oracle={} corrections={} emit_set={} seed_sha12={}",
+        "INFO simulate start label={label} sim_block={b0} blocks={} horizons={:?} scenario={} oracle={} corrections={} emit_set={} seed_sha12={}",
         a.blocks,
         a.horizons,
+        a.scenario.name(),
         if a.oracle == Oracle::Maintained { "maintained" } else { "frozen" },
         if a.corrections { "on" } else { "off" },
         p.emit.len(),
@@ -1382,6 +1518,9 @@ pub fn cmd_simulate(argv: &[String]) {
         acc_r: BTreeMap::new(),
         held_s: BTreeMap::new(),
         held_r: BTreeMap::new(),
+        basket_r: BTreeMap::new(),
+        bk0: None,
+        bk_now: None,
         miner_x: BTreeMap::new(),
         mb_now: p.mb_bits.clone(),
         epochs: BTreeMap::new(),
@@ -1406,9 +1545,16 @@ pub fn cmd_simulate(argv: &[String]) {
         let mut e = ext.ext();
         let mut de = DrainExt { inner: &mut e, tr: &trace, rl: rlog.as_ref() };
         sp_externalities::set_and_run_with_externalities(&mut de, || {
+            if a.scenario == Scenario::RootBasket {
+                run.bk0 = Some(run.basket_counters());
+            }
             for t in b0 + 1..=b0 + a.blocks {
                 run.block(t);
                 run.checkpoint(t);
+            }
+            if a.scenario == Scenario::RootBasket {
+                let (e, p, c) = run.basket_counters();
+                run.bk_now = Some((b0 + a.blocks, e, p, c));
             }
         });
     }
@@ -1416,7 +1562,49 @@ pub fn cmd_simulate(argv: &[String]) {
     run.finish(&mut ext, &final_path, loop_s);
 }
 
+/// The root-basket split of rb over the record at B: each recorded amount grossed up by the hotkey's
+/// take (the record holds the amount after the take), then the chain's own arithmetic
+/// (run_coinbase.rs:712-726): share = w / total in U96F32, root alpha = rb x share. A hotkey with a
+/// take of 100% is left out (its recorded amount is 0 and the record drops it).
+fn root_basket_split(split: &[([u8; 32], u64)], rb: u64) -> BTreeMap<sp_runtime::AccountId32, U96F32> {
+    let one = U96F32::saturating_from_num(1);
+    let gross: Vec<(sp_runtime::AccountId32, U96F32)> = split
+        .iter()
+        .filter_map(|(h, w)| {
+            let acct = sp_runtime::AccountId32::new(*h);
+            let keep = one.saturating_sub(SubtensorModule::get_hotkey_take_float(&acct));
+            U96F32::saturating_from_num(*w).checked_div(keep).map(|g| (acct, g))
+        })
+        .collect();
+    let total = gross.iter().fold(U96F32::saturating_from_num(0), |t, (_, g)| t.saturating_add(*g));
+    let mut out = BTreeMap::new();
+    for (acct, g) in gross {
+        let share = g.checked_div(total).unwrap_or_else(|| U96F32::saturating_from_num(0));
+        out.insert(acct, U96F32::saturating_from_num(rb).saturating_mul(share));
+    }
+    out
+}
+
 impl Run<'_> {
+    /// The basket counters now: the escrow's alpha on every subnet for the basket hotkeys (the
+    /// runtime's own stake getter), and PendingBasketDeposits (sum and entries).
+    fn basket_counters(&self) -> (u128, u128, u64) {
+        let escrow = SubtensorModule::get_beta_escrow_account_id();
+        let mut e = 0u128;
+        for h in &self.p.basket_hot {
+            let acct = sp_runtime::AccountId32::new(*h);
+            for n in &self.netuids {
+                e += u128::from(alpha_u64(SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(&acct, &escrow, NetUid::from(*n))));
+            }
+        }
+        let (mut p, mut c) = (0u128, 0u64);
+        for (_, _, v) in pallet_subtensor::PendingBasketDeposits::<Runtime>::iter() {
+            p += u128::from(alpha_u64(v));
+            c += 1;
+        }
+        (e, p, c)
+    }
+
     /// At a horizon block: the result so far, written atomically as the upto file.
     fn checkpoint(&mut self, t: u32) {
         let Some(&h) = self.a.horizons.get(self.next_h) else { return };
@@ -1431,6 +1619,10 @@ impl Run<'_> {
         if so_far > 0 {
             println!("INFO checkpoint horizon={h} block={t} skipped: {so_far} check error(s) so far");
             return;
+        }
+        if self.a.scenario == Scenario::RootBasket {
+            let (e, p, c) = self.basket_counters();
+            self.bk_now = Some((t, e, p, c));
         }
         let path = self.outd.join(format!("sim-{}.upto-{h}.json", self.label));
         let body = self.result(&self.a.horizons[..self.next_h], false, h);
@@ -1511,8 +1703,8 @@ impl Run<'_> {
                 if g(&self.held_s) + g(&self.miner_x) + g(&self.server_bucket) != g(&self.inflow_s) {
                     self.chk.error(format!("netuid {n}: server held + withheld + in the bucket != the bucket inflows"));
                 }
-                if g(&self.held_r) + g(&self.root_bucket) != g(&self.inflow_r) {
-                    self.chk.error(format!("netuid {n}: root held + in the bucket != the bucket inflows"));
+                if g(&self.held_r) + g(&self.basket_r) + g(&self.root_bucket) != g(&self.inflow_r) {
+                    self.chk.error(format!("netuid {n}: root held + paid to baskets + in the bucket != the bucket inflows"));
                 }
             }
         }
@@ -1624,7 +1816,11 @@ mod tests {
         }
         let mut v = base.to_vec();
         v.push("none");
-        assert!(parse_args(&args(&v)).is_ok());
+        assert_eq!(parse_args(&args(&v)).unwrap().scenario, Scenario::None);
+        let mut v = base.to_vec();
+        v.push("root-basket");
+        assert_eq!(parse_args(&args(&v)).unwrap().scenario, Scenario::RootBasket);
+        assert_eq!(parse_args(&args(&base[..base.len() - 1])).unwrap().scenario, Scenario::None);
         let e = parse_args(&args(&["s.json", "d.txt", "o", "--label", "x", "--blocks", "10", "--horizons", "10", "--oracle", "held"]));
         assert!(e.unwrap_err().contains("maintained|frozen"));
     }
@@ -1723,7 +1919,8 @@ mod tests {
         assert_eq!(c(9, 2).price_drop_pct, Some(50.0));
         assert_eq!(c(9, 5).price_drop_pct, Some(0.0));
         // The JSON: reason only on a null value; netuid, scenario, horizon keys.
-        let j = subnets_json(&out);
+        let j = subnets_json(&out, "none");
+        assert_eq!(subnets_json(&out, "root-basket")["7"]["root-basket"], j["7"]["none"]);
         assert_eq!(j["7"]["none"]["2"], json!({"alpha_yield_pct": 0.003, "price_drop_pct": 25.0}));
         assert!(j["9"]["none"]["5"]["alpha_yield_pct"].is_null());
         assert!(j["9"]["none"]["5"]["reason"].is_string());
