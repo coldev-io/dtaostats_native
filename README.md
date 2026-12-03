@@ -647,7 +647,7 @@ and the loop's own files.
 
 ## Next steps
 
-- The `root` and `root_miner` selling scenarios, run as three forecast processes in parallel.
+- The `root_miner` selling scenario, and the loop running `none`, `root` and `root_miner` as three forecast processes in parallel.
 - A backtest: forecasts from past blocks compared with what the chain did next.
 - A rehearsal of moving down one subtensor release.
 - Faster cold starts: prefix reads on the owner's own node, and a seed of the full state.
