@@ -9,14 +9,34 @@ runtime (spec 497) replays the next block, and in the background it forecasts 1 
 read the other; it adds replay and forecast fields, and leaves null, with a reason, the original
 values it does not compute yet, such as `yield_4wpct`.
 
+## At a glance
+
+| Measured | Result | Scope |
+|---|---|---|
+| First block file | 9.3 s after `docker compose up`, healthy at 11.4 s | Live archive node, image already built, forecast off |
+| Node use | 3 posts per block at the default batching (about 2.1 MB); about 0.33 posts/s | Live node, with the loop's 2 s spacing |
+| Next block, replayed | all 13 counters equal to the chain's on 46,795 of 46,930 subnet-blocks | 361 consecutive live blocks with a gate block; a build from before the miner burned change |
+| Forecast against the Python program | yields bit-equal on 126 of 128 subnets at 1 day, 1 week and 4 weeks | From golden block 2; a build with the miner burned change, before its merge |
+| 4-week price drop, nobody trades | within 1 % of the published runtime reference on 104 of 129 subnets, and within 1 % of two other public implementations on 128 of 129 | From block 9,635,978; the Python program's run, which this program matches (see the cross-check) |
+| Forecast run time | 1 day after 3.5 min, 1 week after 27.3 min, 4 weeks after 2.2 h | One core of a shared machine, from a recorded block; a build from before the miner burned change; no live run had the forecast on |
+| Cold build | 436 s; image 43.7 MiB compressed | A machine with 12 cores and 62 GiB of memory |
+| Tests | 252, with the network cut | `tests/run.sh <binary>` |
+
+Not in this version:
+
+- The `root` and `root_miner` selling scenarios: the forecast is only the case where nobody sells,
+  so `yield_4wpct` is null (the Python program has both).
+- A backtest of the forecast over several days against what the chain did.
+- A bundled node: the loop reads a full or archive node that you run or can reach.
+
 ## What you see, and when
 
 | When | What appears |
 |---|---|
-| At once | `dtaostats.json` and `blocks/dtaostats-<block>.json` for the newest finalized block: every row's 15 original keys, `observed` and `next`, no `sim` yet. Against a stand-in node the first file was there 1 s after `docker compose up` (image already built), healthy at 5 s. Against a live archive node (prebuilt image, forecast off; measured 12-03): the first block file 9.3 s after `docker compose up`, healthy at 11.4 s, the first meter line at 18.4 s. With the forecast on, the block that starts the first forecast first reads its gamma add-on (one more post, when the block has gamma targets), so the first file can come a little later. |
+| At once | `dtaostats.json` and `blocks/dtaostats-<block>.json` for the newest finalized block: every row's 15 original keys, `observed` and `next`, no `sim` yet. Against a live archive node (prebuilt image, forecast off; measured 12-03): the first block file 9.3 s after `docker compose up`, healthy at 11.4 s, the first meter line at 18.4 s. Against an offline stand-in node the first file was there 1 s after `docker compose up` (image already built), healthy at 5 s. With the forecast on, the block that starts the first forecast first reads its gamma add-on (one more post, when the block has gamma targets), so the first file can come a little later. |
 | Every finalized block, about every 12 s | A new file. Everything that describes the current state (the 15 keys, `observed`, `next`, the top-level keys, `meta`) is new in each file. |
-| First forecast, after a cold start | The forecast starts at the first block. Each horizon appears in the next block file as soon as the run reaches it: 1 day after about 3.5 min, 1 week after about 32 min, 4 weeks after about 146 min (2.4 h). From the first one on, rows carry `sim`, and a horizon not reached yet is null with the reason "not reached yet". |
-| After that | One forecast runs at a time, from the block where it starts, and all horizons are replaced together when it ends: about every 146 min at the default horizons. Until then the files keep the last complete forecast, and `meta.sim_age_blocks` says how old it is. A restart publishes the saved complete forecast at once if it is at most 7,200 blocks old. |
+| First forecast, after a cold start | The forecast starts at the first block. Each horizon appears in the next block file as soon as the run reaches it. In a run from a recorded block (one core; a build from before the miner burned change), 1 day came after about 3.5 min, 1 week after about 27 min and 4 weeks after about 2.2 h; no live run had the forecast on. From the first one on, rows carry `sim`, and a horizon not reached yet is null with the reason "not reached yet". |
+| After that | One forecast runs at a time, from the block where it starts, and all horizons are replaced together when it ends: about every 2.2 h at the default horizons in that run. Until then the files keep the last complete forecast, and `meta.sim_age_blocks` says how old it is. A restart publishes the saved complete forecast at once if it is at most 7,200 blocks old. |
 
 Why it takes minutes: the forecast runs each of the 201,600 blocks of four weeks through subtensor's
 own block code, in the runtime's integer and fixed-point arithmetic. The forecast's own corrections
@@ -28,15 +48,15 @@ to the miner and root payouts (under Default projection) are integer writes in r
 so while a forecast runs: block files never wait for a forecast run, only for the one gamma add-on
 read of a block that starts one. The forecast refreshes when a run ends.
 One run steps each block once for all horizons together, so its length is set by the largest
-horizon. In one run from a recorded block (one core of a shared machine, an earlier build of the
-forecast, peak memory 158.6 MiB) the horizons were reached after 3.5 min (1 day), 31.8 min
-(1 week) and 146.2 min (4 weeks). At a cold start each horizon is published when reached, so 1 day
-comes first; after that, all three are replaced together: four weeks take 146 min on one core, and
-this build makes no claim to be faster.
+horizon. In one run from recorded block 9,635,978 (one core of a shared machine, a build from
+before the miner burned change, binary sha12 `275012d070e7`, peak memory 158.9 MiB) the horizons
+were reached after 3.5 min (1 day), 27.3 min (1 week) and 2.2 h (7,894 s, 4 weeks). No live run
+had the forecast on. At a cold start each horizon is published when reached, so 1 day comes first;
+after that, all three are replaced together, about every 2.2 h on one core.
 
-**Why.** Block-by-block exact integer math on the runtime: each forecast block is subtensor's own
-code on the runtime's own integer and fixed-point types, with no closed-form shortcut, so four weeks
-cost 201,600 block steps.
+**Why.** Each forecast block runs subtensor's own block code on the runtime's own integer and
+fixed-point types, with no closed-form shortcut and no skipped blocks, so four weeks cost 201,600
+block steps. That gives the runtime's rounding; the forecast is still a model.
 
 **A faster refresh.** `HORIZONS` (default `7200,50400,201600`, in blocks; `tools/loop/config.py`)
 sets the horizons, and the loop runs each forecast to the largest one. `HORIZONS=7200` forecasts
@@ -44,8 +64,9 @@ sets the horizons, and the loop runs each forecast to the largest one. `HORIZONS
 largest horizon sets the length of a run, so leaving out a smaller horizon saves no time.
 `SIM_CMD=off` turns the forecast off.
 
-**Node use.** Only the loop talks to the node; the binary has no network code, and the replay and
-the forecast run in a namespace with no network where the kernel allows it. Per new block at the
+**Node use.** Only the loop talks to the node; the binary has no network code. Under the default
+compose setup (host network) the replay and the forecast run without a network namespace of their
+own (see Known limits); run by hand where the kernel allows `unshare -rn`, they get one. Per new block at the
 head, with the default batching, the loop sends 3 HTTP posts: the finalized head, the block
 information, and the storage values, read at that one block hash (more when a list of keys needs a
 second page, or with a lower `BATCH_REQUESTS`). Against a stand-in
@@ -85,11 +106,14 @@ On the machine that runs your subtensor node, from a checkout of this repository
 docker compose up
 ```
 
-The first run builds the image, and the build needs the network. One cold build took 7.3 min
-(436 s) and received about 881 MiB over the network (the two base images and the locked Rust
-crates); the image is 43.7 MiB (45,862,879 bytes).
+The first run builds the image, and the build needs the network. One cold build, on a machine with
+12 cores and 62 GiB of memory, took 7.3 min (436 s) and received about 881 MiB over the network
+(the two base images and the locked Rust crates); the image is 43.7 MiB compressed (45,862,879
+bytes).
 After that the loop talks only to your node: by default its RPC port 9944 on 127.0.0.1 (set
 `NODE_URL` for another node).
+Without a node on this machine, set `NODE_URL` to any full or archive node you can reach: the live
+runs in this README used a remote archive node, with the loop's 2 s spacing (about 2.1 MB per block).
 
 The log then shows the `start` line, the `first file written` line and one line per new finalized
 block. From a live run with the forecast off (the node's address replaced by `<node>`):
@@ -112,7 +136,7 @@ The files are in the Docker volume `coldev-p3_data`, mounted at `/data` in the c
 temporary name, then renamed into place. `docker volume inspect coldev-p3_data` shows the volume's
 `Mountpoint` on the Docker host.
 
-## How we know it is exact
+## How we check it against the chain
 
 - **The next block.** `next` comes from running subtensor's own block-start code on the finalized
   state of H. On two recorded block pairs from the main network, the replay reproduced the chain's
@@ -184,12 +208,12 @@ dtaostats-native-s3 simulate <seed.json> <decls.txt> <out_dir> --label golden2 -
 python tools/cross_check.py --out <out_dir> --horizons 7200,50400,201600
 ```
 
-The figures above came from the binary with sha12 `1f4b60ea7453`.
+The figures above came from a build with the miner burned change, made before its merge into this
+version (binary sha12 `1f4b60ea7453`); they were not re-run on the build of this version.
 Its seed was `tests/fixtures/golden2/seed-9631888.json` with the `kv` of
 `tests/fixtures/gamma/golden2-gamma-9631888-arch.json` merged in, as the loop merges the add-on
 (`tools/loop/gamma.py`, `merged`; our file had sha12 `7daa48f67ff7`), and its decls were
-`tests/fixtures/golden2/decls.txt`. `<out_dir>` must exist. The counts are re-checked before they
-are claimed for a later binary.
+`tests/fixtures/golden2/decls.txt`. `<out_dir>` must exist.
 
 This shows where the two programs agree and why they differ; whether the model is right is for
 the backtest (see Next steps).
@@ -197,10 +221,11 @@ the backtest (see Next steps).
 ### Against a published runtime reference
 
 Against a published runtime reference at block 9,635,978, with both put on the same all-staked
-yield base:
+yield base. The 1-day and 1-week counts are the same for both programs; the 4-week figures are from
+the Python program's run, which this program matches except on subnets 74 and 90 (below).
 
-- 1 day: median ratio 1.002; both programs are within 1 % on 118 of 129 subnets, and the 6 misses
-  that every Python implementation shares are differences of definition.
+- 1 day: median ratio 1.002; both programs are within 1 % on 118 of 129 subnets. 6 of the 11
+  subnets outside 1 % are outside it for every other implementation in that comparison too.
 - 1 week: this program's yield has median ratio 1.004 and 88 of 129 subnets within 1 %. The gap
   grows with how fast a subnet's stake grows, up to +46 % on young subnets (78, 130 and 7), because
   this program's yield divides by the stake at the start block and the reference by the growing
@@ -208,7 +233,8 @@ yield base:
 - 4 weeks (201,600 blocks): the yield is within 5 % of the reference on 99 of 129 subnets and within
   1 % on 42, median ratio 1.013. Most of the excess is stake growth after the start block, which the
   fixed start-block divisor does not follow. With nobody trading, the 4-week price drop is within
-  1 % on 104 of 129 subnets, median ratio 1.007.
+  1 % on 104 of 129 subnets, median ratio 1.007, and within 1 % of two other public
+  implementations on 128 of 129.
 
 In that comparison the two programs' 4-week yields differ by 3.10e-2 percentage points on subnet 90
 (4.7e-3 relative) and by 2.78e-3 percentage points on subnet 74; every other subnet is within 2.3e-9
@@ -272,16 +298,25 @@ Definitions that differ between teams, and this program's choice:
   at the start block. `YIELD_BASE` is recorded only; it sets the base of the Python program's CSV
   yield columns, which this file does not have.
 - **Which miners sell.** None: no discretionary sales. `MINER_SELL` is recorded only.
-- **Root-sell timing.** Root dividend alpha is held. There is no root-sell setting in the
-  forecast; `ROOT_SELL` is recorded only.
+- **Root-sell timing.** Root dividend alpha is held (under `root-basket`, paid into baskets); it
+  is never sold. There is no root-sell setting in the forecast; `ROOT_SELL` is recorded only.
 - **Shares frozen or moving.** Moving: the runtime runs every block, so moving prices, emission
   shares and the root proportion are recomputed by its own code each block.
 - **The recycle rule.** The runtime's own: while the moving prices of the subnets that receive
   emissions sum to more than 1, root alpha accrues as pending root dividends; at 1 or less it is
   recycled.
-- **The basket queue.** Root dividends are not modelled as basket deposits: the forecast runs only
-  the `none` scenario, whose corrections hold each root dividend at the drain, before it reaches a
-  basket (13 below).
+- **The basket queue.** The loop runs only `none`, whose corrections hold each root dividend at
+  the drain, before it reaches a basket (13 below). Optional scenario `root-basket` (off by
+  default; run the binary's `simulate` with `--scenario root-basket`, on a seed that holds the
+  basket items listed in docs/design.md; the loop and compose never run it): root dividends are
+  paid by the runtime's own payout code. Each validator's take is staked, the rest is queued, and
+  the chain's own per-block flush (one validator per block; credits worth under 0.0005 TAO at the
+  fast price stay queued) moves them into the validator's basket with no pool trade. The one
+  assumption is the split between validators, taken from the start block's record. In a
+  7,200-block run from block 9,631,888 it paid 2,563 root drains into baskets and the queue went
+  from 5,480 to 3,279 credits; yields moved by at most 0.0000045 percentage points against `none`
+  on the same inputs. With the scenario off, every yield, price drop and all 7,869 drains are
+  bit-identical over 7,200 blocks to the build before it was added.
 - **The activity cutoff** (validators go inactive when nobody sets weights). The seed carries no
   neuron state (no keys, weights or last-update blocks) and nothing in this program writes any. Its
   yield counts the validator share that the runtime drains each epoch; it does not model validators
@@ -290,15 +325,17 @@ Definitions that differ between teams, and this program's choice:
 
 Legacy columns. At the Python program's default settings (`ROOT_SELL=all`, `MINER_SELL=all`) the
 price-drop columns and the net yield use the `root` scenario, and `yield_4wpct` and the estimated
-yield use `root_miner`; those two settings change the scenarios there. This program runs only the
-`none` scenario, so it matches none of those columns: `yield_4wpct` is null and named in
-`meta.model_pending` (`meta.sell_scenario` records that the shared format computes it with
-`root_miner`), and the root-scenario price drops, the net yield and the estimated yield are not in
-this file (there is no forecast CSV). Its own forecast cells are `sim.none.<h>`.
+yield use `root_miner`; those two settings change the scenarios there. The loop runs only the
+`none` scenario (the optional `root-basket` sells nothing either), so it matches none of those
+columns: `yield_4wpct` is null and named in `meta.model_pending` (`meta.sell_scenario` records
+that the shared format computes it with `root_miner`), and the root-scenario price drops, the net
+yield and the estimated yield are not in this file (there is no forecast CSV). Its own forecast
+cells are `sim.none.<h>`.
 
 ## Default projection
 
-The forecast's one scenario, `none`, runs subtensor's own block code on the selected starting
+The loop's forecast scenario, `none` (the binary's default; `root-basket` is optional and off by
+default), runs subtensor's own block code on the selected starting
 storage with no discretionary sales: nobody stakes, unstakes, swaps or calls `claim_root`. The loop
 runs it with the start block's price feed kept up and with the epoch corrections below. The chain's
 own trades still run: the protocol's buy with any excess TAO each block (`coinbase/run_coinbase.rs`
@@ -316,8 +353,8 @@ fee (`subnets/gamma.rs` lines 280-315), and queued clean-up work already in stor
   (`staking/basket_flush.rs` lines 296-313).
 
 The paths are under `pallets/subtensor/src/` at the subtensor commit pinned in `Cargo.toml`. In the
-forecast nobody calls `claim_root`, and the corrections hold the root share before it reaches a
-basket (13 below).
+forecast nobody calls `claim_root`, and under `none` the corrections hold the root share before it
+reaches a basket (13 below).
 
 Each forecast lists what it assumes, in the program's words, in `meta.assumptions` of the file that
 `simulate` writes (the loop publishes only the numbers from it). In plain words, with the feed kept
@@ -433,8 +470,8 @@ A post is one HTTP round trip and can carry several JSON-RPC requests.
 | A missed block within the catch-up limit | 2 posts, 32-33 requests | From the code: each block read at its own hash, with no head read |
 | A block that starts a forecast | one more post with one request | From the code: the gamma add-on, when the start state has gamma targets |
 | A poll with no new block | 1 post | From the code: the finalized head read again |
-| Forecast time to each horizon | 1 day: 3.5 min; 1 week: 31.8 min; 4 weeks: 146.2 min | One run from a recorded block, one core of a shared machine, an earlier build of the forecast (binary sha12 `bb4c4508af18`) |
-| Forecast memory | peak 158.6 MiB | The same run |
+| Forecast time to each horizon | 1 day: 3.5 min; 1 week: 27.3 min; 4 weeks: 2.2 h (7,894 s) | One run from recorded block 9,635,978, one core of a shared machine, a build from before the miner burned change (binary sha12 `275012d070e7`) |
+| Forecast memory | peak 158.9 MiB | The same run |
 
 Compose limits the service to 4 CPUs and `2g` of memory; the in-memory `/tmp` can use `256m` of
 it. The container runs as a non-root user, with a read-only root filesystem, no capabilities and
@@ -578,7 +615,9 @@ drill stays shorter than that.
 ## Dependencies
 
 The binary links subtensor (no patches inside it) and the polkadot-sdk fork and revision that
-subtensor pins, with subtensor's `[patch]` tables; `Cargo.lock` holds 741 packages. The Dockerfile
+subtensor pins, with subtensor's `[patch]` tables; `Cargo.lock` holds 741 packages. Beyond
+subtensor's crates and those polkadot-sdk crates, `Cargo.toml` names 6 crates: `parity-scale-codec`,
+`scale-info`, `substrate-fixed`, `serde_json`, `hex` and `log`. The loop adds 0 packages. The Dockerfile
 fetches the locked crates in its only download step, builds offline and copies the binary into a
 Python image. Both base images are pinned by digest. The loop and its health check use only the
 Python standard library; the image adds to the Python base image only a system user, the binary
@@ -590,12 +629,13 @@ and the loop's own files.
   the node on 127.0.0.1). Inside it `unshare -rn` is not permitted, so the native step and the
   forecast run without a network namespace of their own (the binary has no network code); one
   `INFO` line at start says so. The test suites run with the network cut on the host.
-- Only the `none` scenario (nobody sells) is forecast. Yields count aggregate drains: individual
+- The loop forecasts only the `none` scenario (nobody sells); `root-basket`, also with no sales,
+  is an optional binary scenario, off by default. Yields count aggregate drains: individual
   validator payouts, changes in activity and user trades can make a realized return differ.
 - Every positive root drain in the forecast is held (correction 10 undoes the chain's recycle). The
   chain recycles a subnet's root share when no root earner qualifies (`coinbase/run_coinbase.rs`
   lines 1075-1085); the forecast has no rule for a subnet that really has none. That is future work.
-- The seed does not read the basket queue, so a forecast starts with it empty; the basket recycle
+- The loop's seed does not read the basket queue, so a forecast starts with it empty; the basket recycle
   check could reject a correct block if a starting state held basket entries.
 - Before the first forecast result, rows have no `sim`; a horizon not reached yet has null cells.
   A restart publishes the last complete forecast it saved if it is at most 7,200 blocks old; rows
