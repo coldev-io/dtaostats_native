@@ -120,8 +120,9 @@ temporary name, then renamed into place. `docker volume inspect coldev-p3_data` 
   include later writes in that block. There is no comparison for the first block processed, after a
   gap, or when the parent hash differs. The result is in `meta.native_meter`, running totals in
   `meta.native_meter_total`, and the log line shows `meter=<subnets equal>/<subnets compared>`.
-  In a 5-minute live run the next-block meter matched all 13 counters on 3,112 of 3,120
-  subnet-blocks (37,456 of 37,464 values); the 8 unequal values were all `RootProp` on the subnet
+  In a 5-minute live run the next-block meter matched all 13 counters (its 12 own and the shared
+  gate bar) on 3,112 of 3,120 subnet-blocks (37,456 of 37,464 distinct values: 12 per subnet and the
+  gate bar once per block); the 8 unequal values were all `RootProp` on the subnet
   whose epoch ran in that block, where the epoch payout needs neuron state the light seed does not
   hold (at most 1.25e-4 relative). A one-tempo run follows.
 - **The original keys.** At the shared default settings, the file was compared with the Python
