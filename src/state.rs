@@ -126,7 +126,7 @@ impl<'a> Ext<'a> {
         }
         self.stats.misses += 1;
         let v = node::values(self.node, &[key.to_vec()], &self.remote.at)
-            .unwrap_or_else(|e| self.fail("value", e))
+            .unwrap_or_else(|e| self.fail(&format!("value of {}, key {}", storage_name(key), hex::encode(key)), e))
             .pop()
             .flatten();
         self.remote.values.insert(key.to_vec(), v.clone());
@@ -136,7 +136,8 @@ impl<'a> Ext<'a> {
     /// First miss in a map: load all of it if it has fewer than one page of keys.
     fn load_small_map(&mut self, prefix: &[u8]) {
         self.stats.pages += 1;
-        let page = node::keys(self.node, prefix, PAGE, None, &self.remote.at).unwrap_or_else(|e| self.fail("keys", e));
+        let page = node::keys(self.node, prefix, PAGE, None, &self.remote.at)
+            .unwrap_or_else(|e| self.fail(&format!("keys of {}", storage_name(prefix)), e));
         if page.len() as u32 >= PAGE {
             return;
         }
@@ -179,7 +180,8 @@ impl<'a> Ext<'a> {
             }
         }
         self.stats.pages += 1;
-        let page = node::keys(self.node, &prefix, PAGE, Some(key), &self.remote.at).unwrap_or_else(|e| self.fail("keys", e));
+        let page = node::keys(self.node, &prefix, PAGE, Some(key), &self.remote.at)
+            .unwrap_or_else(|e| self.fail(&format!("keys of {} after {}", storage_name(&prefix), hex::encode(key)), e));
         let complete = (page.len() as u32) < PAGE;
         let end = page.last().cloned().unwrap_or_else(|| key.to_vec());
         let want: Vec<Key> = page.iter().filter(|k| !self.remote.values.contains_key(*k)).cloned().collect();
@@ -202,7 +204,8 @@ impl<'a> Ext<'a> {
         let mut start: Option<Key> = None;
         loop {
             self.stats.pages += 1;
-            let page = node::keys(self.node, prefix, PAGE, start.as_deref(), &self.remote.at).unwrap_or_else(|e| self.fail("keys", e));
+            let page = node::keys(self.node, prefix, PAGE, start.as_deref(), &self.remote.at)
+                .unwrap_or_else(|e| self.fail(&format!("keys under {}", storage_name(prefix)), e));
             let n = page.len() as u32;
             start = page.last().cloned();
             out.extend(page);

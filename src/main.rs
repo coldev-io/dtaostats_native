@@ -12,7 +12,7 @@ mod snapshot;
 mod state;
 mod verify;
 
-use horizon::{Job, Shared};
+use horizon::{EpochModel, Job, Shared};
 use node::{Node, Recorder, Replay, Rpc};
 use state::{Ext, Remote};
 use std::panic::AssertUnwindSafe;
@@ -23,19 +23,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-const USAGE: &str = "usage: dtaostats-native [--once [BLOCK] | --verify BLOCK | --horizon DAYS [--miners] [--block BLOCK] [--trace NETUID] | --health [SECONDS]]
+const USAGE: &str = "usage: dtaostats-native [--once [BLOCK] | --verify BLOCK | --horizon DAYS [--miners] [--block BLOCK] [--trace NETUID] [--epoch held|void|refresh] | --health [SECONDS]]
                         [--record FILE | --replay FILE]
 
   (no mode)         follow finalised blocks and write OUTPUT_DIR/dtaostats.json and .csv for each
   --once [BLOCK]    write the files for one block (default: the finalised head), without horizons
   --verify BLOCK    run BLOCK's hooks from BLOCK-1 and require a byte-exact match with the chain
-  --horizon DAYS    step one horizon once and report its speed (--miners: miners sell too;
-                    --trace: log one subnet's pool and emission ten times on the way)
+  --horizon DAYS    step one horizon once, report its speed, and write every subnet's drop at the
+                    end of each day to OUTPUT_DIR/horizon_<job>_<root_selling>_<block>.csv
+                    (--miners: miners sell too; --trace: log one subnet ten times on the way;
+                     --epoch: how validators act (default: WEIGHTS; void is for measuring only))
   --health [SECS]   exit 0 if dtaostats.json is younger than SECS (default 300), for Docker
-  --record FILE     with --once or --verify: save every node answer to FILE (an offline fixture)
-  --replay FILE     with --once or --verify: answer from FILE instead of a node
+  --record FILE     with --once, --verify or --horizon: save every node answer to FILE
+  --replay FILE     with --once or --verify: answer from FILE instead of a node; with --horizon:
+                    answer from FILE first and ask the node for anything it lacks
 
-settings (environment): NODE_URL, OUTPUT_DIR, HORIZON_DAYS, ROOT_SELLING, FOLLOW, LOG_LEVEL";
+settings (environment): NODE_URL, OUTPUT_DIR, HORIZON_DAYS, ROOT_SELLING, FOLLOW, WEIGHTS, LOG_LEVEL";
 
 /// Blocks behind the head that the loop still catches up one by one; further back it jumps.
 const MAX_CATCH_UP: u32 = 20;
@@ -47,6 +50,8 @@ struct Settings {
     root_selling: String,
     /// "best": every new best head as it is imported; "finalized": finalised heads only.
     follow: String,
+    /// How validators act in a horizon (README, "Simulating the actors").
+    weights: EpochModel,
 }
 
 fn env(name: &str, default: &str) -> String {
@@ -69,7 +74,13 @@ fn settings() -> Result<Settings, String> {
     if follow != "best" && follow != "finalized" {
         return Err(format!("FOLLOW={follow:?}: best or finalized"));
     }
+    let weights = match env("WEIGHTS", "refresh").as_str() {
+        "refresh" => EpochModel::Refresh,
+        "held" => EpochModel::Held,
+        other => return Err(format!("WEIGHTS={other:?}: refresh or held")),
+    };
     Ok(Settings {
+        weights,
         follow,
         node_url: env("NODE_URL", "ws://127.0.0.1:9944"),
         output_dir: PathBuf::from(env("OUTPUT_DIR", "./data")),
@@ -88,14 +99,14 @@ fn safe_url(url: &str) -> String {
 
 /// The horizon runs: one per horizon with root selling as set, plus 28 days with the miners
 /// selling too (for the est 4-week yield). 28 days always runs, for the 4-week yields.
-fn jobs(days: &[u32]) -> Vec<Job> {
+fn jobs(days: &[u32], epoch: EpochModel) -> Vec<Job> {
     let mut all: Vec<u32> = days.to_vec();
     if !all.contains(&metrics::FOUR_WEEKS) {
         all.push(metrics::FOUR_WEEKS);
     }
     all.sort_unstable();
-    let mut out: Vec<Job> = all.into_iter().map(|days| Job { days, miners_sell: false }).collect();
-    out.push(Job { days: metrics::FOUR_WEEKS, miners_sell: true });
+    let mut out: Vec<Job> = all.into_iter().map(|days| Job { days, miners_sell: false, epoch }).collect();
+    out.push(Job { days: metrics::FOUR_WEEKS, miners_sell: true, epoch });
     out
 }
 
@@ -197,7 +208,7 @@ fn check_spec(snap: &snapshot::Snapshot) -> Result<(), String> {
 /// Follow new heads (best or finalised, as FOLLOW says) for ever.
 fn follow(s: &Settings) -> ! {
     let best = s.follow == "best";
-    let jobs = jobs(&s.horizon_days);
+    let jobs = jobs(&s.horizon_days, s.weights);
     let shared = Arc::new(Shared::default());
     horizon::spawn(jobs.clone(), shared.clone(), s.node_url.clone(), s.root_selling == "chain");
     let rpc = Rpc::new(&s.node_url);
@@ -291,7 +302,7 @@ fn once(s: &Settings, node: &dyn Node, block: Option<u32>) -> Result<(), String>
     };
     let run = read_block(node, &hash, &[])?;
     check_spec(&run.snap)?;
-    let (drops, info) = horizon_state(&Shared::default(), &jobs(&s.horizon_days));
+    let (drops, info) = horizon_state(&Shared::default(), &jobs(&s.horizon_days, s.weights));
     let totals = write(s, &run.snap, &drops, &info)?;
     let (calls, wait) = node.usage();
     log::info!(
@@ -309,7 +320,15 @@ fn once(s: &Settings, node: &dyn Node, block: Option<u32>) -> Result<(), String>
 }
 
 /// --horizon: run one horizon once from a block and report how fast it went.
-fn horizon_once(s: &Settings, rpc: &Rpc, days: u32, miners: bool, block: Option<u32>, trace: Option<u16>) -> Result<(), String> {
+fn horizon_once(
+    s: &Settings,
+    rpc: &dyn Node,
+    days: u32,
+    miners: bool,
+    block: Option<u32>,
+    trace: Option<u16>,
+    epoch: EpochModel,
+) -> Result<(), String> {
     let hash = match block {
         Some(b) => node::block_hash(rpc, b)?,
         None => node::finalized_head(rpc)?,
@@ -317,27 +336,46 @@ fn horizon_once(s: &Settings, rpc: &Rpc, days: u32, miners: bool, block: Option<
     let run = read_block(rpc, &hash, &[])?;
     check_spec(&run.snap)?;
     let base = horizon::Base { block: run.snap.block, remote: run.remote };
-    let job = Job { days, miners_sell: miners };
+    let job = Job { days, miners_sell: miners, epoch };
     let (done, stats, reads) =
-        std::panic::catch_unwind(AssertUnwindSafe(|| horizon::run(rpc, &base, &job, s.root_selling == "chain", trace))).map_err(panic_text)?;
+        std::panic::catch_unwind(AssertUnwindSafe(|| horizon::run(rpc, &base, &job, s.root_selling == "chain", trace, true))).map_err(panic_text)?;
     let blocks = days * metrics::BLOCKS_PER_DAY;
     log::info!(
         target: "dtaostats",
-        "horizon {} from={} blocks={blocks} run_s={:.1} blocks_per_s={:.0} ms_per_block={:.2} epochs={} swaps={} swap_errors={} node_reads={reads} last_read_step={}",
+        "horizon {} from={} blocks={blocks} run_s={:.1} blocks_per_s={:.0} ms_per_block={:.2} {} node_reads={reads} last_read_step={}",
         job.name(),
         done.from_block,
         done.run_s,
         blocks as f64 / done.run_s,
         1000.0 * done.run_s / blocks as f64,
-        stats.epochs,
-        stats.swaps,
-        stats.swap_errors,
+        horizon::stats_text(&stats),
         stats.last_read_step
     );
     let mut top: Vec<(&u16, &f64)> = done.drops.iter().collect();
     top.sort_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap_or(std::cmp::Ordering::Equal));
     let shown: Vec<String> = top.iter().take(10).map(|(n, d)| format!("sn{n}={d:.3}%")).collect();
     log::info!(target: "dtaostats", "largest drops: {}", shown.join(" "));
+    // Every subnet's drop at the end of each day, for comparison with Part 2.
+    let model = match job.epoch {
+        EpochModel::Held => "",
+        EpochModel::Void => "_void",
+        EpochModel::Refresh => "_refresh",
+    };
+    let path = s.output_dir.join(format!("horizon_{}_{}{model}_{}.csv", job.name(), s.root_selling, done.from_block));
+    let mut csv = String::from("netuid");
+    for d in 1..=done.by_day.len() {
+        csv.push_str(&format!(",day{d}"));
+    }
+    csv.push('\n');
+    for n in done.drops.keys() {
+        csv.push_str(&n.to_string());
+        for day in &done.by_day {
+            csv.push_str(&day.get(n).map_or(String::new(), |d| format!(",{d}")));
+        }
+        csv.push('\n');
+    }
+    std::fs::create_dir_all(&s.output_dir).and_then(|_| std::fs::write(&path, csv)).map_err(|e| format!("{}: {e}", path.display()))?;
+    log::info!(target: "dtaostats", "daily drops written to {}", path.display());
     Ok(())
 }
 
@@ -405,8 +443,20 @@ fn main() {
     }
     if flag("--horizon").is_some() {
         let days = number("--horizon").unwrap_or_else(|| fail("--horizon needs a number of days"));
-        horizon_once(&s, &rpc, days, flag("--miners").is_some(), number("--block"), number("--trace").map(|n| n as u16))
+        // A replayed horizon falls back to the node for any read the recording lacks.
+        let fallback = replay.map(|r| r.or(&rpc));
+        let node: &dyn Node = match (&fallback, &recorder) {
+            (Some(f), _) => f,
+            (None, Some(r)) => r,
+            _ => &rpc,
+        };
+        let epoch = match value("--epoch") {
+            None => s.weights,
+            Some(text) => EpochModel::parse(&text).unwrap_or_else(|| fail("--epoch must be held, void or refresh")),
+        };
+        horizon_once(&s, node, days, flag("--miners").is_some(), number("--block"), number("--trace").map(|n| n as u16), epoch)
             .unwrap_or_else(|e| fail(&e));
+        save();
         return;
     }
     if !args.is_empty() {
@@ -415,14 +465,15 @@ fn main() {
 
     log::info!(
         target: "dtaostats",
-        "start spec={} node={} output_dir={} horizon_days={} root_selling={} follow={} horizon_jobs={}",
+        "start spec={} node={} output_dir={} horizon_days={} root_selling={} follow={} weights={} horizon_jobs={}",
         node_subtensor_runtime::VERSION.spec_version,
         safe_url(&s.node_url),
         s.output_dir.display(),
         s.horizon_days.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
         s.root_selling,
         s.follow,
-        jobs(&s.horizon_days).iter().map(Job::name).collect::<Vec<_>>().join(",")
+        if s.weights == EpochModel::Refresh { "refresh" } else { "held" },
+        jobs(&s.horizon_days, s.weights).iter().map(Job::name).collect::<Vec<_>>().join(",")
     );
     follow(&s);
 }

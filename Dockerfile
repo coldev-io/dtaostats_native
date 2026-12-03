@@ -4,7 +4,7 @@
 # the runtime compiles with the tag's own Cargo.lock, patches and Rust release.
 # The base image only supplies rustup: the Rust release comes from the tag's rust-toolchain.toml.
 FROM rust:1.89-bookworm@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff AS build
-ARG SUBTENSOR_TAG=v497
+ARG SUBTENSOR_TAG=v498
 ARG SUBTENSOR_REPO=https://github.com/opentensor/subtensor.git
 WORKDIR /src
 RUN git clone --depth 1 --branch "$SUBTENSOR_TAG" "$SUBTENSOR_REPO" subtensor

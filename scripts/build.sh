@@ -4,12 +4,12 @@
 #   scripts/build.sh          build target/release/dtaostats-native in the checkout
 #   scripts/build.sh test     build, then run the offline tests
 #
-# Clones subtensor at SUBTENSOR_TAG (default v497) into SUBTENSOR_DIR (default
+# Clones subtensor at SUBTENSOR_TAG (default v498) into SUBTENSOR_DIR (default
 # ../subtensor-<tag>) once, links this crate into it, and builds there with the tag's own
 # lockfile and Rust release.
 set -eu
 here="$(cd "$(dirname "$0")/.." && pwd)"
-tag="${SUBTENSOR_TAG:-v497}"
+tag="${SUBTENSOR_TAG:-v498}"
 dir="${SUBTENSOR_DIR:-$here/../subtensor-$tag}"
 
 if [ ! -d "$dir" ]; then

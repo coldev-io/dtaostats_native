@@ -2,7 +2,7 @@
 //! check the result against what the chain stored at BLOCK. This is the acceptance test for
 //! a subtensor upgrade.
 //!
-//! Three checks:
+//! Four checks:
 //! 1. Hook-written values, per subnet (root included), byte for byte. A subnet named in one of
 //!    the block's extrinsic events (a trade, say) is reported but not counted against: those
 //!    changes are made after the hooks, by transactions we do not run.
@@ -11,6 +11,10 @@
 //! 3. The horizon stepper (`horizon::step`, selling nothing) against the full hooks on the
 //!    pool values, for every subnet whose epoch did not fall in this block. These must be
 //!    equal, or the stepper has drifted from the hook.
+//! 4. Root's dividend and the TAO/USD feed in the stepper: the basket drain's cursor must end
+//!    where the hooks left it, the root α queued for each epoch subnet's baskets must be within
+//!    0.1% of what the hooks queued (the takes are staked, not queued; the split between
+//!    validators uses the last epoch's), and after the block the oracle's feed must be fresh.
 //!
 //! On a gate block (BLOCK % 360 == 0) the emission gate bar must have been rewritten by our
 //! hooks and match the chain.
@@ -68,13 +72,20 @@ fn gate_bar_key() -> Key {
     st::EmissionGateBar::<Runtime>::hashed_key().to_vec()
 }
 
-/// Netuids named in the block's extrinsic events (trades and the like move pool totals).
-fn netuids_in_events(node: &dyn Node, hash: &str) -> Result<BTreeSet<u16>, String> {
+/// Netuids named in the block's extrinsic events (trades and the like move pool totals), and
+/// the validators whose baskets a staker claimed from in them (`BasketClaimed`). A claim sells
+/// the claimant's slice of every holding in that basket, so it moves pools its event does not
+/// name.
+fn netuids_in_events(node: &dyn Node, hash: &str) -> Result<(BTreeSet<u16>, Vec<sp_runtime::AccountId32>), String> {
     let key = [sp_core::twox_128(b"System"), sp_core::twox_128(b"Events")].concat();
     let raw = node::values(node, &[key], hash)?.pop().flatten().unwrap_or_default();
     let events = Vec::<frame_system::EventRecord<RuntimeEvent, H256>>::decode(&mut &raw[..]).map_err(|e| format!("events: {e}"))?;
     let mut out = BTreeSet::new();
+    let mut claimed = Vec::new();
     for e in events.iter().filter(|e| !matches!(e.phase, frame_system::Phase::Initialization)) {
+        if let RuntimeEvent::SubtensorModule(st::Event::BasketClaimed { hotkey, .. }) = &e.event {
+            claimed.push(hotkey.clone());
+        }
         let text = format!("{:?}", e.event);
         for part in text.split("NetUid(").skip(1) {
             if let Some(n) = part.split(')').next().and_then(|x| x.parse().ok()) {
@@ -82,7 +93,7 @@ fn netuids_in_events(node: &dyn Node, hash: &str) -> Result<BTreeSet<u16>, Strin
             }
         }
     }
-    Ok(out)
+    Ok((out, claimed))
 }
 
 fn read_keys(keys: &[Key]) -> Vec<Val> {
@@ -106,14 +117,15 @@ pub fn run(node: &dyn Node, block: u32) -> Result<bool, String> {
     // 1. Full hooks from the parent state.
     let mut ext = Ext::new(node, Remote::new(&parent_hash), true);
     let t = std::time::Instant::now();
-    let (netuids, epochs, gate_before) = sp_externalities::set_and_run_with_externalities(&mut ext, || {
+    let (netuids, epochs, gate_before, hooks_root) = sp_externalities::set_and_run_with_externalities(&mut ext, || {
         let before = sp_io::storage::get(&gate_bar_key()).map(|b| b.to_vec());
         System::initialize(&block, &parent, &digest);
         <AllPalletsWithSystem as OnInitialize<u32>>::on_initialize(block);
         let all = st::Pallet::<Runtime>::get_all_subnet_netuids();
         let epochs: BTreeSet<u16> =
             all.iter().filter(|n| st::LastEpochBlock::<Runtime>::get(**n) == u64::from(block)).map(|n| u16::from(*n)).collect();
-        (all, epochs, before)
+        let root = root_queue(&epochs);
+        (all, epochs, before, root)
     });
     log::info!(
         target: "dtaostats",
@@ -126,8 +138,16 @@ pub fn run(node: &dyn Node, block: u32) -> Result<bool, String> {
     let ours: Vec<Val> = sp_externalities::set_and_run_with_externalities(&mut ext, || read_keys(&named_keys));
     let full_writes: BTreeMap<Key, Val> = ext.writes().clone();
 
-    // The chain at BLOCK.
-    let traded = netuids_in_events(node, &hash)?;
+    // The chain at BLOCK. A basket claim's pools are those its basket held (at the parent).
+    let (mut traded, claimed) = netuids_in_events(node, &hash)?;
+    if !claimed.is_empty() {
+        ext.reset();
+        let held: BTreeSet<u16> = sp_externalities::set_and_run_with_externalities(&mut ext, || {
+            claimed.iter().flat_map(st::Pallet::<Runtime>::get_basket_holdings).map(|(n, _)| u16::from(n)).collect()
+        });
+        log::info!(target: "dtaostats", "basket claims in the block: {} baskets, {} subnets held", claimed.len(), held.len());
+        traded.extend(held);
+    }
     let chain = node::values(node, &named_keys, &hash)?;
     let mut by_name: BTreeMap<&str, [u32; 3]> = BTreeMap::new();
     let (mut exact, mut bad, mut bad_traded) = (0u32, 0u32, 0u32);
@@ -201,9 +221,14 @@ pub fn run(node: &dyn Node, block: u32) -> Result<bool, String> {
     // 3. The horizon stepper against the full hooks, from the same parent state.
     ext.reset();
     let mut stats = StepStats::default();
-    let stepped: Vec<Val> = sp_externalities::set_and_run_with_externalities(&mut ext, || {
-        horizon::step(block, Sells { root: false, miners: false }, &mut stats);
-        read_keys(&named_keys)
+    let (stepped, step_root, fed) = sp_externalities::set_and_run_with_externalities(&mut ext, || {
+        let sells = Sells { root: false, miners: false, epoch: horizon::EpochModel::Held };
+        let drained = horizon::step(block, sells, &mut stats);
+        let values = read_keys(&named_keys);
+        let root = root_queue(&epochs);
+        horizon::after_hooks(&drained, sells, &mut stats);
+        let fed = st::TaoUsdPrice::<Runtime>::get().map(|p| p.fed_at);
+        (values, root, fed)
     });
     let (mut step_same, mut step_bad, mut step_epoch_diff, mut step_compared) = (0u32, 0u32, 0u32, 0u32);
     let mut step_examples = Vec::new();
@@ -234,9 +259,88 @@ pub fn run(node: &dyn Node, block: u32) -> Result<bool, String> {
         log::warn!(target: "dtaostats", "  {e}");
     }
 
-    let pass = exact > 0 && bad == 0 && gate_ok && step_compared > 0 && step_bad == 0;
+    // 4. Root's dividend and the feed.
+    let cursor_same = hooks_root.0 == step_root.0;
+    let mut queued_ok = true;
+    let mut queued = Vec::new();
+    for n in &epochs {
+        let (h, s) = (hooks_root.1.get(n).copied().unwrap_or(0), step_root.1.get(n).copied().unwrap_or(0));
+        let rel = if h == 0 { if s == 0 { 0.0 } else { 1.0 } } else { (s as f64 - h as f64).abs() / h as f64 };
+        queued_ok &= rel <= 1e-3;
+        queued.push(format!("sn{n} hooks {} stepper {} (rel {rel:.1e})", h as f64 / 1e9, s as f64 / 1e9));
+    }
+    let fed_ok = fed == Some(u64::from(block));
+    log::info!(
+        target: "dtaostats",
+        "check 4, root dividend and feed: drain cursor same {cursor_same}; queued for epoch subnets: {}; TAO/USD fed at this block {fed_ok}",
+        if queued.is_empty() { "no epoch".into() } else { queued.join(", ") }
+    );
+
+    // 5. The stepper with the chain's whole epoch (`full_epoch`, used by `EpochModel::Refresh`,
+    //    the service's default) against the full hooks, on every untraded subnet, those with an
+    //    epoch included. Run here without the weight re-set (`Void`), it must match the hooks
+    //    exactly. With the re-set (`Refresh`), the only difference is `LastUpdate`, which can
+    //    unmask weights a validator set before a uid registered, so the queue is reported.
+    let full_step = |ext: &mut Ext, model: horizon::EpochModel| {
+        ext.reset();
+        let mut stats = StepStats::default();
+        sp_externalities::set_and_run_with_externalities(ext, || {
+            let sells = Sells { root: false, miners: false, epoch: model };
+            let _ = horizon::step(block, sells, &mut stats);
+            (read_keys(&named_keys), root_queue(&epochs))
+        })
+    };
+    let (full, full_root) = full_step(&mut ext, horizon::EpochModel::Void);
+    let (_, refresh_root) = full_step(&mut ext, horizon::EpochModel::Refresh);
+    let (mut r_same, mut r_bad) = (0u32, 0u32);
+    let mut r_examples = Vec::new();
+    for (((n, name, _), a), b) in named.iter().zip(&ours).zip(&full) {
+        if !POOL.contains(name) || traded.contains(n) {
+            continue;
+        }
+        if a == b {
+            r_same += 1;
+        } else {
+            r_bad += 1;
+            if r_examples.len() < 12 {
+                r_examples.push(format!("sn{n} {name}: hooks {} stepper {}", show(a), show(b)));
+            }
+        }
+    }
+    let full_queue_same = full_root == hooks_root;
+    let refreshed: Vec<String> = epochs
+        .iter()
+        .map(|n| {
+            let (h, r) = (hooks_root.1.get(n).copied().unwrap_or(0), refresh_root.1.get(n).copied().unwrap_or(0));
+            let rel = if h == 0 { 0.0 } else { (r as f64 - h as f64).abs() / h as f64 };
+            format!("sn{n} rel {rel:.1e}")
+        })
+        .collect();
+    log::info!(
+        target: "dtaostats",
+        "check 5, stepper with the whole epoch v full hooks: {r_same}/{} pool values equal on untraded subnets, epochs included; {r_bad} differ; root queue and cursor equal {full_queue_same}; with weights re-set, root queued: {}",
+        r_same + r_bad,
+        if refreshed.is_empty() { "no epoch".into() } else { refreshed.join(", ") }
+    );
+    for e in &r_examples {
+        log::warn!(target: "dtaostats", "  {e}");
+    }
+    let refresh_ok = r_bad == 0 && full_queue_same;
+
+    let pass = exact > 0 && bad == 0 && gate_ok && step_compared > 0 && step_bad == 0 && cursor_same && queued_ok && fed_ok && refresh_ok;
     log::info!(target: "dtaostats", "verify block={block}: {}", if pass { "PASS" } else { "FAIL" });
     Ok(pass)
+}
+
+/// The basket drain's cursor, and the root α queued for baskets from each of `netuids`, in rao.
+fn root_queue(netuids: &BTreeSet<u16>) -> (Option<Vec<u8>>, BTreeMap<u16, u128>) {
+    let mut queued = BTreeMap::new();
+    for (_, n, a) in st::PendingBasketDeposits::<Runtime>::iter() {
+        if netuids.contains(&u16::from(n)) {
+            *queued.entry(u16::from(n)).or_insert(0u128) += u128::from(u64::from(a));
+        }
+    }
+    (st::PendingBasketFlushCursor::<Runtime>::get().map(|c| c.to_vec()), queued)
 }
 
 fn show(v: &Val) -> String {

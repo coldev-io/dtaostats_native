@@ -247,6 +247,31 @@ impl Replay {
     }
 }
 
+impl Replay {
+    /// This recording, then `inner` for anything it lacks.
+    pub fn or<'a>(self, inner: &'a dyn Node) -> ReplayOr<'a> {
+        ReplayOr { replay: self, inner }
+    }
+}
+
+/// A recording first, then a live node.
+pub struct ReplayOr<'a> {
+    replay: Replay,
+    inner: &'a dyn Node,
+}
+
+impl Node for ReplayOr<'_> {
+    fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        match self.replay.answers.get(&request_key(method, &params)) {
+            Some(v) => Ok(v.clone()),
+            None => self.inner.call(method, params),
+        }
+    }
+    fn usage(&self) -> (u64, f64) {
+        self.inner.usage()
+    }
+}
+
 impl Node for Replay {
     fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         self.calls.set(self.calls.get() + 1);
