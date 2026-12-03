@@ -468,9 +468,17 @@ struct Setter {
     next: u64,
 }
 
-/// Validators that were active at the start keep setting weights: each re-sets the row
-/// it last set (or revealed), at its cadence, through `do_set_mechanism_weights`, the code
-/// `set_weights` and the reveal of committed weights run (checks, `LastUpdate`, event).
+/// Validators that were active at the start keep their weights and stay active, at
+/// their cadence, through the call they make on the chain:
+/// * where commit-reveal is off, they re-set the row they last set, through
+///   `do_set_mechanism_weights` (the code of `set_weights`: checks, `Weights`,
+///   `LastUpdate`, event);
+/// * where it is on (most subnets), a validator is active from its commit: the pallet
+///   writes `LastUpdate` at the timelocked commit, not at the reveal. They commit through
+///   `do_commit_timelocked_mechanism_weights`. A commit decrypts only with the drand
+///   pulse of its round, which a forecast cannot have, so it is never revealed (the
+///   pallet drops it once its reveal epoch is over) and the row they revealed last stays
+///   in force: the weights are held, as where commit-reveal is off.
 /// Their cadence: once per epoch (`tempo + 1` blocks, at least the rate limit), or the
 /// age of their last update if that was longer, never more than the activity cutoff,
 /// so who is active stays as it was. Neurons that were inactive, or never set weights
@@ -478,8 +486,12 @@ struct Setter {
 pub(crate) struct WeightSetters {
     setters: Vec<Setter>,
     pub(crate) set: u64,
+    pub(crate) committed: u64,
     pub(crate) refused: BTreeMap<String, u64>,
 }
+
+/// The ciphertext of a forecast's weight commit: it is never decrypted.
+const HELD_WEIGHTS_COMMIT: &[u8] = b"dtaostats-native forecast: weights held";
 
 impl WeightSetters {
     pub(crate) fn new() -> Self {
@@ -508,7 +520,7 @@ impl WeightSetters {
                 setters.push(Setter { netuid, mecid, hotkey, period, next: (updated + period).max(now + 1) });
             }
         }
-        Self { setters, set: 0, refused: BTreeMap::new() }
+        Self { setters, set: 0, committed: 0, refused: BTreeMap::new() }
     }
 
     fn in_block(&mut self, n: u64) {
@@ -519,13 +531,24 @@ impl WeightSetters {
                 *self.refused.entry("not registered".into()).or_default() += 1;
                 continue;
             };
-            let (uids, values): (Vec<u16>, Vec<u16>) = st::Weights::<Runtime>::get(index, uid).into_iter().unzip();
-            let version = SubtensorModule::get_weights_version_key(s.netuid);
             let origin = RuntimeOrigin::signed(s.hotkey.clone());
+            let commit_reveal = SubtensorModule::get_commit_reveal_weights_enabled(s.netuid);
             let result = frame_support::storage::with_storage_layer(|| {
-                SubtensorModule::do_set_mechanism_weights(origin, s.netuid, s.mecid, uids, values, version)
+                if commit_reveal {
+                    let commit = HELD_WEIGHTS_COMMIT.to_vec().try_into().expect("a short commit");
+                    // No pulse of this round will ever exist.
+                    let round = u64::MAX;
+                    let version = SubtensorModule::get_commit_reveal_weights_version();
+                    SubtensorModule::do_commit_timelocked_mechanism_weights(origin, s.netuid, s.mecid, commit, round, version)
+                } else {
+                    let (uids, values): (Vec<u16>, Vec<u16>) =
+                        st::Weights::<Runtime>::get(index, uid).into_iter().unzip();
+                    let version = SubtensorModule::get_weights_version_key(s.netuid);
+                    SubtensorModule::do_set_mechanism_weights(origin, s.netuid, s.mecid, uids, values, version)
+                }
             });
             match result {
+                Ok(()) if commit_reveal => self.committed += 1,
                 Ok(()) => self.set += 1,
                 Err(e) => *self.refused.entry(format!("{e:?}")).or_default() += 1,
             }
@@ -538,7 +561,12 @@ impl WeightSetters {
 
     fn summary(&self) -> String {
         let refused: u64 = self.refused.values().sum();
-        let mut out = format!("{} validator rows re-set weights {} times", self.validators(), self.set);
+        let mut out = format!(
+            "{} validator rows kept active: {} weight re-sets, {} commits (commit-reveal subnets)",
+            self.validators(),
+            self.set,
+            self.committed
+        );
         if refused > 0 {
             let why: Vec<String> = self.refused.iter().map(|(e, c)| format!("{e} x{c}")).collect();
             out += &format!(", {refused} refused ({})", why.join(", "));

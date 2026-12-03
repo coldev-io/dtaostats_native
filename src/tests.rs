@@ -236,6 +236,29 @@ fn validators_keep_setting_their_weights() {
     let ((end, updated), _) = run_actors(&base, &header, blocks, sim::Actors::NONE, last_update);
     assert_eq!(updated, start);
     assert!(updated + cutoff < end, "inactive after the cutoff");
+
+    // With commit-reveal on, a weight set would leave `LastUpdate` alone (the pallet
+    // writes it at the commit): the validator commits, stays active, and its revealed row
+    // stays as it was, since the commit is never revealed.
+    let row = ext.execute_with(|| {
+        pallet_subtensor::CommitRevealWeightsEnabled::<Runtime>::insert(netuid, true);
+        pallet_subtensor::Weights::<Runtime>::get(index, 0)
+    });
+    ext.commit_all().expect("commit");
+    let base = flat::base_from(&mut ext).expect("flat copy");
+    let inspect = || {
+        let pending: usize =
+            pallet_subtensor::TimelockedWeightCommits::<Runtime>::iter_prefix(index).map(|(_, q)| q.len()).sum();
+        (now(), pallet_subtensor::LastUpdate::<Runtime>::get(index)[0], pallet_subtensor::Weights::<Runtime>::get(index, 0), pending)
+    };
+    let ((end, updated, kept, pending), cast) = run_actors(&base, &header, blocks, weights_only, inspect);
+    let setters = cast.weights.as_ref().expect("on");
+    assert!(setters.refused.is_empty(), "{:?}", setters.refused);
+    assert_eq!(setters.set, 0);
+    assert!(setters.committed >= blocks / (tempo + 1), "{} commits in {blocks} blocks", setters.committed);
+    assert!(updated + tempo + 1 >= end && updated + cutoff >= end, "active: {updated} at {end}");
+    assert_eq!(kept, row, "weights held");
+    assert!(pending <= 4, "unrevealed commits are dropped after their reveal epoch: {pending} pending");
 }
 
 fn owner2() -> AccountId {
