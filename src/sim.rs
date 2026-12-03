@@ -175,7 +175,8 @@ pub struct Actors {
     pub weights: bool,
     /// New neurons keep registering on each subnet at the rate of its recent
     /// registrations (`burned_register`: the burn buys alpha that is recycled, the TAO
-    /// stays in the pool), with the chain's burn price adjustment running.
+    /// stays in the pool), with the chain's burn price adjustment running. Opt-in: without
+    /// the trades that come with them on the chain, the burns bias prices up (DESIGN.md).
     pub registrations: bool,
     /// The registration counters some blocks before the start (from the node), which
     /// give the price the recent registrations paid; see [`Registrants`].
@@ -196,7 +197,7 @@ pub const REGISTRATION_HISTORY_BLOCKS: u32 = 1800;
 
 impl Default for Actors {
     fn default() -> Self {
-        Self { oracle: true, tao_usd: None, weights: true, registrations: true, history: None }
+        Self { oracle: true, tao_usd: None, weights: true, registrations: false, history: None }
     }
 }
 
@@ -204,13 +205,14 @@ impl Actors {
     /// The chain in a void: only the hooks run.
     pub const NONE: Actors = Actors { oracle: false, tao_usd: None, weights: false, registrations: false, history: None };
 
-    /// "oracle,weights,registrations" (the default, = "all") or "none".
+    /// A list of "oracle", "weights" (the two: the default), "registrations" (opt-in),
+    /// "all" (the three) or "none".
     pub fn parse(text: &str, tao_usd: Option<f64>) -> Result<Actors, String> {
         let mut out = Actors::NONE;
         for part in text.split(',').map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()) {
             match part.as_str() {
                 "none" => {}
-                "all" => out = Actors { tao_usd: None, ..Actors::default() },
+                "all" => out = Actors { tao_usd: None, registrations: true, ..Actors::default() },
                 "oracle" => out.oracle = true,
                 "weights" => out.weights = true,
                 "registrations" => out.registrations = true,

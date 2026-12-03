@@ -189,8 +189,10 @@ fn now() -> u64 {
 
 #[test]
 fn actors_parse() {
-    assert_eq!(sim::Actors::parse("oracle,weights,registrations", None), Ok(sim::Actors::default()));
-    assert_eq!(sim::Actors::parse("all", None), Ok(sim::Actors::default()));
+    assert_eq!(sim::Actors::parse("oracle,weights", None), Ok(sim::Actors::default()));
+    let all = sim::Actors { registrations: true, ..sim::Actors::default() };
+    assert_eq!(sim::Actors::parse("all", None), Ok(all.clone()));
+    assert_eq!(sim::Actors::parse("oracle,weights,registrations", None), Ok(all));
     assert_eq!(sim::Actors::parse("none", None), Ok(sim::Actors::NONE));
     assert_eq!(sim::Actors::parse("", None), Ok(sim::Actors::NONE));
     let a = sim::Actors::parse("oracle,weights", None).unwrap();

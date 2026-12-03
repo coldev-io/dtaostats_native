@@ -129,28 +129,43 @@ A run lasts as long as its longest horizon needs (6.5-8 minutes per simulated da
 
 ### Actors in the forecast
 
-The forecast excludes trading, but it does not run the chain in a void. Three actors that
+The forecast excludes trading, but it does not run the chain in a void. Two actors that
 reach the chain through extrinsics keep acting inside every simulated block, through the
-pallet's own call code.
-* The TAO/USD oracle feeds its last price every 25 blocks, as on finney. Without it,
-  gamma emission stops converting 300 blocks in.
-* Each active validator keeps its weights and stays active: once per epoch it commits
+pallet's own call code:
+* the TAO/USD oracle feeds its last price every 25 blocks, as on finney. Without it,
+  gamma emission stops converting 300 blocks in;
+* each active validator keeps its weights and stays active. Once per epoch it commits
   (on commit-reveal subnets, where the commit is what counts as activity) or re-sets
   its last weights. Without that, every validator would fall out of consensus after the
   activity cutoff.
-* New neurons register on each subnet at the rate it had in its recent past, as real
-  `burned_register` calls. Their burns put TAO into the pools; on some subnets that is
-  more than the coinbase does.
+
+How much they matter: a 6-day backtest from block 9589500, once per actor set, against
+the real chain (weighted error after 6 days; DESIGN.md has the full table):
+
+| quantity | no actors | oracle | oracle + weights (default) | + registrations | earlier version |
+| --- | --- | --- | --- | --- | --- |
+| `tao_emission` (the split) | 18.6 % | 18.6 % | 16.4 % | 16.4 % | 16.4 % |
+| `alpha_protocol` | 30.2 % | 30.2 % | 5.8 % | 5.9 % | 5.8 % |
+| `miner_burn` | 98.3 % | 98.3 % | 29.5 % | 29.9 % | 29.5 % |
+| alpha burned, all subnets | 86.8 % | 86.6 % | 8.6 % | 8.4 % | 8.9 % |
+| `price` | 9.15 % | 9.17 % | 9.27 % | 10.42 % | 9.25 % |
+| gamma sources' unconverted alpha (real 1.42 kα) | 14.2 kα | 0.86 kα | 0.86 kα | 0.86 kα | |
+
+A third actor is available but not on by default: registrations (`--actors all`). New
+neurons register at each subnet's recent rate and recent price, as real
+`burned_register` calls. It reproduces the chain's registration burns (day 1: 174 τ
+against 188 τ), but on the chain those burns come with trades that take TAO back out.
+The forecast must exclude trading, so it can model only the buy side, and prices come
+out biased up (weighted error 9.3 % → 10.4 %, no subnet better).
 
 Everything else that comes from users is left out, each for a stated reason, with its
 measured effect:
 * trades and root claims are trading;
 * owner, take and childkey changes are decisions nobody can foresee.
 
-`DTAOSTATS_ACTORS` (`all` by default, `none` for hooks only, or a list such as
-`oracle,weights`) and `DTAOSTATS_TAO_USD` change this.
-The table of behaviours, choices, alternatives and measured effects is in DESIGN.md,
-"Actors in the forecast".
+`DTAOSTATS_ACTORS` (default `oracle,weights`; `all` adds registrations, `none` is hooks
+only) and `DTAOSTATS_TAO_USD` change this. The table of behaviours, choices,
+alternatives and measured effects is in DESIGN.md, "Actors in the forecast".
 
 ### Full stack with the frontend
 
@@ -176,7 +191,7 @@ Settings (environment or `.env`):
 | `DTAOSTATS_PER_BLOCK` | unset | `1`: also `./out/blocks/<block>.json` for every block |
 | `DTAOSTATS_ARCHIVE_KEEP` | `7200` | blocks kept in `./out/blocks` (`0` = all) |
 | `DTAOSTATS_JSON_EXTRAS` | `0` | `1`: every per-subnet key in the JSON, not only the core set |
-| `DTAOSTATS_ACTORS` | `all` (= `oracle,weights,registrations`) | non-trading actors that keep acting in the forecast (Actors in the forecast); `none` = runtime hooks only |
+| `DTAOSTATS_ACTORS` | `oracle,weights` | non-trading actors that keep acting in the forecast (Actors in the forecast); `all` adds registrations, `none` = runtime hooks only |
 | `DTAOSTATS_TAO_USD` | empty (last feed) | TAO/USD price the simulated oracle feeds, in US dollars |
 | `DTAOSTATS_OUT_DIR` | `./out` | where the JSON/CSV are written on the host |
 | `DTAOSTATS_UID` / `DTAOSTATS_GID` | `1000` | user the container runs as; the output files belong to it |
@@ -220,7 +235,10 @@ State options for every command: `--rpc URL` (env `DTAOSTATS_RPC`, default
 `ws://127.0.0.1:9944`), `--at BLOCK`, `--snapshot FILE`, `--full`, `--cache-dir DIR`
 (env `DTAOSTATS_CACHE`, default `data`); `report` and `serve` take `--json-extras`.
 `report` without `--full` fetches only the storage the runtime needs for blocks without
-extrinsics (3.2 M keys, see `src/chain.rs`). `report --snapshot FILE` needs no node at all.
+extrinsics (3.2 M keys, see `src/chain.rs`). `report --snapshot FILE` needs no node at all,
+except for the opt-in registrations actor's counters 1800 blocks before the state (two RPC
+calls to `--rpc`; for a past block that must be an archive node). Without them it
+falls back to the burn price at the start and says so.
 
 Please point the tool at your own node: a full-state fetch is millions of requests.
 

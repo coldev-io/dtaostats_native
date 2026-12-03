@@ -30,10 +30,10 @@ struct Cli {
 struct ActorArgs {
     /// Non-trading actors of the chain that keep acting in simulated blocks: "oracle"
     /// (the TAO/USD feed, without which gamma emission stops after 300 blocks), "weights"
-    /// (validators re-set their weights at their cadence), "registrations" (new neurons
-    /// register at each subnet's recent rate), "all" (all three) or "none" (only the
-    /// runtime's hooks run).
-    #[arg(long, env = "DTAOSTATS_ACTORS", default_value = "oracle,weights,registrations")]
+    /// (validators stay active with their weights), "registrations" (opt-in: new neurons
+    /// register at each subnet's recent rate; it biases prices up, DESIGN.md), "all"
+    /// (all three) or "none" (only the runtime's hooks run).
+    #[arg(long, env = "DTAOSTATS_ACTORS", default_value = "oracle,weights")]
     actors: String,
     /// TAO/USD price the oracle feeds, in US dollars (default or empty: its last feed).
     #[arg(long, env = "DTAOSTATS_TAO_USD")]
