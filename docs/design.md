@@ -11,7 +11,7 @@ results.
 | Choice | Reason and consequence |
 |---|---|
 | Link the pinned runtime | Coinbase, epoch scheduling, pool swaps, rounding and fees follow subtensor's own code and production constants. Each release needs a matching binary. |
-| Read selected storage at one hash | Reading pools, emission settings, pendings, clocks and prices lets the service start without copying the whole node. It repeats these reads for each block it follows. The two recorded seeds hold 11,246 and 11,245 keys, keys recorded as absent included, and a forecast's gamma add-on read 27 more at golden block 2. The distinct key count for a cold start on a live node is @SEED_KEYS@. |
+| Read selected storage at one hash | Reading pools, emission settings, pendings, clocks and prices lets the service start without copying the whole node. It repeats these reads for each block it follows. The two recorded seeds hold 11,246 and 11,245 keys, keys recorded as absent included, and a forecast's gamma add-on read 27 more at golden block 2. The distinct key count for a cold start on a live node: (measured value to follow). |
 | Run blocks in local memory | The forecast carries writes forward to the next simulated block. It uses a flat store and skips computing a per-block state root. Chain amounts use integer rao and the runtime's fixed-point prices and shares. |
 | Keep the loop outside the runtime | Python handles node access, file publication and process restarts. Rust handles state transitions. The loop keeps publishing new blocks while a forecast works through its horizons. |
 

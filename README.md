@@ -13,15 +13,14 @@ values it does not compute yet, such as `yield_4wpct`.
 
 | When | What appears |
 |---|---|
-| At once | `dtaostats.json` and `blocks/dtaostats-<block>.json` for the newest finalized block: every row's 15 original keys, `observed` and `next`, no `sim` yet. Against a stand-in node the first file was there 1 s after `docker compose up` (image already built), healthy at 5 s; against a live node: @FIRST_OUTPUT_S@ s. |
+| At once | `dtaostats.json` and `blocks/dtaostats-<block>.json` for the newest finalized block: every row's 15 original keys, `observed` and `next`, no `sim` yet. Against a stand-in node the first file was there 1 s after `docker compose up` (image already built), healthy at 5 s; against a live node: (measured value to follow). |
 | Every finalized block, about every 12 s | A new file. Everything that describes the current state (the 15 keys, `observed`, `next`, the top-level keys, `meta`) is new in each file. |
 | First forecast, after a cold start | The forecast starts at the first block. Each horizon appears in the next block file as soon as the run reaches it: 1 day after about 3.5 min, 1 week after about 32 min, 4 weeks after about 146 min (2.4 h). From the first one on, rows carry `sim`, and a horizon not reached yet is null with the reason "not reached yet". |
 | After that | One forecast runs at a time, from the newest block, and all horizons are replaced together when it ends: about every 146 min at the default horizons. Until then the files keep the last complete forecast, and `meta.sim_age_blocks` says how old it is. A restart publishes the saved complete forecast at once if it is at most 7,200 blocks old. |
 
 Why it takes minutes: the forecast runs each of the 201,600 blocks of four weeks through subtensor's
 own block code, in the runtime's integer and fixed-point arithmetic, so every amount carries the
-chain's own rounding, block by block. Approaches that approximate that arithmetic agree with each
-other only to about 1e-7 to 1e-4.
+chain's own rounding, block by block.
 
 ## For the owners: refresh, node use, install, logs
 
@@ -49,9 +48,9 @@ the forecast run in a namespace with no network where the kernel allows it. Per 
 sends 3 HTTP posts: the finalized head, the block information, and the storage values, read at that
 one block hash (one more post only when a list of keys needs a second page). Against a stand-in
 node serving recorded main-network storage that was 34 JSON-RPC requests and about 2.03 MB per
-block; on a live node: @NODE_CALLS_LIVE@. A block that starts a forecast adds one post with one
-request (the gamma add-on), and a poll that finds no new block is one post. There is no node lock
-in the code: one loop process sends one post at a time, spaced by `REQUEST_SPACING`, at most
+block; on a live node: (measured value to follow). A block that starts a forecast adds one post
+with one request (the gamma add-on), and a poll that finds no new block is one post.
+There is no node lock in the code: one loop process sends one post at a time, spaced by `REQUEST_SPACING`, at most
 `MAX_CALLS_PER_BLOCK` per block and `MAX_CALLS` per run, and nothing stops a second loop from
 reading the same node.
 
@@ -80,17 +79,13 @@ On the machine that runs your subtensor node, from a checkout of this repository
 docker compose up
 ```
 
-The first run builds the image, and the build needs the network: @COLD_BUILD_JUDGE_MIN@ min on a
-clean machine, @DOWNLOAD_MB@ downloaded (the two base images and the locked Rust crates), for an
-image of @IMAGE_SIZE_MB@. After that the loop talks only to your node: by default its RPC port 9944
-on 127.0.0.1 (set `NODE_URL` for another node).
+The first run builds the image, and the build needs the network. Build time on a clean machine:
+(measured value to follow). Download (the two base images and the locked Rust crates): (measured
+value to follow). Image size: (measured value to follow). After that the loop talks only to your
+node: by default its RPC port 9944 on 127.0.0.1 (set `NODE_URL` for another node).
 
 The log then shows the `start` line, the `first file written` line and one line per new finalized
-block:
-
-```text
-@LOG_LINES@
-```
+block. Sample lines: (measured value to follow).
 
 `docker compose ps` shows the service `healthy` after the first file is written.
 
@@ -99,7 +94,6 @@ The files are in the Docker volume `coldev-p3_data`, mounted at `/data` in the c
 (`dtaostats-<block>.json`); a block the loop skipped has no file. Each file is written whole under a
 temporary name, then renamed into place. `docker volume inspect coldev-p3_data` shows the volume's
 `Mountpoint` on the Docker host.
-@HOST_PATH_CONFIRMED@
 
 ## How we know it is exact
 
@@ -114,9 +108,9 @@ temporary name, then renamed into place. `docker volume inspect coldev-p3_data` 
   include later writes in that block. There is no comparison for the first block processed, after a
   gap, or when the parent hash differs. The result is in `meta.native_meter`, running totals in
   `meta.native_meter_total`, and the log line shows `meter=<subnets equal>/<subnets compared>`.
-  @METER_RESULT@
+  Result on a live node: (measured value to follow).
 - **The original keys.** At the shared default settings, the file was compared with the Python
-  program's file at the same block: @PARITY_DEFAULTS@.
+  program's file at the same block: (measured value to follow).
 
 The forecast (`sim`) is a model, not a measurement, and no backtest has checked it yet; the
 cross-check below compares it with the Python program's forecast of the same case.
@@ -156,7 +150,7 @@ The differences fall in two classes:
    `coinbase/alpha.rs` lines 39-49); the checker who ran the compare found that the Python program
    burns it.
 2. The rest: a few rao of difference in the drained amounts and in the end spot prices, and
-   floating-point rounding. @CROSSCHECK_STEP@
+   floating-point rounding. The step where they first differ: (measured value to follow).
 
 To reproduce, run both forecasts from golden block 2, then compare the cells `sim.none.<h>` per
 subnet at each horizon, with the tolerances above:
@@ -165,8 +159,7 @@ subnet at each horizon, with the tolerances above:
 # This program:
 dtaostats-native-s3 simulate <seed.json> <decls.txt> <out_dir> --label golden2 --blocks 201600 \
   --horizons 7200,50400,201600 --scenario none --oracle maintained --corrections on
-# The Python program:
-@CROSSCHECK_CMD@
+# The Python program: (command to follow)
 ```
 
 The figures above came from an earlier build of the same forecast (binary sha12 `bb4c4508af18`).
@@ -220,7 +213,7 @@ Definitions that differ between teams, and this program's choice:
 - **The recycle rule.** The runtime's own: while the moving prices of the subnets that receive
   emissions sum to more than 1, root alpha accrues as pending root dividends; at 1 or less it is
   recycled.
-- **The basket queue.** @BASKET_QUEUE@
+- **The basket queue.** (to follow)
 - **The activity cutoff** (validators go inactive when nobody sets weights). The seed carries no
   neuron state (no keys, weights or last-update blocks) and nothing in this program writes any. Its
   yield counts the validator share that the runtime drains each epoch, so the activity cutoff never
@@ -372,9 +365,6 @@ A post is one HTTP round trip and can carry several JSON-RPC requests.
 | A missed block within the catch-up limit | 2 posts, 32-33 requests | From the code: each block read at its own hash, with no head read |
 | A block that starts a forecast | one more post with one request | From the code: the gamma add-on, when the start state has gamma targets |
 | A poll with no new block | 1 post | From the code: the finalized head read again |
-| Time per block | @BLOCK_SECONDS_LIVE@ | The `s=` field of the block lines on a live node |
-| Block files | @BLOCK_FILE_KB@ each, times the retention (7,200 by default) | A live block file |
-| Loop memory | @LOOP_RSS_MIB@ | The loop following a live node |
 | Forecast time to each horizon | 1 day: 3.5 min; 1 week: 31.8 min; 4 weeks: 146.2 min | One run from a recorded block, one core of a shared machine, an earlier build of the same forecast (binary sha12 `bb4c4508af18`) |
 | Forecast memory | peak 158.6 MiB | The same run |
 
@@ -444,7 +434,7 @@ image). Its steps, each printed as one `STEP <x> ok` line:
   it never runs it.
 - h. It ends with `BUMP_SUMMARY` and what changed and what is left to do.
 
-Then rebuild and restart the service: `docker compose up --build` (@REBUILD_CMD_CONFIRMED@). A plain
+Then rebuild and restart the service: `docker compose up --build`. A plain
 `docker compose up` keeps the image with the old binary. The rebuild needs the network even after an
 `--offline` bump: a new `Cargo.lock` makes Docker fetch the crates again.
 
@@ -546,4 +536,3 @@ and the loop's own files.
 - Faster cold starts: prefix reads on the owner's own node, and a seed of the full state.
 - The payee side (who receives each payout) and the forecast CSV.
 - A rule for subnets with no eligible root earner in the forecast.
-- @NULL_EMISSION_KEYS@
