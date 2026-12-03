@@ -32,7 +32,7 @@ In the first two minutes you see:
 
 - `docker compose ps` shows the service `healthy` (5 s after the start in the stand-in run);
 - the forecast cells stay null ("not reached yet") until the forecast gets there: about 3.5 min for
-  one day ahead and 32 min for one week (see Resources).
+  one day ahead, 32 min for one week and 2.4 h for four weeks (see Resources).
 
 The files are in the Docker volume `coldev-p3_data`, mounted at `/data` in the container.
 `dtaostats.json` is the latest block, and `blocks/dtaostats-<block>.json` keeps the last 7,200
@@ -59,29 +59,46 @@ cross-check below compares it with the Python program's forecast of the same mod
 
 ## Cross-check with the Python program
 
-The Python program forecasts the same case, nobody sells, with its own code. Both forecasts were
-run from the same recorded block, @CROSSCHECK_BLOCK@, and compared subnet by subnet at each
-horizon. "Equal" counts the subnets within the tolerance; "Max difference" gives the largest
-difference in percentage points (pp), its relative size and the subnet:
+The Python program forecasts the same case, nobody sells, with its own code. Both forecasts ran
+four weeks from golden block 2 (the recorded fixture, block 9,631,888), scenario `none`, and were
+compared subnet by subnet at each horizon. Integers must be equal; `alpha_yield_pct` must agree to
+a relative 1e-13, and `price_drop_pct`, which can be close to 0, to 1e-13 percentage points plus a
+relative 1e-13.
 
-| Horizon | Fields compared | Equal | Max difference | Tolerance |
-|---|---|---|---|---|
-@CROSSCHECK_TABLE@
+The start values, held alpha and the start price bits, are equal on all 128 subnets. Each cell
+below gives the subnets equal within the tolerance, of 128 (bit-equal in brackets), then the
+largest difference: relative for the yield, as a fraction of the end price for the price drop.
 
-Integers are compared exactly, where both files carry them. `alpha_yield_pct` must agree to a
-relative 1e-13; `price_drop_pct`, which can be close to 0, to 1e-13 percentage points plus a
-relative 1e-13. To reproduce the table from the forecast file and the Python program's compare
-file for each horizon:
+| Horizon | Yield | Price drop |
+|---|---|---|
+| 1 day | 119 (119), max rel 1.8e-4 | 81 (27), max 7.0e-11 of the end price |
+| 1 week | 90 (85), max 1.3e-3 | 78 (25), max 2.8e-9 |
+| 4 weeks | 73 (70), max 4.5e-3 | 71 (24), max 3.9e-8 |
+
+The differences fall in two classes:
+
+1. Subnets 74 and 90. The Python program does not read the subnet's recycle-or-burn setting
+   (`RecycleOrBurn`), so it burns where the chain recycles (`coinbase/run_coinbase.rs` lines
+   840-847, `coinbase/alpha.rs` lines 39-49); this program follows the chain. Without these two
+   subnets, the largest yield difference is a relative 3.4e-11 at one day, 4.5e-10 at one week and
+   1.8e-9 at four weeks.
+2. The rest. One fixed-point step, @CROSSCHECK_STEP@, truncates by 1 rao differently in the
+   first 128 blocks, and the difference then grows. This program runs the chain's own code for
+   that step.
+
+To reproduce, run both forecasts from golden block 2, then compare the cells `sim.none.<h>` per
+subnet at each horizon, with the tolerances above:
 
 ```sh
+# This program:
+dtaostats-native-s3 simulate <seed.json> <decls.txt> <out_dir> --label golden2 --blocks 201600 \
+  --horizons 7200,50400,201600 --scenario none --oracle maintained --corrections on
+# The Python program:
 @CROSSCHECK_CMD@
 ```
 
-`tools/crosscheck.py` uses only the Python standard library and no network. It prints the table,
-a `NOTE` line for anything it did not compare, and last `CROSSCHECK_SUMMARY ... PASS` or `FAIL`
-(exit code 0 or 1; 2 with one `CROSSCHECK REFUSED` line when a file cannot be used). Agreement
-shows that the two programs compute the same model; whether the model is right is for the
-backtest (see Next steps).
+This shows where the two programs agree and why they differ; whether the model is right is for
+the backtest (see Next steps).
 
 ## What is in the file
 
@@ -171,7 +188,7 @@ formulas in `meta.choices`, and the forecast's assumptions and corrections in it
 
 The loop reads these environment variables at start. Compose passes each one from the shell, or
 from an `.env` file next to `docker-compose.yml`, when it is set; an unset one takes the default
-below. @EMPTY_VALUES@ A value the loop cannot use stops it at start with one line,
+below; so does one set to an empty value or to spaces only. A value the loop cannot use stops it at start with one line,
 `ERROR STOP BAD_SETTING: <the setting> ...`, and exit code 2. Compose's restart policy then starts
 it again, waiting up to one minute between tries, so `docker compose ps` shows it restarting and the
 same line repeats until the value is fixed.
@@ -199,8 +216,8 @@ the environment. `CARGO_JOBS`, set in the shell, limits the parallel compile job
 
 The loop also reads the eight model settings `ALPHA_OUT`, `ALPHA_HELD`, `ALPHA_BURNED`,
 `ROOT_PROP`, `BURN_PCT`, `YIELD_BASE`, `ROOT_SELL` and `MINER_SELL`, described under Default
-projection. Run by hand, the options `--alpha-out` to `--miner-sell` win over the environment.
-@CHOICES_IN_COMPOSE@
+projection. Compose passes them the same way. Run by hand, the options `--alpha-out` to
+`--miner-sell` win over the environment.
 
 ## Resources and node use
 
@@ -218,8 +235,8 @@ and can carry several JSON-RPC requests.
 | Block files | 242,804-242,855 B each; about 1.75 GB for 7,200 files | File sizes times the default retention |
 | Loop memory | 35.9 MiB | Following blocks with the forecast off |
 | Rebuild with the crates cached | 8 s | Offline, the dependency layer reused |
-| Forecast time to each horizon | 1 day: 3.5 min; 1 week: 31.8 min; 4 weeks: @SIM_4W_MIN@ min | One run from a recorded block, one core of a shared machine (load average about 8-11), an earlier build of the same forecast |
-| Forecast memory | peak @RSS_SIM@ | The same run |
+| Forecast time to each horizon | 1 day: 3.5 min; 1 week: 31.8 min; 4 weeks: 146.2 min | One run from a recorded block, one core of a shared machine (load average about 8-11), an earlier build of the same forecast |
+| Forecast memory | peak 158.6 MiB | The same run |
 
 Compose limits the service to 4 CPUs and `2g` of memory; the in-memory `/tmp` can use `256m` of
 it. The container runs as a non-root user, with a read-only root filesystem, no capabilities and
@@ -313,7 +330,7 @@ tests/run.sh [<binary>]
 ```
 
 It runs every offline suite with the network cut (`unshare -rn`), and with a binary also the two
-recorded pairs: @TEST_COUNTS@. `tools/drill/version-change.sh` rehearses a runtime version change
+recorded pairs: 9 suites, 245 tests in all. `tools/drill/version-change.sh` rehearses a runtime version change
 end to end with Docker against a stand-in node on 127.0.0.1 (its header says how to build the image
 for it). The stand-in never renews the TAO/USD price feed, so on it a forecast refuses to start
 after about 300 blocks; the drill stays shorter than that.
