@@ -26,7 +26,8 @@ reads.
   trade-offs: [docs/design.md](docs/design.md#not-a-void-the-actors-that-keep-acting).
 - **Easy to follow subtensor**: nothing in subtensor is modified. The crate
   is dropped into a subtensor checkout (`support/`, already a workspace
-  member); `subtensor.version` names the release. A runtime upgrade is a
+  member); `subtensor.version` names the release (v498, live on finney since
+  block 9,638,795). A runtime upgrade is a
   one-line change and a rebuild ([Upgrading subtensor](#upgrading-subtensor)).
 - **Light on the node**: only the entries the runtime reads are loaded
   (~17k per block; ~450k once per exact run), in batched calls that also
@@ -134,12 +135,12 @@ target/release/dtaostats-native --verify 2
 ```
 
 ```
-verify 9632092->9632093  TAO injected    131 subnets, 0 differ
-verify 9632092->9632093  alpha injected  131 subnets, 0 differ
-verify 9632092->9632093  chain buy TAO   131 subnets, 0 differ
-verify 9632092->9632093  alpha emitted   131 subnets, 0 differ
-verify 9632092->9632093  moving price    131 subnets, 0 differ
-verify 9632092->9632093  gate bar        equal
+verify 9642522->9642523  TAO injected    132 subnets, 0 differ
+verify 9642522->9642523  alpha injected  132 subnets, 0 differ
+verify 9642522->9642523  chain buy TAO   132 subnets, 0 differ
+verify 9642522->9642523  alpha emitted   132 subnets, 0 differ
+verify 9642522->9642523  moving price    132 subnets, 0 differ
+verify 9642522->9642523  gate bar        equal
 ```
 
 Every value is compared exactly (rao, and the raw bits of the fixed-point
