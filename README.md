@@ -13,7 +13,7 @@ values it does not compute yet, such as `yield_4wpct`.
 
 | When | What appears |
 |---|---|
-| At once | `dtaostats.json` and `blocks/dtaostats-<block>.json` for the newest finalized block: every row's 15 original keys, `observed` and `next`, no `sim` yet. Against a stand-in node the first file was there 1 s after `docker compose up` (image already built), healthy at 5 s; against a live node: (measured value to follow). |
+| At once | `dtaostats.json` and `blocks/dtaostats-<block>.json` for the newest finalized block: every row's 15 original keys, `observed` and `next`, no `sim` yet. Against a stand-in node the first file was there 1 s after `docker compose up` (image already built), healthy at 5 s. Against a live archive node (prebuilt image, forecast off; measured 12-03): the first block file 9.3 s after `docker compose up`, healthy at 11.4 s, the first meter line at 18.4 s. With the forecast on, the first file waits at least 2 s more, for one more node call. |
 | Every finalized block, about every 12 s | A new file. Everything that describes the current state (the 15 keys, `observed`, `next`, the top-level keys, `meta`) is new in each file. |
 | First forecast, after a cold start | The forecast starts at the first block. Each horizon appears in the next block file as soon as the run reaches it: 1 day after about 3.5 min, 1 week after about 32 min, 4 weeks after about 146 min (2.4 h). From the first one on, rows carry `sim`, and a horizon not reached yet is null with the reason "not reached yet". |
 | After that | One forecast runs at a time, from the newest block, and all horizons are replaced together when it ends: about every 146 min at the default horizons. Until then the files keep the last complete forecast, and `meta.sim_age_blocks` says how old it is. A restart publishes the saved complete forecast at once if it is at most 7,200 blocks old. |
@@ -48,8 +48,9 @@ the forecast run in a namespace with no network where the kernel allows it. Per 
 sends 3 HTTP posts: the finalized head, the block information, and the storage values, read at that
 one block hash (one more post only when a list of keys needs a second page). Against a stand-in
 node serving recorded main-network storage that was 34 JSON-RPC requests and about 2.03 MB per
-block; on a live node: (measured value to follow). A block that starts a forecast adds one post
-with one request (the gamma add-on), and a poll that finds no new block is one post.
+block. On a live node, measured over 5 minutes: 3.92 node calls per block (3 per block plus empty
+head polls), 0.33 calls/s, with the loop's own 2 s spacing for public hosts. A block that starts a
+forecast adds one post with one request (the gamma add-on), and a poll that finds no new block is one post.
 There is no node lock in the code: one loop process sends one post at a time, spaced by `REQUEST_SPACING`, at most
 `MAX_CALLS_PER_BLOCK` per block and `MAX_CALLS` per run, and nothing stops a second loop from
 reading the same node.
@@ -79,13 +80,22 @@ On the machine that runs your subtensor node, from a checkout of this repository
 docker compose up
 ```
 
-The first run builds the image, and the build needs the network. Build time on a clean machine:
-(measured value to follow). Download (the two base images and the locked Rust crates): (measured
-value to follow). Image size: (measured value to follow). After that the loop talks only to your
-node: by default its RPC port 9944 on 127.0.0.1 (set `NODE_URL` for another node).
+The first run builds the image, and the build needs the network. A cold
+`docker compose build --no-cache` on a 4-core build cap took 7.3 min (436 s) and downloaded about
+881 MiB (the two base images and the locked Rust crates); the image is 43.7 MiB (45,862,879 bytes).
+After that the loop talks only to your node: by default its RPC port 9944 on 127.0.0.1 (set
+`NODE_URL` for another node).
 
 The log then shows the `start` line, the `first file written` line and one line per new finalized
-block. Sample lines: (measured value to follow).
+block. From a live run with the forecast off (the node's address replaced by `<node>`):
+
+```text
+2026-12-03T00:50:28Z INFO start version=0.1.0 node=<node> spacing_s=2 spec_version=497 bin_sha12=275012d070e7 out_dir=/data retention_blocks=7200 horizons=7200,50400,201600 sim=off choices=ALPHA_OUT=chain,ALPHA_HELD=site,ALPHA_BURNED=site,ROOT_PROP=site,BURN_PCT=site,YIELD_BASE=site,ROOT_SELL=all,MINER_SELL=all
+2026-12-03T00:50:36Z INFO first file written 8.367 s after start (block 9637910)
+2026-12-03T00:50:36Z INFO block=9637910 rows=130 calls=3 MB=2.115 s=8.224 read_s=7.810 compute_s=0.413 sim_age=- meter=- flags=-
+2026-12-03T00:50:45Z INFO block=9637911 rows=130 calls=3 MB=2.115 s=7.349 read_s=6.864 compute_s=0.485 sim_age=- meter=130/130 flags=-
+2026-12-03T00:50:49Z INFO block=9637912 rows=130 calls=3 MB=2.115 s=3.252 read_s=2.669 compute_s=0.584 sim_age=- meter=129/130 flags=-
+```
 
 `docker compose ps` shows the service `healthy` after the first file is written.
 
@@ -108,7 +118,9 @@ temporary name, then renamed into place. `docker volume inspect coldev-p3_data` 
   include later writes in that block. There is no comparison for the first block processed, after a
   gap, or when the parent hash differs. The result is in `meta.native_meter`, running totals in
   `meta.native_meter_total`, and the log line shows `meter=<subnets equal>/<subnets compared>`.
-  Result on a live node: (measured value to follow).
+  In a 5-minute live run the next-block meter matched 3,112 of 3,120 values. All 8 others were
+  `RootProp` on the subnet whose epoch ran in that block, where the epoch payout needs neuron state
+  the light seed does not hold (at most 1.25e-4 relative). A one-tempo run follows.
 - **The original keys.** At the shared default settings, the file was compared with the Python
   program's file at the same block: (measured value to follow).
 
@@ -172,6 +184,23 @@ are claimed for a later binary.
 This shows where the two programs agree and why they differ; whether the model is right is for
 the backtest (see Next steps).
 
+### Against a published runtime reference
+
+Against a published runtime reference at block 9,635,978, converted to this program's yield base:
+
+- 1 day: median ratio 1.002; both programs are within 1 % on 118 of 129 subnets, and the 6 misses
+  that every Python implementation shares are differences of definition.
+- 1 week: this program's yield has median ratio 1.004 and 88 of 129 subnets within 1 %. The gap
+  grows with how fast a subnet's stake grows: within 1 % on 85 of 90 established subnets (the three
+  lower quartiles of emission / stake), but up to +46 % on young subnets that emit several times
+  their stake in a week (subnets 78, 130 and 7), because this program's yield divides by the stake
+  at the start block and the reference by the growing stake.
+- 4 weeks: (to follow).
+
+In that comparison this program and the Python program give bit-equal 1-week yields on 84 of 129
+subnets; the largest relative gap is 1.36e-3 (subnets 90 and 74), and every other subnet is within
+1e-9.
+
 ## What is in the file
 
 Each subnet is one row, `sn<netuid>`, in ascending `price`. Amounts in the 15 original keys are in
@@ -193,11 +222,31 @@ the loop names it in one `WARN` line and in `meta.native_null_reasons`.
 | `root_prop` | As the setting `ROOT_PROP` says |
 | `yield_4wpct` | Always null: it needs the `root_miner` selling scenario, which is not built (`meta.model_pending` names it) |
 | `burnpct` | A miner share x `MinerBurned` (setting `BURN_PCT`) |
-| `observed` | The pool and subnet at block H: raw rao amounts and fixed-point bits as decimal strings (`*_rao`, `*_bits`), values made from them, and three emission terms of H+1 from the replay (`tao_emission`, `tao_emission_rao`, `etao`). A value the build does not compute or could not check is null, with its reason in `meta.native_null_reasons.observed`. |
+| `observed` | The pool and subnet at block H: raw rao amounts and fixed-point bits as decimal strings (`*_rao`, `*_bits`), values made from them, and the emission terms of H+1 listed below the table. A value the build does not compute or could not check is null, with its reason in `meta.native_null_reasons.observed`. |
 | `drain_note` | On every subnet whose epoch consensus is Null, the warning that a drain goes to miners, not validators, if no UID holds stake; null on the others |
 | `next` | The 12 per-subnet counters after the next block's start hook, including any epoch payout in it, as decimal strings |
 | `sim.none.<h>` | The forecast's `alpha_yield_pct` and `price_drop_pct` at horizon `<h>` (a block count as text: `7200`, `50400`, `201600` by default), null with a `reason` until reached; absent until the first forecast result exists |
 | top level | `emission_gate_bar` (and `_bits`), `emission_bar_rank`, `block_emission` (and `_rao`), `dereg_next` and `totals`, as in the Python program's file; `next` holds the gate bar of H+1; `meta` says how the file was made, with the forecast's start block (`sim_block`), its age (`sim_age_blocks`), the settings in force (`choices`) and the stale fields |
+
+The emission terms of H+1 in `observed`, and how each one is checked:
+
+- `tao_emission`, `tao_emission_rao` and `etao` (the split of the subnet's `alpha_out` of H+1 into
+  burn, recycle, owner, validator, miner and gamma, in alpha and as `<part>_rao`): output of the
+  runtime's public functions on the state at H, checked against the lines of the block-start hook
+  the step replays.
+- `yield_per_day`, `yield_per_week`, `yield_per_4week` and `yield_per_year`, placed after
+  `alpha_burned_pct`: 100 x 7200 x a x days / S0 for 1, 7, 28 and 365.25 days. a is the validator
+  alpha that the hook of H+1 adds to `PendingValidatorEmission` (runtime public-function output,
+  checked against the hook's lines), and S0 is the staked alpha base at H.
+- `emission_share` and `emission_share_bits`: the subnet's share of the block emission of H+1, after
+  the gate and the enable switch. A line-for-line port of the runtime's private share code
+  (`subnet_emissions.rs`), checked against the hook's own shares line.
+- `gate` and `gate_bits`: the subnet's gate factor in H+1, from the same port, checked only
+  indirectly, through the gated shares.
+
+When a check or guard fails, the field is null and `meta.native_null_reasons.observed` gives the
+reason; the yields are also null on a row whose S0 is not above 0. A subnet the hook does not gate
+carries no gate keys, as in the Python program's file.
 
 Definitions that differ between teams, and this program's choice:
 
