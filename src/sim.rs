@@ -25,11 +25,15 @@
 //!      is undone: SubnetAlphaOut += r, AlphaRecycled -= r, TotalAlphaIssuance += r (the exact
 //!      reverse of pallets/alpha-assets/src/lib.rs:377-388). The recycle must be found in the
 //!      block's record as an exact, unsaturated write, or the run fails.
-//!    - miner burned held, at each drain: MinerBurned[d] is put back to its value at B.
-//!    - miner burn split, at each drain: x = floor(MinerBurned at B x the server bucket), in
+//!    - miner burn split, at each drain: x = floor(MinerBurned x the server bucket), with
+//!      MinerBurned as it stood before this drain (its value at B until the first drain), in
 //!      integers on MinerBurned's U96F32 bits; x is recycled (RecycleOrBurn = Recycle) or burned
 //!      (Burn, or unset) with the chain's own pub functions; the rest of the bucket is alpha held
 //!      (no write).
+//!    - miner burned as the runtime's drain writes it, at each drain: MinerBurned[d] = x / the
+//!      server bucket, the withheld incentive over the total incentive as U96F32, truncating, 0
+//!      when the bucket is 0 (run_coinbase.rs:887-892). The empty-neuron epoch has no incentive
+//!      to divide and writes 0, so the harness writes the runtime's value for x.
 //!    - root held, at each drain: the root bucket is alpha held, unsold (no write).
 //!    - root basket (`--scenario root-basket` only), at each drain of a subnet with a record in
 //!      RootAlphaDividendsPerSubnet at B, in place of root held: the root bucket is paid by the
@@ -472,7 +476,7 @@ fn assumptions(oracle: Oracle, corrections: bool, scenario: Scenario) -> Vec<&'s
         a.extend([
             "server and root pending emission are set aside every block, so the empty-neuron epoch pays and recycles nothing of them",
             "at a drain, the drain block's own server and root amounts are set aside and the root recycle is undone",
-            "the miner burned ratio is held at its start-block value",
+            "miner burned as the runtime's drain writes it: the withheld share over the server alpha, U96F32, truncating",
             "at a drain, the withheld miner share of the set-aside server alpha is recycled or burned per the subnet's recycle-or-burn setting (unset means burn); the rest is alpha held",
             match scenario {
                 Scenario::None => "root dividends are alpha held, unsold",
@@ -868,6 +872,8 @@ struct Run<'a> {
     bk0: Option<(u128, u128, u64)>,
     bk_now: Option<(u32, u128, u128, u64)>,
     miner_x: BTreeMap<u16, u128>,
+    /// MinerBurned of each subnet as it stands (U96F32 bits): its value at B, then each drain's write.
+    mb_now: BTreeMap<u16, u128>,
     epochs: BTreeMap<u16, u64>,
     tots: [drain::RunTotals; 3],
     drains_v: Vec<DrainRow>,
@@ -1224,7 +1230,7 @@ impl Run<'_> {
 }
 
 impl Run<'_> {
-    /// At the drain of subnet d, after the undo: miner burned held, miner burn split, root held,
+    /// At the drain of subnet d, after the undo: miner burn split, miner burned as the drain writes it, root held,
     /// then the checks of the alpha counters.
     #[allow(clippy::too_many_arguments)]
     fn at_drain(&mut self, t: u32, d: u16, pre_rec: u64, pre_iss: u64, gap0: &BTreeMap<u16, i128>, bc: &mut [u64; 6], trail: &str) {
@@ -1251,22 +1257,11 @@ impl Run<'_> {
             }
         }
 
-        // Miner burned held at its value at B.
-        let key = id_key("SubtensorModule", "MinerBurned", d);
-        match &self.p.mb_raw[&d] {
-            Some(raw) => sp_io::storage::set(&key, raw),
-            None => sp_io::storage::clear(&key),
-        }
-        self.corr.mb_held += 1;
-        bc[2] += 1;
-        if sp_io::storage::get(&key).map(|b| b.to_vec()) != self.p.mb_raw[&d] {
-            self.chk.error(format!("block {t} netuid {d}: MinerBurned is not its value at the start block after the drain"));
-        }
-
-        // Miner burn split: floor(MinerBurned at B x the server bucket), recycled or burned.
+        // Miner burn split: floor(MinerBurned x the server bucket), MinerBurned as it stood before
+        // this drain, recycled or burned.
         let bucket = self.server_bucket.remove(&d).unwrap_or(0);
         let bucket64 = u64::try_from(bucket).unwrap_or(u64::MAX);
-        let bits = self.p.mb_bits[&d];
+        let bits = self.mb_now[&d];
         let x = match miner_burn_amount(bits, bucket64) {
             Ok(x) => x,
             Err(e) => {
@@ -1278,6 +1273,18 @@ impl Run<'_> {
         let fx: u64 = U96F32::from_bits(bits).saturating_mul(U96F32::saturating_from_num(bucket64)).to_num::<u64>();
         if fx != x || u128::from(bucket64) != bucket {
             self.chk.error(format!("block {t} netuid {d}: the withheld amount {x} differs from the fixed-point floor {fx}"));
+        }
+        // Miner burned as the runtime's drain writes it (run_coinbase.rs:887-892): the withheld
+        // incentive over the total incentive, U96F32, truncating, 0 when the total is 0.
+        let mb = U96F32::saturating_from_num(x)
+            .checked_div(U96F32::saturating_from_num(bucket64))
+            .unwrap_or_else(|| U96F32::saturating_from_num(0));
+        pallet_subtensor::MinerBurned::<Runtime>::insert(dn, mb);
+        self.mb_now.insert(d, mb.to_bits());
+        self.corr.mb_held += 1;
+        bc[2] += 1;
+        if pallet_subtensor::MinerBurned::<Runtime>::get(dn) != mb {
+            self.chk.error(format!("block {t} netuid {d}: MinerBurned is not the drain's withheld proportion after the drain"));
         }
         let state = || (get(AlphaRecycled::<Runtime>::get, d), get(AlphaBurned::<Runtime>::get, d), get(SubnetAlphaOut::<Runtime>::get, d));
         let before = state();
@@ -1514,6 +1521,7 @@ pub fn cmd_simulate(argv: &[String]) {
         bk0: None,
         bk_now: None,
         miner_x: BTreeMap::new(),
+        mb_now: p.mb_bits.clone(),
         epochs: BTreeMap::new(),
         tots: Default::default(),
         drains_v: Vec::new(),
