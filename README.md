@@ -153,6 +153,18 @@ chain buys to 1 rao, dereg markers exactly), and so do the fast projections
 (every horizon within 0.001 percentage points; both implement the same
 model, here with the runtime's limits on gamma conversions). How far the
 fast model is from the runtime over a horizon is what `--exact` shows.
+Measured on mainnet, one day, `no_trade`:
+
+| | fast vs exact (`block_step`) |
+|---|---|
+| price drop, both from block 9641359 | within 0.001 percentage points on all 132 subnets |
+| staker yield, exact from 9641638, fast from 9641815 | median 0.01 % apart (relative), 80 % of subnets within 0.33 %, largest 2.8 % |
+
+That agreement needs the chain's actors kept going
+([Not a void](docs/design.md#not-a-void-the-actors-that-keep-acting)):
+in a void run, gamma stops after an hour and stale validators shift
+`MinerBurned`, and single subnets drift by as much as 21 percentage points over
+four weeks.
 
 ## Upgrading subtensor
 
