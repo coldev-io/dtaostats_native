@@ -103,12 +103,9 @@ state:
 | root sells | `yield_per_*`, `price_drop_*`, `net_yield_per_4week`, `locked_increase_per_block` | each root dividend credited to a basket (the escrow stake on the validator's hotkey) is taken out and sold on its subnet, every 10 blocks |
 | root and miners sell | `est_yield_per_4week`, `yield_4wpct` | additionally, after every epoch, each miner unstakes what it just earned (`unstake_from_subnet`, the `remove_stake` path) |
 
-What empty blocks lack is the validators' `set_weights`: after `ActivityCutoff` (5000
-blocks on most subnets) every validator would count as inactive and the epoch would
-pay a completely different set of neurons (on sn119 the dividends grew 400-fold at
-block +5000 in a first version). So in every scenario the neurons that were active at
-the start keep their weights and their cadence: before each block their `LastUpdate`
-is moved forward so its age stays what it was (`WeightSetters` in `sim.rs`).
+Empty blocks would run the chain in a void. Inside every simulated block, after the
+inherents, the chain's non-trading actors keep acting: the TAO/USD oracle feeds, and
+validators re-set their weights. See "Actors in the forecast" below.
 
 Yields are measured, not modelled: the stake-weighted growth of the alpha value of one
 share of the hotkeys that earned dividends at the last epoch (`TotalHotkeyAlpha /
@@ -160,6 +157,225 @@ delta map) and runs the runtime through the same `sp_state_machine::Ext` (overla
 storage transactions, iteration). Roots are reported as zero. The test
 `flat_backend_matches_trie_backend` checks that 800 blocks on both backends leave
 identical pallet storage.
+
+### Actors in the forecast
+
+The owner's requirement (2026-12-03): exclude trading, but otherwise let the chain and
+its actors behave normally. The runtime's hooks already run every block. What empty
+blocks lack is everything that reaches the chain through extrinsics or off-chain
+workers. Each such behaviour in v497/v498 was checked against the metrics.
+
+**Measurements.**
+* Chain rates come from 901 live finney blocks (9641060-9641960, v498): every call and event counted, by
+  `actors_probe.py`.
+* Simulated effects come from six 28-day hold runs from block 9641182 (v498): `backtest
+  --actors none | oracle | weights | oracle,weights | registrations | all`, compared
+  day by day.
+
+`--actors` / `DTAOSTATS_ACTORS` selects the actors (default `oracle,weights`; `all` adds
+the opt-in registrations; `none` is the void). `--tao-usd` / `DTAOSTATS_TAO_USD` sets the
+price the oracle feeds.
+
+**What the actors change, against the real chain.** The 6-day backtest from block
+9589500 (hold scenario, as in "Forecast against the real chain" below; v497 build of
+commit a43ff5f), once per actor set, each compared with the chain's real state after
+6 days. Weighted error (median per-subnet error in brackets):
+
+| quantity | no actors | oracle | oracle + weights (default) | all three | earlier version (9164c1f) |
+| --- | --- | --- | --- | --- | --- |
+| `alpha_minted` | 3.87 % (2.11 %) | 3.87 % (2.11 %) | 1.34 % (0.04 %) | 1.33 % (0.04 %) | 1.34 % (0.04 %) |
+| `tao_emission` (the split) | 18.64 % (38.61 %) | 18.62 % (38.61 %) | 16.39 % (23.93 %) | 16.40 % (23.95 %) | 16.35 % (23.93 %) |
+| `alpha_protocol` | 30.17 % (35.59 %) | 30.17 % (35.59 %) | 5.77 % (3.20 %) | 5.94 % (3.50 %) | 5.77 % (3.21 %) |
+| `chain_buy_tao` | 18.50 % (31.70 %) | 18.49 % (31.71 %) | 10.84 % (13.52 %) | 10.60 % (13.76 %) | 10.80 % (13.35 %) |
+| `miner_burn` | 98.31 % (100 %) | 98.31 % (100 %) | 29.49 % (0.41 %) | 29.87 % (3.14 %) | 29.49 % (0.41 %) |
+| `alpha_burned_counter` | 86.65 % | 86.36 % | 21.62 % | 21.91 % | 21.90 % |
+| `price` | 9.15 % (6.31 %) | 9.17 % (6.31 %) | 9.27 % (6.61 %) | 10.42 % (6.64 %) | 9.25 % (6.31 %) |
+| `tao_in` | 2.58 % (3.07 %) | 2.58 % (3.07 %) | 2.58 % (3.11 %) | 2.64 % (3.11 %) | 2.58 % (3.11 %) |
+| TAO injected per block | 16.3 % | 16.3 % | 4.79 % | 4.28 % | 4.79 % |
+| alpha burned, all subnets | 86.8 % | 86.6 % | 8.64 % | 8.36 % | 8.92 % |
+| gamma sources' unconverted alpha (real: 1.42 kα) | 14.2 kα | 0.86 kα | 0.86 kα | 0.86 kα | |
+| gamma targets' burns since the start (real: 5.19 kα, incl. users' `burn_alpha`) | 0.02 kα | 2.22 kα | 2.23 kα | 2.24 kα | |
+
+* **Weights** carry the emission side. In a void every validator ages out within about
+  5000 blocks; the epoch then pays by stake, no miner earns incentive, `MinerBurned`
+  falls to 0, and since the emission split scales each subnet's price share by
+  `(1 − MinerBurned)`, the TAO split goes wrong (median subnet 39 % off, against 24 %).
+  The chain-buy and burn flows follow. With the weights actor the errors are those of
+  the earlier version, which kept every `LastUpdate` fresh by writing it.
+* **The oracle** matters for the gamma flows only: without it the gamma sources' alpha
+  piles up unconverted (14.2 kα after 6 days, real 1.4 kα) and the targets burn nothing
+  from gamma (0.02 kα against 2.2 kα with the oracle; the real 5.2 kα also include
+  users' `burn_alpha`).
+* **Registrations** burned 173.7 τ on day 1 against the chain's 187.7 τ, subnet by
+  subnet close (sn120 65.0 against 71.3 τ, sn31 19.3 against 17.8 τ). Over the 6 days
+  the chain's registration demand fell (188, 140, then 127 τ a day), while the actor
+  held it at ~170 τ a day: 1,025 τ against 835 τ (+23 %), most of the excess on sn120
+  (391 against 239 τ) and sn35 (43 against 2 τ: its window held a burst). This is the
+  assumption at work: recent demand continues. It moves the TAO-flow totals closer
+  (TAO injected 4.28 % instead of 4.79 % off, alpha burned 8.36 % instead of 8.64 %), but
+  the per-subnet price error up (10.4 % instead of 9.3 % weighted). The prices that got
+  worse are those of the subnets with the largest registration flows: sn120 (1.3 %
+  instead of 0.2 % off), sn31 (16.7 % instead of 3.7 %), sn35 (157 % instead of 66 %);
+  no subnet's price got better. On sn31 the actor burned 116 τ against the chain's 84 τ,
+  yet the price rose 13 points more than with no registrations at all. On the chain,
+  registration burns come with the trades of the same miners and of everybody else,
+  which take TAO back out; the forecast, which must exclude trading, keeps only the
+  burns.
+
+**The choice.** Price and price drop are the headline output, so the default is the
+oracle and the weights (`oracle,weights`). Registrations stay available as an opt-in
+actor (`--actors all`, or `oracle,weights,registrations`) and are measured here:
+
+* they reproduce the chain's registration burns (day 1 from block 9589500: 174 τ
+  against 188 τ; from block 9641182: 116 τ against the 115 τ a day counted in live
+  blocks);
+* they make the price worse (weighted 9.3 % → 10.4 %, no subnet better, sn31 3.7 % →
+  16.7 %), and the flow totals only slightly better;
+* the reason: on the chain, registration burns come with trades that take TAO back out.
+  Under "exclude trading" only the buy side can be modelled, which biases prices up.
+
+**All behaviours, one by one:**
+
+
+| behaviour (how it reaches the chain; finney rate) | why it matters to the metrics | in a void (measured) | approach chosen | alternatives and trade-offs | effect of the choice (28 days from 9641182) |
+| --- | --- | --- | --- | --- | --- |
+| **TAO/USD oracle** (`feed_tao_usd_price`, signed by the root-set oracle account; every 25 blocks on average, 288/day) | Gamma minting needs a feed at most `TAO_USD_PRICE_MAX_AGE` = 300 blocks old. Seven subnets route 0.1-10 % of their alpha emission as gamma shares to sn51, sn28 and sn53. Each epoch the share is sold on the source pool, and the TAO buys and burns target alpha. | After 300 blocks every conversion is refused (`TaoUsdPriceUnavailable`). The alpha piles up unconverted (in `alpha_pending`), sources keep their alpha in the pool, and targets lose the buy-and-burn. From block 9641182: 4.5 kα unconverted after 1 day, 100 kα after 28 days (1.0 kα with the oracle). | **Simulate.** The real call, with the oracle account's origin, every 25 blocks, at its last feed (`--tao-usd` to set one). | The price only scales the gamma credited, which no metric reads. Only the feed's freshness matters, so a held price loses nothing. Rejected: replaying past feeds (possible in a backtest, not in a forecast); a TAO/USD path (a market forecast); writing `TaoUsdPrice` directly (same effect, but skips the call's checks and event); a signed extrinsic after swapping in a dev key for the oracle account (a state edit, and the fee, nonce and mortality machinery adds nothing). | 28 days, against no oracle: sn76 −20.6 % price (8 % of its emission sold as gamma), sn97 −3.8 %, sn120 −2.2 %, sn91 −1.3 %, sn3 −1.1 %; target sn51 +1.6 %; 6 subnets move > 1 %. Backtest: unconverted 0.86 kα against the chain's 1.42 kα (14.2 kα without). |
+| **Validators' weights** (`set_weights` / `set_mechanism_weights`, 9.0k/day; CRv3 timelocked commits, 20.8k/day, revealed by the runtime once a drand pulse arrives) | A neuron counts as active while `LastUpdate + ActivityCutoffFactorMilli × tempo ≥ block`. Inactive validators' stake drops out of consensus and dividends. | Every validator is inactive after the cutoff (about 5000 blocks on most subnets); the epoch then pays other neurons. ⟨WEIGHTS_VOID⟩ | **Simulate.** Each validator active at the start acts once per epoch (Cadence below), through the call that keeps it active on its subnet: where commit-reveal is on (most subnets), a timelocked commit (`do_commit_timelocked_mechanism_weights`), which is where the pallet writes `LastUpdate`; where it is off, a re-set of its last row (`do_set_mechanism_weights`). | Weights themselves are held: new weights would be a model of each validator's opinion of each miner. The commits are never revealed (no drand pulse of their round can exist; the pallet drops them after their reveal epoch), so the last revealed row stays in force. Rejected: re-setting the row on commit-reveal subnets too (tried first: the pallet does not write `LastUpdate` there, so those validators aged out as in a void, and registrations then pruned them); revealing for real (needs drand's threshold BLS signature); moving `LastUpdate` in storage (the earlier version: same mask, no checks or events, and it read the deprecated cutoff). | ⟨WEIGHTS_EFFECT⟩ |
+| **Registrations** (`burned_register`, `register_limit`; 1,390/day, 115 TAO/day, 3.2 % of the coinbase's TAO into pools; more than the subnet's own coinbase TAO on sn33, sn91, sn79 and sn32) | The burn buys alpha on the pool, which is recycled (any collateral share stays staked on the new hotkey): TAO into the pool, alpha out of circulation. The new neuron prunes the lowest-scoring UID, and the burn price rises, then decays per block in the hook. | No registrations: the burn price decays to its floor, and the pools lose that TAO inflow. | **Simulate, opt-in** (off by default; `--actors all`). Each subnet registers at its recent rate, through real `burned_register` calls from fresh key pairs funded with the burn price, and waits while the burn price is above what recent registrants paid (Registrations below). | Measured, then chosen: it reproduces the chain's burns but, without the trades that come with them, biases prices up (backtest above: price error 9.3 % → 10.4 %), so it is not the default. It is also a TAO→pool flow driven by demand nobody can know, so its rate is an assumption: the recent past continues, at the recent price. Rejected: leaving it out (the larger error, given the size above); a fixed rate whatever the price (tried first: the burn ran away, 1,164 τ on day 2 against ~131 τ/day on the chain); the steady-state rate `ln 2 / (half-life · ln mult)` alone (it ignores the measured history; it now only bounds the rate, as the chain's own price dynamics do); a synthetic TAO inflow (not the chain's action: no pruning, burn dynamics or recycling). | ⟨REG_EFFECT⟩ |
+| **Root claims** (`claim_root`, `claim_root_with_hotkey`; 208/day) | A claim sells the claimant's share of the basket for TAO and stakes the TAO on root. | Baskets keep accruing root dividends. | **Exclude: trading.** The root-sells scenarios are the claim (each credited dividend sold at once); hold is nobody claiming. | — | — |
+| **Trades** (stake add/remove/move/swap/transfer, limit orders, user gamma mints; 16.4k/day) | Prices, pools, stakes. | — | **Exclude: trading** (the owner's rule). Only the scenarios' sales trade. | — | — |
+| **Drand pulses** (unsigned `write_pulse` from the off-chain worker; 28.9k/day) | They reveal timelocked weight commits and commitments. | Commits pending at the start never reveal. | **None.** Weights are covered by the weights actor; commitments are read by no metric. | A pulse is drand's threshold signature and cannot be produced. | — |
+| **Owner and root settings** (`AdminUtils.*`: tempo, weights version, gamma shares, `RecycleOrBurn`, burn bounds, ...; 1 call in the sample) | Emission split, cadence, burn. | Held. | **Hold.** Settings in the state at the start apply; scheduled ones run in their hooks. | Owner decisions cannot be foreseen. | — |
+| **Validator takes, childkeys** (1 call in the sample) | Dividend split. | Held; pending childkeys apply at their epoch (hook). | **Hold.** | Decisions cannot be foreseen. | — |
+| **Subnet registration, dissolution, `start_call`** (3 calls in the sample, mostly queue operations) | A new subnet deregisters the lowest one; a subnet that is not started does not emit. | Held; the registration queue in the state is processed in `on_idle`. | **Hold.** | Which subnet would be pruned is a market outcome. | — |
+| **Axon, prometheus, commitments** (10.2k/day) | No metric reads them. | — | **None.** | — | — |
+| **v498 additions** (gamma transfers, deposits and withdrawals, `GammaBalances`, subnet services, the gamma precompile, `remove_stake` of everything) | No metric reads gamma balances or services; the gamma conversion (`mint_gamma_emission_share`, `tao_usd_price.rs`) and the coinbase are unchanged from v497. | — | **None** (user actions; transfers of gamma move no alpha or TAO in pools). | — | The oracle actor's call and its effect are the same on v497 and v498 builds. |
+
+**How the actors act.** They act inside the block, after the timestamp inherent, as
+their extrinsics would. They call the pallet's own code with the real account's origin:
+* the oracle: `feed_tao_usd_price`;
+* the validators, where commit-reveal is on: `do_commit_timelocked_mechanism_weights`,
+  the code of `commit_timelocked_mechanism_weights`; the pallet writes `LastUpdate` at
+  the commit, not at the reveal (`internal_set_weights` skips it when commit-reveal is
+  on);
+* the validators, where commit-reveal is off: `do_set_mechanism_weights`, the function
+  that `set_weights` and `set_mechanism_weights` end in;
+* the registrants: the `burned_register` call, from fresh synthetic key pairs.
+
+So the call's checks, storage writes and events are the chain's. What is not run is the
+transaction envelope: signature, nonce, fee, mortality, the custom extensions. The oracle
+pays no fee on a successful feed, and validators pay none for weights. Nothing in the
+metrics depends on that envelope, and running it would mean forging signatures or
+replacing the accounts' keys in the state.
+
+**Cadence.**
+* The oracle feeds when its last feed is 25 blocks old. On finney the 36 feeds of the
+  sample came 25 blocks apart in the median (17 of 35 gaps exactly 25, all within
+  15-35). The cadence does not matter as long as no gap reaches 300 blocks.
+* A validator acts (commits or re-sets) once per epoch (`tempo + 1` blocks, at least
+  the weights rate limit). If its last update at the start was older than that, it acts
+  at that age.
+  It never waits past the activity cutoff (`ActivityCutoffFactorMilli × tempo`). So
+  whoever was active stays active and whoever was inactive stays inactive.
+* A refused call is counted by error and logged at the end of the run. It is not
+  replaced by a storage write: a validator that the chain would refuse ages out, as it
+  would on the chain.
+* From block 9641182: in 28 days ⟨…⟩ validator rows re-set weights ⟨…⟩ times, with
+  ⟨0⟩ refused. The oracle fed ⟨8064⟩ times, with 0 refused.
+
+**Registrations (opt-in).** A registration burn is a normal network actor, not
+trading: nobody ends up holding the alpha it buys (it is recycled), and the TAO stays in
+the pool. Left out, the forecast misses 3.2 % of the coinbase's TAO inflow chain-wide,
+and more than the subnet's own coinbase TAO on sn33, sn91, sn79 and sn32. On the chain,
+though, those burns come with trades that take TAO back out, and the backtest shows the
+net effect on prices is worse with the burns alone (the choice, above). The actor is
+kept, tested and measured for `--actors all`. Its rate is an assumption, stated here.
+* **Rate.** Per subnet: the UIDs whose `BlockAtRegistration` falls in the last
+  `ImmunityPeriod` blocks (at most 7 days, at most the subnet's age), divided by that
+  window. Within its immunity period a new UID can only be pruned when no other UID is
+  left to prune, so the state still holds every registration of that window, with no
+  archive scan. From block 9641182 this gives 1,497/day on 65 subnets; 1,390/day were
+  counted in the 901 live blocks after it. The window is shorter than 7 days (5000
+  blocks on most subnets, the median immunity period), and at least 1000 blocks: a few
+  subnets set an immunity period of 1-300 blocks, where one registration more or less
+  would swing the rate by up to 7200/day (there the count is a lower bound, since some
+  may already be pruned). A subnet without a registration in its window gets none.
+* **Each registration is a real `burned_register`** from a fresh coldkey/hotkey pair,
+  funded with the current burn price (minted into the new coldkey; the Balances total
+  is not read by any metric, and the subtensor `TotalIssuance` does not move, as on the
+  chain, because the burn is a transfer to the subnet account). The pallet then does
+  what it does on finney: swaps the burn into the pool, recycles the alpha, locks any
+  collateral share on the new hotkey, prunes a UID, raises the burn price by
+  `BurnIncreaseMult`, and the hook decays it with `BurnHalfLife`.
+* **Demand answers the price.** A registration waits while the burn price is above the
+  price the recent registrations paid. That price is read from the chain's own counter
+  of registration burns (`RAORecycledForRegistration`, the burned share of each price):
+  its growth over the last 1800 blocks, divided by the burned share (1 − the collateral
+  lock share) and by the registrations of those blocks. The counters 1800 blocks back
+  come from the node: a lite node keeps 2000 blocks, so `serve` reads them from its own
+  node at each forecast start; `report`, `backtest` and `trace-root` from `--rpc` (an
+  archive node for past blocks). Without them, or without a registration in those
+  blocks, the reference is the burn price at the start. (A node warp-synced less than
+  1800 blocks ago has no such block yet: the bundled one, in its first 6 hours.)
+  * Why a price at all: each registration multiplies the burn by `mult` and the hook
+    halves it every `half-life` blocks, so above `ln 2 / (half-life · ln mult)` per
+    block (60/day at the defaults 360 and 1.26) the price can only climb. The first
+    version registered at the measured rate whatever the price: on day 2 from block
+    9641182 it burned 1,164 τ, nine times the chain's ~131 τ/day. With the wait, a
+    subnet registers at the measured rate or at the rate that holds the reference
+    price, whichever is lower; the real chain cannot sustain more either, except at
+    `MaxBurn`.
+  * Why the price paid rather than the price at the start: at block 9635978 the owner
+    of sn84 had just raised its minimum burn from 0.0005 to 0.8 τ. Its 45 registrations
+    of the window had paid about 0.001-0.002 τ each, and none came after the raise (the
+    chain's counter did not move until block 9641182 at least). Referenced to the
+    price at the start, the actor registered 60 a day at 0.8 τ: 48 τ a day into a pool
+    of 232 τ, and a `price_drop_one_day` of −32.6 % (a rise) instead of 16.5 %.
+    Referenced to the price paid, sn84 registers nobody.
+  * Day 1 from block 9641182: 1,460 registrations burning 115.7 τ (38 subnets priced
+    from the counters); the 901 live blocks after it: 1,390 a day, 115 τ a day.
+* **UID slots and pruning.** Each registration prunes the non-immune UID with the lowest
+  pruning score, as on the chain; the pallet zeroes the weights that pointed at it. The
+  synthetic neuron then receives no weights (validators re-set their stored rows, where
+  its entry is now 0), so it earns nothing, and once its immunity ends it is the next
+  to go. Pruning picks the lowest emission first, so validators with dividends are
+  safe; in the 1-day run from block 9641182 about 20 weight-committing neurons a day
+  were pruned (they kept weights but were their subnet's lowest earners), as they would
+  be by real registrations. Before the weights fix (commit-reveal subnets, above) this also pruned
+  real validators that had aged out to zero emission; it was found this way. We keep the chain's rule (real registrations that prune) rather than
+  capping at an observed prune rate: the rule is the chain's, the pruned UIDs are the
+  ones earning least, and a cap would be a second assumption on top of the rate.
+* New neurons join the miners who sell in the root+miners scenario (they earn nothing,
+  so they sell nothing).
+
+**The earlier version** moved `LastUpdate` forward before each block, keeping its age.
+* It gave the same activity mask without the call.
+* It read the deprecated `ActivityCutoff` item instead of `ActivityCutoffFactorMilli ×
+  tempo`. The two disagree on sn18, sn19, sn38 and sn82. On sn19 (360 vs 7200 blocks), a
+  validator whose last update was 361-7200 blocks old was treated as inactive and was
+  left to age out within the forecast.
+* It also kept every neuron's update fresh, including miners that never set weights.
+
+`sim::Actors`, `OracleFeeder`, `WeightSetters` and `Registrants` in `sim.rs`. The tests run a genesis
+chain:
+* a validator stays active with the actor and ages out past the cutoff without it;
+  with commit-reveal on it commits once per epoch, stays active, its row is unchanged
+  and at most a few unrevealed commits are pending;
+* a subnet registers at its measured rate while the burn price holds, each new neuron
+  takes a UID and the burns reach the pool; where each registration raises the price,
+  registrations wait and the price stays within one raise of its start;
+* a gamma share converts with the oracle and piles up unconverted without it;
+* a given `--tao-usd` moves the feed at once, and the accepted price then ramps toward it.
+
+#### Validation of the actors
+
+Historical blocks run v497 (the first v498 block is 9638795): the validations at blocks
+9635978 and 9589500 ran on the v497 build of commit a43ff5f, the actors' last code
+change; HEAD pins v498. The 28-day measurements from block 9641182 ran on v498 builds of
+the same actor code. Later commits change documentation and log text only.
+
+⟨VALIDATION_A⟩
+
 
 ## Timings
 
@@ -326,6 +542,41 @@ version 498 from a given time on), on a 32 vCPU box against its lite node, 2026-
 | proxy back to 497 (07:28:08) | 07:31:10 `the node runs spec_version 497 again: resuming`; cached state #9632638 loaded; `output already at #9632688: next written once caught up past it`; first write #9632715 with `stale: false`; health ok |
 
 No block older than the frozen one was written at any point.
+
+#### The real upgrade: 497 → 498 at block 9638795 (2026-12-03)
+
+Finney enacted spec version 498 at block 9638795 (found by bisecting
+`state_getRuntimeVersion` on the archive). The previous submission (9164c1f, v497)
+behaved as in the drill. Started against a v498 lite node, it logged
+`chain runs spec_version 498, this build embeds 497: no output yet; run python3
+scripts/bump_subtensor.py v498, then rebuild` within a second and loaded no state, and
+`health` exited 1. A running instance would have frozen its last v497 block, marked it
+stale and stayed up.
+
+`bump_subtensor.py v498` took 3 min 26 s on 32 cores with a warm cargo cache: pins,
+`[patch]` tables, `Cargo.lock` from the release, two builds with the new metadata hash
+in between, and the tests. It changed four files (`Cargo.toml`, `Cargo.lock`,
+`.cargo/config.toml`, the compose node tag) and needed no code change. The v498 build
+then:
+
+* re-executed 15 live v498 blocks (9641183-9641197) with every state root matching
+  (`verify`, full state from the lite node, 2 min 43 s, 6.0 GB peak);
+* ran a 1-day forecast from block 9641182 with the actors on, in 7 min 51 s. In every
+  scenario the oracle fed 288 times with none refused, and 1028 validator rows re-set
+  weights 20,359 times with none refused.
+
+What v498 changed (v497..v498 diff of `pallets/` and `runtime/`):
+
+* gamma transfers, deposits and withdrawals, a `GammaBalances` map (gamma held at no
+  hotkey), subnet services, a gamma precompile, `remove_stake` for all positions, swap
+  fixes.
+* Untouched: the coinbase, the emission split, the TAO/USD price module and the gamma
+  emission's conversion. The new storage holds gamma, not alpha or TAO, so no metric
+  reads it and the forecast actors are unaffected.
+
+Historical blocks before 9638795 run v497. The validations against them (the forecast
+at 9635978, the 6-day backtest from 9589500, Accuracy) were run on a v497 build of the
+same actor commit.
 
 ## Accuracy
 
