@@ -1742,7 +1742,7 @@ fn main() {
         Some("version") if a.len() == 2 => println!("{}", version_line()),
         _ => {
             eprintln!(
-                "usage: step <seed.json> <label> <outdir> | dump <seed.json> <label> <outdir> <candidate.json> | roundtrip <seed.json> <p3.json> <outdir> | run --seed <seed.json> --blocks K --commit-every N [--out <dir>] [--label <x>] [--store trie|flat] [--root on|off] [--drain-log <file>] | rawkeys <seed.json> <keys.txt> <outdir> <label> | simulate <seed.json> <decls.txt> <out_dir> --label L --blocks N [--horizons h1,h2,...] [--scenario none|root-basket] [--oracle maintained|frozen] [--corrections on|off] [--state-dump <file>] [--unseeded-log <file>] | version"
+                "usage: step <seed.json> <label> <outdir> | dump <seed.json> <label> <outdir> <candidate.json> | roundtrip <seed.json> <p3.json> <outdir> | run --seed <seed.json> --blocks K --commit-every N [--out <dir>] [--label <x>] [--store trie|flat] [--root on|off] [--drain-log <file>] | rawkeys <seed.json> <keys.txt> <outdir> <label> | simulate <seed.json> <decls.txt> <out_dir> --label L --blocks N [--horizons h1,h2,...] [--scenario none|root-basket|root] [--oracle maintained|frozen] [--corrections on|off] [--state-dump <file>] [--unseeded-log <file>] | version"
             );
             std::process::exit(2);
         }

@@ -60,8 +60,8 @@ not read the real child's author.
 
 ## What the forecast assumes
 
-The native forecast accepts the scenarios `none` (the default) and `root-basket`; another scenario
-name is refused with exit code 2. Under `none` nobody sells or claims: miners keep their alpha, and with the corrections on
+The native forecast accepts the scenarios `none` (the default), `root-basket` and `root`; another
+scenario name is refused with exit code 2. Under `none` nobody sells or claims: miners keep their alpha, and with the corrections on
 the root share is held as alpha before it reaches a basket. The chain's own trades still run:
 protocol buys, gamma conversion (which pays the pool fee) and queued clean-up work can still
 change pool prices.
@@ -70,11 +70,15 @@ change pool prices.
 |---|---|
 | `none` (available) | No discretionary root or miner sales during the horizon. |
 | `root-basket` (available, off by default) | No sales either. At each drain of a subnet that has a `RootAlphaDividendsPerSubnet` record at the start block, the runtime's own `distribute_dividends_and_incentives` pays the drain's root alpha: each validator's take is staked and the rest is queued for its basket, which the chain's per-block flush deposits as a stake move to the escrow coldkey, with no pool trade. The one assumption beyond the runtime is the split: the chain derives it from each epoch; the forecast takes it from that record at the start block, in fixed proportions of each amount grossed up by the hotkey's take. A subnet with no record keeps its root alpha held. `meta.basket` gives the escrow alpha of the basket hotkeys and the queued deposits at the latest horizon, and the result files each subnet's cells under the key `root-basket` in place of `none`. The seed must hold the basket items (see below). |
-| `root` (planned) | After each subnet's epoch, sell all root alpha credited there in that epoch. Use the fee-free claim path in permitted chunks and credit the TAO to root reserves. This is an upper bound on claims. Higher root reserves can change the next injection cap across the network. |
+| `root` (available, off by default) | At each drain, sell the whole root bucket that `none` holds (the drain's root alpha, with no validator take, plus any lot carried from that subnet's earlier drain) into the subnet's pool, as our Python backend's root mode does and as the root claim sells basket alpha: the runtime's own `swap_alpha_for_tao`, fee-free, at the swap's minimum price, in chunks of at most 1000 times the pool's alpha reserve. The TAO moves from the subnet account to the root subnet account, the protocol outflow and `SubnetRootSellTao` are recorded, and the root reserves are credited (`SubnetTAO`, `SubnetAlphaOut` and `TotalStake` of root); no hotkey's root stake changes. A `ReservesTooLow` failure writes the lot off (burned); any other failure rolls the sale back and carries the lot to the next drain. This is an upper bound on claims. Higher root reserves can change the next injection cap across the network. `meta.root_sell` gives the lots and the alpha sold, the TAO received (and per block), the lots written off and carried, and the carry errors; the cells are filed under the key `root`. |
 | `root_miner` (planned) | Add a sale of each miner's liquid pay at the same epoch. Collateral stays locked. The miner sale pays the pool fee and the miner receives the TAO. |
 
 The site's one-day, one-week and four-week price drops and its net four-week yield assume the
-`root` scenario at the default settings, as the site describes its model. Selling all root alpha
+`root` scenario at the default settings, as the site describes its model. In the shared format, `price_drop_one_day%`,
+`price_drop_one_week%` and `price_drop_four_weeks%` are the `root` cells' `price_drop_pct` at 7,200,
+50,400 and 201,600 blocks when ROOT_SELL is `all`, and the `none` cells' when it is `none`; the net
+four-week yield under `root` is `(100 + y) x (1 - d / 100) - 100`, with `y` the observed four-week
+yield and `d` the `root` four-week price drop. Selling all root alpha
 credited at every epoch is an upper bound on claims. The native `none` scenario holds those
 dividends unsold, so under comparable conditions its price drop should be smaller. The
 site's four-week alpha yield is 28 times its opening day rate. The native four-week
@@ -82,8 +86,8 @@ site's four-week alpha yield is 28 times its opening day rate. The native four-w
 four-week return (`yield_4wpct`) also assumes miner sales. The file leaves that original key null
 (`meta.model_pending` names it).
 
-In the planned selling scenarios, a failed sale rolls back and the unsold lot carries to the next
-epoch.
+In the selling scenarios (`root` built, `root_miner` planned), a failed sale rolls back and the
+unsold lot carries to the next drain.
 
 **Prices and fees.** The forecast resubmits the starting TAO/USD feed value after each block step.
 That keeps the feed fresh while the accepted price follows the runtime's gradual adjustment. A run
