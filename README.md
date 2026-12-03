@@ -3,7 +3,7 @@
 `dtaostats.json` / `dtaostats.csv` computed by the subtensor runtime itself.
 
 The tool links the runtime of the deployed subtensor release (`node-subtensor-runtime`,
-tag `v497` = spec version 497) as a native Rust library, loads the live finney state the
+tag `v498` = spec version 498, enacted on finney at block 9638795) as a native Rust library, loads the live finney state the
 way `try-runtime` does, and then:
 
 * **follows the chain**: every finalized block is imported with
@@ -158,7 +158,7 @@ Settings (environment or `.env`):
 | `DTAOSTATS_CPUS` | `0` (no limit) | cores the container may use |
 | `DTAOSTATS_MEM_LIMIT` | `10g` | memory limit of the container (Resources) |
 | `DTAOSTATS_PORT` | `8083` | nginx port (profile `web`) |
-| `SUBTENSOR_TAG` | `v497` | node image tag; keep it equal to the runtime this tool is built against |
+| `SUBTENSOR_TAG` | `v498` | node image tag; keep it equal to the runtime this tool is built against |
 | `RUST_LOG` | `info,...` | log filter (`debug` for the runtime's own logs) |
 
 The node image `ghcr.io/raofoundation/subtensor` is the one subtensor's own CI
@@ -208,7 +208,7 @@ SKIP_WASM_BUILD=1 cargo test --release
 ## Moving to a new subtensor release
 
 ```sh
-python3 scripts/bump_subtensor.py v498
+python3 scripts/bump_subtensor.py v499
 ```
 
 It rewrites the `tag`/`rev` pins in `Cargo.toml`, regenerates the `[patch]` tables in
@@ -218,7 +218,9 @@ the new runtime metadata hash, rebuilds and runs the tests. Then rebuild the ima
 running `serve` stops importing, keeps the last output marked stale (`meta.stale`,
 `meta.stale_reason`, `meta.stale_command` with the command above) and turns the
 container unhealthy, without restarting in a loop. Details in DESIGN.md, "Runtime
-upgrades".
+upgrades". Finney moved from 497 to 498 at block 9638795 (2026-12-03): the previous build
+refused the new runtime as described, and `bump_subtensor.py v498` took 3 min 26 s (two
+builds and the tests, warm cache) with no code change.
 
 ## Layout
 

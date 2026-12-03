@@ -15,7 +15,7 @@
 
 services:
   node:
-    image: ghcr.io/raofoundation/subtensor:${SUBTENSOR_TAG:-v497}
+    image: ghcr.io/raofoundation/subtensor:${SUBTENSOR_TAG:-v498}
     restart: unless-stopped
     command:
       - --base-path=/data
