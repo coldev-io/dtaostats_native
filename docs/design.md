@@ -73,21 +73,23 @@ change pool prices.
 | `root` (available, off by default) | At each drain, sell the whole root bucket that `none` holds (the drain's root alpha, with no validator take, plus any lot carried from that subnet's earlier drain) into the subnet's pool, as our Python backend's root mode does and as the root claim sells basket alpha: the runtime's own `swap_alpha_for_tao`, fee-free, at the swap's minimum price, in chunks of at most 1000 times the pool's alpha reserve. The TAO moves from the subnet account to the root subnet account, the protocol outflow and `SubnetRootSellTao` are recorded, and the root reserves are credited (`SubnetTAO`, `SubnetAlphaOut` and `TotalStake` of root); no hotkey's root stake changes. A `ReservesTooLow` failure writes the lot off (burned); any other failure rolls the sale back and carries the lot to the next drain. This is an upper bound on claims. Higher root reserves can change the next injection cap across the network. `meta.root_sell` gives the lots and the alpha sold, the TAO received (and per block), the lots written off and carried, and the carry errors; the cells are filed under the key `root`. |
 | `root_miner` (planned) | Add a sale of each miner's liquid pay at the same epoch. Collateral stays locked. The miner sale pays the pool fee and the miner receives the TAO. |
 
-The site's one-day, one-week and four-week price drops and its net four-week yield assume the
-`root` scenario at the default settings, as the site describes its model. In the shared format, `price_drop_one_day%`,
-`price_drop_one_week%` and `price_drop_four_weeks%` are the `root` cells' `price_drop_pct` at 7,200,
-50,400 and 201,600 blocks when ROOT_SELL is `all`, and the `none` cells' when it is `none`; the net
-four-week yield under `root` is `(100 + y) x (1 - d / 100) - 100`, with `y` the observed four-week
-yield and `d` the `root` four-week price drop. Selling all root alpha
-credited at every epoch is an upper bound on claims. The native `none` scenario holds those
-dividends unsold, so under comparable conditions its price drop should be smaller. The
-site's four-week alpha yield is 28 times its opening day rate. The native four-week
-`alpha_yield_pct` is a new measure of alpha drained over simulated epochs. The site's estimated
-four-week return (`yield_4wpct`) also assumes miner sales. The file leaves that original key null
-(`meta.model_pending` names it).
+The site's one-day, one-week and four-week price drops and its net four-week yield assume the `root`
+scenario at the default settings, as the site describes its model. This program does not output
+those columns: the loop runs only `none`, `ROOT_SELL` is recorded only, and no file holds
+`price_drop_one_day%`, `price_drop_one_week%`, `price_drop_four_weeks%` or a net yield. For
+comparison by hand, a `root` run's cells map onto them as the shared format defines them: the three
+price drops are its `price_drop_pct` at 7,200, 50,400 and 201,600 blocks, and the net four-week
+yield is `(100 + y) x (1 - d / 100) - 100`, with `y` the observed four-week yield and `d` that run's
+four-week price drop. Selling all root alpha credited at every epoch is an upper bound on claims.
+The native `none` scenario holds those dividends unsold, so under comparable conditions its price
+drop should be smaller. The site's four-week alpha yield is 28 times its opening day rate. The
+native four-week `alpha_yield_pct` is a new measure of alpha drained over simulated epochs. The
+site's estimated four-week return (`yield_4wpct`) also assumes miner sales. The file leaves that
+original key null (`meta.model_pending` names it).
 
 In the selling scenarios (`root` built, `root_miner` planned), a failed sale rolls back and the
-unsold lot carries to the next drain.
+unsold lot carries to the next drain, except that under `root` a `ReservesTooLow` failure writes the
+lot off (burned).
 
 **Prices and fees.** The forecast resubmits the starting TAO/USD feed value after each block step.
 That keeps the feed fresh while the accepted price follows the runtime's gradual adjustment. A run
