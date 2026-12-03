@@ -166,6 +166,7 @@ class Loop:
         self.backoff = 0.0
         self.pending_flags = []
         self.last_undefined = ""
+        self.terms_failed = []  # the emission-terms keys a failure nulled on the last block: one WARN per run
         self.nonet = []
         self.spec = self.bin_sha12 = None
         self.sims = None
@@ -458,6 +459,15 @@ class Loop:
         refund_block = document.info_values(info)[0]
         parts, not_started, undefined = document.rows_at_h(seed, refund_block, self.cfg.chosen)
         terms_nulls = terms.fill(parts, os.path.join(tmpdir, f"s3-terms-b{H}.json"))  # the step's emission terms
+        failed = terms.failed_keys(terms_nulls)
+        if failed != self.terms_failed:
+            if failed:
+                log.warning("block %d: the step's emission terms are null for %s: %s. The blocks are written with "
+                            "these keys null; this line comes again only when the failing keys change.",
+                            H, ", ".join(failed), terms_nulls[failed[0]])
+            else:
+                log.info("block %d: the step's emission terms are whole again", H)
+            self.terms_failed = failed
         top_keys = document.top_at_h(seed, parts, info)
         netuids = sorted(parts)
         nxt, top = document.counter_values(cand["kv"], netuids, "candidate")

@@ -46,6 +46,7 @@ import loop  # noqa: E402
 import schema_check  # noqa: E402
 import seeder  # noqa: E402
 import simrunner  # noqa: E402
+import terms  # noqa: E402
 import verify  # noqa: E402
 
 FIX = os.path.join(TESTS, "fixtures")
@@ -530,7 +531,7 @@ class LegacyKeys(unittest.TestCase):
     def test_the_observed_keys_follow_the_schema(self):
         with open(SCHEMA_PATH) as f:
             props = json.load(f)["$defs"]["observed"]["properties"]
-        self.assertEqual(tuple(props), legacy.OBSERVED_KEYS)
+        self.assertEqual(tuple(props), terms.observed_order(legacy.OBSERVED_KEYS))
 
 
 # The Python program's rows without a gate factor on golden 2 (its file writes no gate / gate_bits there).
@@ -875,6 +876,63 @@ class GoldenEndToEnd(unittest.TestCase):
         miss = m["mismatch"][0]
         self.assertEqual((miss["netuid"], miss["counter"], int(miss["chain"]) - int(miss["ours"])),
                          (5, "SubnetTaoInEmission", 1))
+
+
+@needs_bin
+class TermsFailure(unittest.TestCase):
+    """A missing or guard-failed emission-terms file: the terms keys are null with the file's reason,
+    the block is still written, and one WARN names the keys and the block for each run of such blocks."""
+
+    def test_a_missing_or_guard_failed_terms_file_nulls_the_keys_with_its_reason_and_the_blocks_go_on(self):
+        seed = golden_seed("golden2")
+        B = seed["block"]
+        lost = "the step wrote no emission-terms file (FileNotFoundError)"
+        guard = 'guard: the hook\'s line "Subnet emissions:..." is differs against the terms computed before the step'
+        nulled = ("tao_emission_rao", "etao_rao", "validator_pending_rao", "emission_share_bits", "gate_bits")
+
+        def missing(path):
+            os.remove(path)
+
+        def guard_failed(path):  # what the step writes when a hook line differs: every value but S0 null
+            doc = read_json(path)
+            for row in doc["per_netuid"].values():
+                row.update(dict.fromkeys(nulled))
+            doc["null_reasons"] = dict.fromkeys(nulled, guard)
+            with open(path, "w") as f:
+                json.dump(doc, f)
+
+        plan = [missing, missing, None, guard_failed, guard_failed]
+        now, real_fill = [None], terms.fill
+
+        def fill(parts, path):
+            if now[0] is not None:
+                now[0](path)
+            return real_fill(parts, path)
+
+        h = Harness(self, fake_node.chain_from_seed(seed, len(plan))).start()
+        with mock.patch.object(terms, "fill", fill):
+            for i, how in enumerate(plan):
+                now[0] = how
+                doc = read_json(h.at(i))  # written, with a reason for every null (check_file)
+                self.assertEqual(doc["meta"]["block"], B + i)
+                reasons = doc["meta"]["native_null_reasons"]["observed"]
+                rows = [v["observed"] for k, v in doc.items() if k.startswith("sn")]
+                if how is None:
+                    self.assertTrue(all(row["etao"] is not None and row["yield_per_day"] is not None for row in rows))
+                    self.assertEqual(terms.failed_keys({k: reasons[k] for k in terms.KEYS if k in reasons}), [])
+                    continue
+                why = lost if how is missing else guard
+                for k in terms.KEYS:
+                    self.assertTrue(all(row.get(k) is None for row in rows), k)  # gate keys only on gated rows
+                    self.assertEqual(reasons[k], why, k)
+        self.assertEqual(h.bin_calls().count("step"), len(plan))
+        warns = h.capture.lines("WARN", "emission terms")
+        self.assertEqual(len(warns), 2, warns)  # one per run of failed blocks, not one per block
+        self.assertTrue(warns[0].startswith(f"block {B}: ") and "etao" in warns[0] and lost in warns[0], warns[0])
+        self.assertTrue(warns[1].startswith(f"block {B + 3}: ") and "tao_emission" in warns[1] and guard in warns[1],
+                        warns[1])
+        self.assertEqual(h.capture.lines("INFO", "emission terms"),
+                         [f"block {B + 2}: the step's emission terms are whole again"])
 
 
 @needs_bin

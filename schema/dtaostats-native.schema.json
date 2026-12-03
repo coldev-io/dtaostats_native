@@ -268,14 +268,14 @@
             "number",
             "null"
           ],
-          "description": "The emission share of H+1. Null here, with its reason in meta.native_null_reasons.observed."
+          "description": "The subnet's share of the block emission of H+1, after the gate and the enable switch (emission_share_bits / 2^64), from the step's emission terms: a line-for-line port of the runtime's private share code (subnet_emissions.rs at the pinned rev), run on the state at H+1 and checked against the hook's own \"Subnet emission shares\" line and its emissions. Null when the step could not give it, with its reason in meta.native_null_reasons.observed."
         },
         "gate": {
           "type": [
             "number",
             "null"
           ],
-          "description": "The gate factor of H+1. Null here, with its reason in meta.native_null_reasons.observed. Absent on a row the Python program writes without it (no gate factor: outside the emit set or a zero demand share)."
+          "description": "The subnet's Hill gate factor in H+1, 1 / (1 + (theta / share)^h) (gate_bits / 2^64), from the step's emission terms: a line-for-line port of the runtime's private share code (subnet_emissions.rs at the pinned rev), run on the state at H+1 and checked against the hook's own \"Subnet emission shares\" line and its emissions. Null when the step could not give it, with its reason in meta.native_null_reasons.observed. Absent on a row the Python program writes without it (no gate factor: outside the emit set or a zero demand share)."
         },
         "etao": {
           "type": [
@@ -355,6 +355,34 @@
         "burn_share": {
           "type": "number",
           "description": "Share: the subnet's own miner slot of SubnetEmissionWeights (as the U96F32 fraction the chain applies) x MinerBurned. The legacy burnpct when BURN_PCT=slot."
+        },
+        "yield_per_day": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Percent: 100 x 7200 x a / S0, the per-block validator alpha yield scaled to one day, from the step's emission terms. a: the validator alpha that the block-start hook of H+1 adds to PendingValidatorEmission (the validator slot less root's part). S0: the staked alpha base at H, SubnetAlphaOut less SubnetProtocolAlpha, AlphaAssets.AlphaBurned, the five pending amounts (owner cut, server, gamma, validator, root alpha) and the gamma allotted to other subnets and not yet converted. Null when the step could not give a or S0, or on a row whose S0 is not above 0, with its reason in meta.native_null_reasons.observed."
+        },
+        "yield_per_week": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Percent: 100 x 7200 x a x 7 / S0, seven days of yield_per_day, computed from a and S0 like it (not 7 x its float). Null when the step could not give a or S0, or on a row whose S0 is not above 0, with its reason in meta.native_null_reasons.observed."
+        },
+        "yield_per_4week": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Percent: 100 x 7200 x a x 28 / S0, 28 days of yield_per_day, computed from a and S0 like it. Null when the step could not give a or S0, or on a row whose S0 is not above 0, with its reason in meta.native_null_reasons.observed."
+        },
+        "yield_per_year": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Percent: 100 x 7200 x a x 365.25 / S0, 365.25 days of yield_per_day, computed from a and S0 like it. Null when the step could not give a or S0, or on a row whose S0 is not above 0, with its reason in meta.native_null_reasons.observed."
         },
         "tao_in_rao": {
           "$ref": "#/$defs/rao",
@@ -443,7 +471,7 @@
               "type": "null"
             }
           ],
-          "description": "The emission share of H+1, U64F64 bits. Null here, with its reason in meta.native_null_reasons.observed."
+          "description": "emission_share as U64F64 bits, from the step's emission terms: a line-for-line port of the runtime's private share code (subnet_emissions.rs at the pinned rev), run on the state at H+1 and checked against the hook's own \"Subnet emission shares\" line and its emissions. Null when the step could not give it, with its reason in meta.native_null_reasons.observed."
         },
         "gate_bits": {
           "anyOf": [
@@ -454,7 +482,7 @@
               "type": "null"
             }
           ],
-          "description": "The gate factor of H+1, U64F64 bits. Null here, with its reason in meta.native_null_reasons.observed. Absent exactly where gate is."
+          "description": "gate as U64F64 bits, from the step's emission terms: a line-for-line port of the runtime's private share code (subnet_emissions.rs at the pinned rev), run on the state at H+1 and checked against the hook's own \"Subnet emission shares\" line and its emissions. Null when the step could not give it, with its reason in meta.native_null_reasons.observed. Absent exactly where gate is."
         }
       },
       "additionalProperties": false
