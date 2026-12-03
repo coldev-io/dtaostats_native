@@ -1,10 +1,76 @@
 # dtaostats native backend
 
-dtaostats publishes statistics for every Bittensor subnet. This backend computes them from your own
+dtaostats publishes statistics for the Bittensor subnets. This backend computes them from your own
 subtensor node. A Python loop follows the node's finalized blocks and writes one JSON file per
-block. For each block, a Rust binary that links subtensor's own runtime (spec 497) replays the next
-block, and in the background it forecasts the coming weeks. The file has the same keys as the
-Python program's file, so a page that reads one can read the other.
+block, with one row for every started subnet (root and subnets that have not started have no row;
+`meta.not_started` lists the latter). For each block, a Rust binary that links subtensor's own
+runtime (spec 497) replays the next block, and in the background it forecasts 1 day, 1 week and
+4 weeks ahead. The file keeps the Python program's keys, in its order, so a page that reads one can
+read the other; it adds replay and forecast fields, and leaves null, with a reason, the original
+values it does not compute yet, such as `yield_4wpct`.
+
+## What you see, and when
+
+| When | What appears |
+|---|---|
+| At once | `dtaostats.json` and `blocks/dtaostats-<block>.json` for the newest finalized block: every row's 15 original keys, `observed` and `next`, no `sim` yet. Against a stand-in node the first file was there 1 s after `docker compose up` (image already built), healthy at 5 s; against a live node: @FIRST_OUTPUT_S@ s. |
+| Every finalized block, about every 12 s | A new file. Everything that describes the current state (the 15 keys, `observed`, `next`, the top-level keys, `meta`) is new in each file. |
+| First forecast, after a cold start | The forecast starts at the first block. Each horizon appears in the next block file as soon as the run reaches it: 1 day after about 3.5 min, 1 week after about 32 min, 4 weeks after about 146 min (2.4 h). From the first one on, rows carry `sim`, and a horizon not reached yet is null with the reason "not reached yet". |
+| After that | One forecast runs at a time, from the newest block, and all horizons are replaced together when it ends: about every 146 min at the default horizons. Until then the files keep the last complete forecast, and `meta.sim_age_blocks` says how old it is. A restart publishes the saved complete forecast at once if it is at most 7,200 blocks old. |
+
+Why it takes minutes: the forecast runs each of the 201,600 blocks of four weeks through subtensor's
+own block code, in the runtime's integer and fixed-point arithmetic, so every amount carries the
+chain's own rounding, block by block. Approaches that approximate that arithmetic agree with each
+other only to about 1e-7 to 1e-4.
+
+## For the owners: refresh, node use, install, logs
+
+**Update frequency.** The current-state fields refresh with every finalized block, and keep doing
+so while a forecast runs: block files never wait for it. The forecast refreshes when a run ends.
+One run steps each block once for all horizons together, so its length is set by the largest
+horizon. In one run from a recorded block (one core of a shared machine, an earlier build of the
+same forecast, peak memory 158.6 MiB) the horizons were reached after 3.5 min (1 day), 31.8 min
+(1 week) and 146.2 min (4 weeks). At a cold start each horizon is published when reached, so 1 day
+comes first; after that, all three are replaced together: four weeks take 146 min on one core, and
+this build makes no claim to be faster.
+
+**Why.** Block-by-block exact integer math on the runtime: each forecast block is subtensor's own
+code on the runtime's own integer and fixed-point types, with no closed-form shortcut, so four weeks
+cost 201,600 block steps.
+
+**A faster refresh.** `HORIZONS` (default `7200,50400,201600`, in blocks; `tools/loop/config.py`)
+sets the horizons, and the loop runs each forecast to the largest one. `HORIZONS=7200` forecasts
+1 day only: that takes 1/28 of the block steps of four weeks, about 3.5 min per refresh in the run
+above. Any shorter list works the same way, at the cost of the horizons it leaves out.
+`SIM_CMD=off` turns the forecast off.
+
+**Node use.** Only the loop talks to the node; the binary has no network code, and the replay and
+the forecast run in a namespace with no network where the kernel allows it. Per new block the loop
+sends 3 HTTP posts: the finalized head, the block information, and the storage values, read at that
+one block hash (one more post only when a list of keys needs a second page). Against a stand-in
+node serving recorded main-network storage that was 34 JSON-RPC requests and about 2.03 MB per
+block; on a live node: @NODE_CALLS_LIVE@. A block that starts a forecast adds one post with one
+request (the gamma add-on), and a poll that finds no new block is one post. There is no node lock
+in the code: one loop process sends one post at a time, spaced by `REQUEST_SPACING`, at most
+`MAX_CALLS_PER_BLOCK` per block and `MAX_CALLS` per run, and nothing stops a second loop from
+reading the same node.
+
+**Install.** `docker compose up` builds one image from the `Dockerfile`, in two stages from two base
+images pinned by digest: `rust` (`rust@sha256:948f9b08a66e...`, the build) and `python:3.12-slim`
+(`python:3.12-slim@sha256:5e2bdb1b0d54...`, the image that runs). Compose gives the image no
+registry name, so it never pulls it. The binary's dependencies are those of subtensor: `Cargo.toml`
+pins subtensor's commit and the polkadot-sdk fork and revision that subtensor pins, and
+`Cargo.lock` holds 741 packages. `cargo fetch --locked` is the build's only download step; the
+build itself runs offline. The loop and its health check use only the Python standard library:
+there is no pip step and no requirements file.
+
+**Logging.** One `INFO` line per block, for example
+`block=<H> rows=<subnets> calls=<posts> MB=<sent + received> s=<seconds> read_s=<reading the node>
+compute_s=<the rest> sim_age=<blocks since the forecast's start block> meter=<equal>/<compared>
+flags=<gap, catch_up, sim_started, sim_finished, sim_updated, stale>` (`-` where there is no value).
+At start there is one `start` line with the settings in force, the binary's runtime spec and its
+sha12, then one `first file written ... s after start (block ...)` line. `WARN` and `ERROR` lines
+name the setting or the command that fixes them; `LOG_LEVEL=DEBUG` adds the stage timings.
 
 ## Run it
 
@@ -19,42 +85,41 @@ clean machine, @DOWNLOAD_MB@ downloaded (the two base images and the locked Rust
 image of @IMAGE_SIZE_MB@. After that the loop talks only to your node: by default its RPC port 9944
 on 127.0.0.1 (set `NODE_URL` for another node).
 
-In the first two minutes you see:
-
-- one `start` line with the settings in force and the runtime spec of the binary;
-- `first file written ... s after start (block ...)`. Against a stand-in node the first file was
-  there 1 s after `docker compose up` (image already built); against a live node: @FIRST_OUTPUT_S@ s;
-- then one line per new finalized block, about every 12 s:
+The log then shows the `start` line, the `first file written` line and one line per new finalized
+block:
 
 ```text
 @LOG_LINES@
 ```
 
-- `docker compose ps` shows the service `healthy` (5 s after the start in the stand-in run);
-- the forecast cells stay null ("not reached yet") until the forecast gets there: about 3.5 min for
-  one day ahead, 32 min for one week and 2.4 h for four weeks (see Resources).
+`docker compose ps` shows the service `healthy` after the first file is written.
 
 The files are in the Docker volume `coldev-p3_data`, mounted at `/data` in the container.
-`dtaostats.json` is the latest block, and `blocks/dtaostats-<block>.json` keeps the last 7,200
-blocks. Each file is written whole under a temporary name, then renamed into place.
-`docker volume inspect coldev-p3_data` shows the volume's `Mountpoint` on the host.
+`dtaostats.json` is the latest block, and `blocks/` keeps the newest 7,200 block files
+(`dtaostats-<block>.json`); a block the loop skipped has no file. Each file is written whole under a
+temporary name, then renamed into place. `docker volume inspect coldev-p3_data` shows the volume's
+`Mountpoint` on the Docker host.
 @HOST_PATH_CONFIRMED@
 
 ## How we know it is exact
 
 - **The next block.** `next` comes from running subtensor's own block-start code on the finalized
-  state. On two recorded block pairs from the main network, the replay reproduced the chain's 13
-  counters (emissions, pending payouts, the emission gate bar, moving price and root proportion)
+  state of H. On two recorded block pairs from the main network, the replay reproduced the chain's
+  13 counters (emissions, pending payouts, the emission gate bar, moving price and root proportion)
   bit for bit, on all 128 subnets that receive emissions. `tests/run.sh <binary>` checks both pairs.
-  Both are ordinary blocks with no epoch payout; the live meter covers the rest.
-- **Every live block.** The loop compares what it predicted at block H with what the chain recorded
-  at H+1. The result is in `meta.native_meter`, running totals in `meta.native_meter_total`, and
-  the log line shows `meter=<subnets equal>/<subnets>`. @METER_RESULT@
+  Both are ordinary blocks: no epoch payout, no gate refresh, no gamma conversion. The replay uses
+  the parent's stored price feed and a fixed stand-in block author.
+- **Every live block.** For consecutive blocks the loop processes, the meter compares the 13
+  counters predicted at the earlier block with the values the finalized child holds, which can
+  include later writes in that block. There is no comparison for the first block processed, after a
+  gap, or when the parent hash differs. The result is in `meta.native_meter`, running totals in
+  `meta.native_meter_total`, and the log line shows `meter=<subnets equal>/<subnets compared>`.
+  @METER_RESULT@
 - **The original keys.** At the shared default settings, the file was compared with the Python
   program's file at the same block: @PARITY_DEFAULTS@.
 
 The forecast (`sim`) is a model, not a measurement, and no backtest has checked it yet; the
-cross-check below compares it with the Python program's forecast of the same model.
+cross-check below compares it with the Python program's forecast of the same case.
 [docs/design.md](docs/design.md) says what it assumes, what "exact" covers and how restarts work.
 
 ## Cross-check with the Python program
@@ -65,9 +130,10 @@ compared subnet by subnet at each horizon. Integers must be equal; `alpha_yield_
 a relative 1e-13, and `price_drop_pct`, which can be close to 0, to 1e-13 percentage points plus a
 relative 1e-13.
 
-The start values, held alpha and the start price bits, are equal on all 128 subnets. Each cell
-below gives the subnets equal within the tolerance, of 128 (bit-equal in brackets), then the
-largest difference: relative for the yield, as a fraction of the end price for the price drop.
+The start values, the opening staked alpha base and the start price bits, are equal on all 128
+subnets. Each cell below gives the subnets equal within the tolerance, of 128 (bit-equal in
+brackets), then the largest difference: relative for the yield, as a fraction of the end price for
+the price drop.
 
 | Horizon | Yield | Price drop |
 |---|---|---|
@@ -75,16 +141,22 @@ largest difference: relative for the yield, as a fraction of the end price for t
 | 1 week | 90 (85), max 1.3e-3 | 78 (25), max 2.8e-9 |
 | 4 weeks | 73 (70), max 4.5e-3 | 71 (24), max 3.9e-8 |
 
+On the 4-week alpha yield the two programs agree to within 1.8e-9 relative on 126 of 128 subnets
+(subnets 74 and 90 differ by up to 0.45 %, below). This program's yield is 100 x A / S0, where A is
+the validator alpha that the pinned runtime's own block code drains over 201,600 blocks with no
+transactions, under the assumptions below, and S0 is the same start-block formula in both programs.
+So the agreement tests the drained amounts, not the yield formula, and it does not cover
+`yield_4wpct` or the per-block share, gate and `yield_per_*` fields.
+
 The differences fall in two classes:
 
-1. Subnets 74 and 90. The Python program does not read the subnet's recycle-or-burn setting
-   (`RecycleOrBurn`), so it burns where the chain recycles (`coinbase/run_coinbase.rs` lines
-   840-847, `coinbase/alpha.rs` lines 39-49); this program follows the chain. Without these two
-   subnets, the largest yield difference is a relative 3.4e-11 at one day, 4.5e-10 at one week and
-   1.8e-9 at four weeks.
-2. The rest. One fixed-point step, @CROSSCHECK_STEP@, truncates by 1 rao differently in the
-   first 128 blocks, and the difference then grows. This program runs the chain's own code for
-   that step.
+1. Subnets 74 and 90. They are the only subnets in the start state that recycle the withheld miner
+   share (`RecycleOrBurn` set to recycle) and have a positive miner burned ratio. This program
+   recycles that share as the chain does (`coinbase/run_coinbase.rs` lines 840-847,
+   `coinbase/alpha.rs` lines 39-49); the checker who ran the compare found that the Python program
+   burns it.
+2. The rest: a few rao of difference in the drained amounts and in the end spot prices, and
+   floating-point rounding. @CROSSCHECK_STEP@
 
 To reproduce, run both forecasts from golden block 2, then compare the cells `sim.none.<h>` per
 subnet at each horizon, with the tolerances above:
@@ -97,69 +169,135 @@ dtaostats-native-s3 simulate <seed.json> <decls.txt> <out_dir> --label golden2 -
 @CROSSCHECK_CMD@
 ```
 
+The figures above came from an earlier build of the same forecast (binary sha12 `bb4c4508af18`).
+Its seed was `tests/fixtures/golden2/seed-9631888.json` with the `kv` of
+`tests/fixtures/gamma/golden2-gamma-9631888-arch.json` merged in, as the loop merges the add-on
+(`tools/loop/gamma.py`, `merged`; our file had sha12 `7daa48f67ff7`), and its decls were
+`tests/fixtures/golden2/decls.txt`. `<out_dir>` must exist. The counts are re-checked before they
+are claimed for a later binary.
+
 This shows where the two programs agree and why they differ; whether the model is right is for
 the backtest (see Next steps).
 
 ## What is in the file
 
-Each subnet is one row, `sn<netuid>`: first the 15 original keys, in the order of today's file;
-then `observed`, the pool and subnet at block H (raw rao amounts and fixed-point bits as decimal
-strings); `next`, the counters after the next block's start, including any epoch payout in it;
-`sim.none.<horizon>`, the forecast's `alpha_yield_pct` and `price_drop_pct` at each horizon (a block
-count written as text: `7200`, `50400`, `201600` by default), null with a `reason` until reached;
-and `drain_note` where it applies. `meta` gives the forecast's base block (`sim_block`), its age
-(`sim_age_blocks`) and the stale fields.
+Each subnet is one row, `sn<netuid>`, in ascending `price`. Amounts in the 15 original keys are in
+TAO or alpha (rao / 10^9); a ratio that is undefined on a row is 0.0 there, as in today's file, and
+the loop names it in one `WARN` line and in `meta.native_null_reasons`.
+
+| Key | Meaning in this file |
+|---|---|
+| `price` | `tao_in / alpha_in` |
+| `trading_price` | The pool's spot price as the chain computes it: (1 - w) / w x TAO reserve / alpha reserve, w = the pool's quote weight; 1.0 on a subnet whose mechanism is not 1 |
+| `low_price` | `tao_in x alpha_in / (alpha_in + alpha_held - alpha_protocol)^2`: the price once every holder but the protocol has sold |
+| `tao_in`, `alpha_in` | The pool's reserves, `SubnetTAO` and `SubnetAlphaIn` |
+| `alpha_out` | `SubnetAlphaOut` (setting `ALPHA_OUT`) |
+| `alpha_held`, `alpha_burned` | As the settings `ALPHA_HELD` and `ALPHA_BURNED` say |
+| `alpha_ratio` | `alpha_in / alpha_held` |
+| `tao_locked` | `tao_in x alpha_in / (alpha_in + alpha_held - alpha_protocol)` |
+| `tao_dereg_excess` | `tao_in x (alpha_in - alpha_held)^2 / (alpha_in + alpha_held)^2` when `alpha_in` is above `alpha_held`, else 0 |
+| `liq_price` | `tao_in / alpha_held` for a subnet registered at or before `TaoInRefundDeploymentBlock`, else `tao_in / (alpha_in + alpha_held)` |
+| `root_prop` | As the setting `ROOT_PROP` says |
+| `yield_4wpct` | Always null: it needs the `root_miner` selling scenario, which is not built (`meta.model_pending` names it) |
+| `burnpct` | A miner share x `MinerBurned` (setting `BURN_PCT`) |
+| `observed` | The pool and subnet at block H: raw rao amounts and fixed-point bits as decimal strings (`*_rao`, `*_bits`), values made from them, and three emission terms of H+1 from the replay (`tao_emission`, `tao_emission_rao`, `etao`). A value the build does not compute or could not check is null, with its reason in `meta.native_null_reasons.observed`. |
+| `drain_note` | On every subnet whose epoch consensus is Null, the warning that a drain goes to miners, not validators, if no UID holds stake; null on the others |
+| `next` | The 12 per-subnet counters after the next block's start hook, including any epoch payout in it, as decimal strings |
+| `sim.none.<h>` | The forecast's `alpha_yield_pct` and `price_drop_pct` at horizon `<h>` (a block count as text: `7200`, `50400`, `201600` by default), null with a `reason` until reached; absent until the first forecast result exists |
+| top level | `emission_gate_bar` (and `_bits`), `emission_bar_rank`, `block_emission` (and `_rao`), `dereg_next` and `totals`, as in the Python program's file; `next` holds the gate bar of H+1; `meta` says how the file was made, with the forecast's start block (`sim_block`), its age (`sim_age_blocks`), the settings in force (`choices`) and the stale fields |
+
+Definitions that differ between teams, and this program's choice:
+
+- **Yield base.** `alpha_yield_pct` divides by the opening staked alpha base: `SubnetAlphaOut` less
+  protocol alpha, burned alpha, the five pending amounts and the unconverted gamma the subnet owes,
+  at the start block. `YIELD_BASE` is recorded only; it sets the base of the Python program's CSV
+  yield columns, which this file does not have.
+- **Which miners sell.** None: no discretionary sales. `MINER_SELL` is recorded only.
+- **Root-sell timing.** Root dividend alpha is held. There is no root-sell setting in the
+  forecast; `ROOT_SELL` is recorded only.
+- **Shares frozen or moving.** Moving: the runtime runs every block, so moving prices, emission
+  shares and the root proportion are recomputed by its own code each block.
+- **The recycle rule.** The runtime's own: while the moving prices of the subnets that receive
+  emissions sum to more than 1, root alpha accrues as pending root dividends; at 1 or less it is
+  recycled.
+- **The basket queue.** @BASKET_QUEUE@
+- **The activity cutoff** (validators go inactive when nobody sets weights). The seed carries no
+  neuron state (no keys, weights or last-update blocks) and nothing in this program writes any. Its
+  yield counts the validator share that the runtime drains each epoch, so the activity cutoff never
+  changes it: in the 4-week run the yield steps by a median 1e-5 at each subnet's cutoff, the same
+  as between any two epochs. With nobody setting weights, every validator would be inactive by
+  B + cutoff + 1 (cutoff = factor x tempo / 1000): B + 361 at the earliest, B + 5,001 for 119 of
+  131 subnets, B + 72,001 at the latest. In the pinned runtime a subnet whose validators are all
+  inactive pays no incentive: the miner share goes to validators by stake.
+
+Legacy columns. In the Python program the price-drop columns and the net yield use the `root`
+scenario, and `yield_4wpct` and the estimated yield use `root_miner`. This program runs only the
+`none` scenario, so it matches none of those columns: `yield_4wpct` is null and named in
+`meta.model_pending` (`meta.sell_scenario` records that the shared format computes it with
+`root_miner`), and the root-scenario price drops, the net yield and the estimated yield are not in
+this file (there is no forecast CSV). Its own forecast cells are `sim.none.<h>`.
 
 ## Default projection
 
-The forecast's one scenario, `none`, is the chain's own rules with no trade added:
+The forecast's one scenario, `none`, runs subtensor's own block code on the selected starting
+storage with no discretionary sales: nobody stakes, unstakes, swaps or calls `claim_root`. The loop
+runs it with the start block's price feed kept up and with the epoch corrections below. The chain's
+own trades still run: the protocol's buy with excess TAO in every block (`coinbase/run_coinbase.rs`
+lines 117-141), gamma conversion at an epoch, which sells and buys through the pools and pays their
+fee (`subnets/gamma.rs` lines 280-315), and queued clean-up work already in storage.
 
-- At a drain the chain makes no trade. A subnet's root alpha accrues as pending root dividends
-  while the total moving price of the subnets that receive emissions is above 1, and is recycled
-  otherwise (`coinbase/run_coinbase.rs` lines 398-406; the price test is at lines 581-590). A root
-  dividend is credited into the validator's basket as it is, with no swap, no fee and no sell
+- A subnet's root alpha accrues as pending root dividends while the total moving price of the
+  subnets that receive emissions is above 1, and is recycled otherwise (`coinbase/run_coinbase.rs`
+  lines 398-406; the price test is at lines 581-590). At an epoch the chain queues a root dividend
+  for the validator's basket, and the flush credits it as it is, with no swap, no fee and no sell
   pressure (`staking/basket_flush.rs` lines 408-419).
-- A basket is redeemed only when a staker calls `claim_root`; nothing swaps it by itself
-  (`coinbase/block_step.rs` line 34). That call is where the sale happens, and it is recorded in
-  `SubnetRootSellTao` (`staking/claim_root.rs` lines 908-911).
+- A basket is redeemed when a staker calls `claim_root` (`coinbase/block_step.rs` line 34); that
+  call sells, and the sale is recorded in `SubnetRootSellTao` (`staking/claim_root.rs` lines
+  908-911). The chain's own clean-up can also sell a dividend owed on a dissolved subnet
+  (`staking/basket_flush.rs` lines 296-313).
 
 The paths are under `pallets/subtensor/src/` at the subtensor commit pinned in `Cargo.toml`. In the
-forecast nobody calls `claim_root`, unstakes or trades.
+forecast nobody calls `claim_root`, and the corrections hold the root share before it reaches a
+basket (13 below).
 
 Each forecast lists what it assumes, in the program's words, in `meta.assumptions` of the file that
-`simulate` writes (the loop publishes only the numbers from it). The loop always runs it with the
-start block's price feed kept up and the epoch corrections on, and then the list is:
+`simulate` writes (the loop publishes only the numbers from it). In plain words, with the feed kept
+up and the corrections on, as the loop runs it:
 
 1. Every value names its phase: start prices are read on the starting state before any block runs,
-   later prices after the block's subtensor start hook and the forecast's own writes.
+   a horizon's prices after that block's subtensor start hook and the forecast's own writes.
 2. No discretionary sales: miners and validators keep their alpha, and root dividends stay unsold.
 3. A fixed stand-in block author receives the pool fees.
-4. No user transactions; governance and owner parameters stay as at the start block; queued
-   scheduler and encrypted calls are logged, never run.
-5. The chain's own epoch schedule runs as recorded, with its per-block cap and deferral; every
-   epoch slot is taken as consistent.
-6. Gamma conversion runs as chain code inside the block, on the recorded inputs.
+4. No user transactions, and no governance, sudo or owner call; queued scheduler and encrypted
+   calls are logged, never run. Work the chain's own code starts by itself still runs.
+5. The chain's own epoch schedule runs as in the starting storage, with its per-block cap and
+   deferral.
+6. Gamma conversion runs as chain code inside the block, on the starting inputs.
 7. The runtime code is fixed at the compiled spec version; no upgrade inside the horizon.
 8. The TAO/USD price feed is sent again after every block's subtensor start hook, with the start
    block's value. (Run by hand, `simulate --oracle frozen` keeps the start record instead, so it
    ages out.)
 
-The rest are the epoch corrections. A starting state holds no neuron state, so on it the chain's
+The rest are the epoch corrections. The starting state holds no neuron state, so on it the chain's
 own epoch would pay server alpha to nobody, recycle the whole root share and set the miner burned
-ratio to 0. The forecast corrects for that with named writes, each counted in `meta.corrections`
-of its file (run by hand, `simulate --corrections off` runs the chain's epoch as it is):
+ratio to 0. The forecast corrects the subnet totals with named writes, each counted in
+`meta.corrections` of its file (run by hand, `simulate --corrections off` runs the chain's epoch as
+it is):
 
-9. Server and root pending emission are set aside every block, so the epoch with no neurons pays
-   and recycles none of them.
-10. At a drain, the drain block's own server and root amounts are set aside and the root recycle
-    is undone.
-11. The miner burned ratio is held at its start-block value.
-12. At a drain, the withheld miner share of the set-aside server alpha is recycled or burned as the
-    subnet's recycle-or-burn setting says (unset means burn); the rest is alpha held.
-13. Root dividends are alpha held, unsold.
+9. Every block, after the hook, each subnet's server and root pending emission moves from the
+   chain's pending counters into the forecast's own buckets; its alpha stays in `SubnetAlphaOut`.
+10. At a drain, the server and root amounts that the block's epoch took go to the buckets too (they
+    can include that block's accrual and, in the first block, the pending held at the start), and
+    the chain's recycle of the root amount is undone exactly. A run that cannot find that recycle
+    as one exact write fails its checks.
+11. The miner burned ratio is put back to its start-block value.
+12. Of the server bucket, the miner burned ratio's share (rounded down) is recycled or burned as
+    the subnet's `RecycleOrBurn` says (unset means burn), with the chain's own functions; the rest
+    is alpha held.
+13. The root bucket is alpha held, unsold.
 14. After a drain correction, the stored root proportion is recomputed from the corrected alpha
     outstanding.
-15. Validator alpha that the epoch with no neurons credits to nobody stays outstanding, as real
+15. Validator alpha that the epoch with no neuron state credits to nobody stays outstanding, as real
     stake would.
 
 ### The eight model settings
@@ -167,15 +305,17 @@ of its file (run by hand, `simulate --corrections off` runs the chain's epoch as
 They are the Python program's eight settings, with its names, values and defaults (the site's
 meaning, except `ALPHA_OUT`, which defaults to the chain's `SubnetAlphaOut`). Each is an
 environment variable and a command-line option of the loop, and the file records the values in
-force in `meta.choices`. None of them changes `observed`, `next` or the forecast, which always use
-the chain's own numbers.
+force in `meta.choices`. None of them changes `next` or the forecast. The first five pick how the
+original keys are counted, and with them five `observed` keys, as in the Python program:
+`alpha_held_rao`, `eq_price`, `low_ratio_pct`, `liq_ratio_pct` and `alpha_burned_pct`. Every other
+`observed` key is the same whatever the settings say.
 
 | Setting | Default | What it changes | How to turn it off |
 |---|---|---|---|
 | `ALPHA_OUT` | `chain`: the chain's `SubnetAlphaOut` | The original key `alpha_out` and every original key made from it | Nothing to turn off. `site` (opt-in) adds the site's fixed patch by netuid; the chain carries its own correction since runtime 446, so the patch would count it twice. |
-| `ALPHA_HELD` | `site`: `TotalAlphaStaked` + `SubnetProtocolAlpha` | `alpha_held` and the original keys made from it | `unburned`: `SubnetAlphaOut` minus `AlphaBurned` |
-| `ALPHA_BURNED` | `site`: the site's alpha_out less the site's alpha_held | `alpha_burned` and the original keys made from it | `counter`: the chain's `AlphaBurned` |
-| `ROOT_PROP` | `site`: R*w / (R*w + alpha_in + alpha_out), with the site's alpha_out | `root_prop` and the original keys made from it | `stored`: the chain's `RootProp` / 2^32 |
+| `ALPHA_HELD` | `site`: `TotalAlphaStaked` + `SubnetProtocolAlpha` | `alpha_held` and the keys made from it | `unburned`: `SubnetAlphaOut` minus `AlphaBurned` |
+| `ALPHA_BURNED` | `site`: the selected `alpha_out` less `TotalAlphaStaked` + `SubnetProtocolAlpha`, whatever `ALPHA_HELD` says | `alpha_burned` and the keys made from it | `counter`: the chain's `AlphaBurned` |
+| `ROOT_PROP` | `site`: R w / (R w + alpha_in + alpha_out), with the selected `alpha_out`; R = root's `SubnetTAO` in TAO, w = `TaoWeight` / (2^64 - 1) | `root_prop` | `stored`: the chain's `RootProp` / 2^32 |
 | `BURN_PCT` | `site`: 0.41 x `MinerBurned` | `burnpct` | `slot`: the subnet's own miner slot of `SubnetEmissionWeights` x `MinerBurned` |
 | `YIELD_BASE` | `site` | No key of this file (it is the base of the Python program's CSV yield columns) | Nothing to turn off |
 | `ROOT_SELL` | `all` | No value: it is recorded in `meta.choices` only, and the forecast is always the case where nobody sells | `none` records the case the forecast runs |
@@ -188,25 +328,26 @@ formulas in `meta.choices`, and the forecast's assumptions and corrections in it
 
 The loop reads these environment variables at start. Compose passes each one from the shell, or
 from an `.env` file next to `docker-compose.yml`, when it is set; an unset one takes the default
-below; so does one set to an empty value or to spaces only. A value the loop cannot use stops it at start with one line,
-`ERROR STOP BAD_SETTING: <the setting> ...`, and exit code 2. Compose's restart policy then starts
-it again, waiting up to one minute between tries, so `docker compose ps` shows it restarting and the
-same line repeats until the value is fixed.
+below; so does one set to an empty value or to spaces only. A value the loop cannot use stops it at
+start with one line, `ERROR STOP BAD_SETTING: <the setting> ...`, and exit code 2 (a `NODE_URL`
+that does not parse as a URL at all, such as one with a broken port, stops it with a Python error
+instead). Compose's restart policy (`unless-stopped`) then starts it again, so `docker compose ps`
+shows it restarting and the line repeats until the value is fixed.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `NODE_URL` | the node on 127.0.0.1, port 9944 | The node's HTTP or HTTPS RPC address. Compose uses the host network, so 127.0.0.1 is the host's node. |
 | `REQUEST_SPACING` | `0` | Minimum seconds between two HTTP posts. Against the main network's public entrypoint or archive host, a lower value is raised to 2 s, with one `WARN` line. |
-| `RETENTION_BLOCKS` | `7200` | Keep this many block files; older ones are removed. |
-| `HORIZONS` | `7200,50400,201600` | Forecast horizons in blocks (1 day, 1 week, 4 weeks), positive and strictly increasing. |
-| `OUT_DIR` | `/data` | Where every file goes, temporary files included. |
+| `RETENTION_BLOCKS` | `7200` | Keep this many block files, the newest; older ones are removed. |
+| `HORIZONS` | `7200,50400,201600` | Forecast horizons in blocks (1 day, 1 week, 4 weeks), positive and strictly increasing. The forecast runs to the largest one, and takes each as a 32-bit block count: the start block plus the largest horizon must stay below 2^32. |
+| `OUT_DIR` | `/data` | Where every file goes, temporary files included. Under Compose keep `/data` or a folder in it: the root filesystem is read-only and only `/data` is kept. The health check reads `OUT_DIR` as given, so do not set it to spaces only. |
 | `BIN` | `/usr/local/bin/dtaostats-native-s3` | The native binary. The image sets `/app/bin/dtaostats-native-s3`. |
 | `SIM_CMD` | empty | Empty runs `<BIN> simulate`. `off` runs no forecast and no read for it. |
-| `SIM_MAX_SECONDS` | `21600` | A forecast run still going after this many seconds is stopped and counts as failed. |
-| `POLL_SECONDS` | `3` | Seconds between two reads of the finalized head. |
-| `MAX_CALLS_PER_BLOCK` | `10` | HTTP posts allowed for one block; reaching it skips the block. |
+| `SIM_MAX_SECONDS` | `21600` | A forecast run found still going after this many seconds is stopped and counts as failed. |
+| `POLL_SECONDS` | `3` | Seconds to wait before reading the finalized head again when there was no new block; after a written block the loop reads again at once. |
+| `MAX_CALLS_PER_BLOCK` | `10` | HTTP posts allowed for one block; a block that needs more is skipped. If only the gamma add-on read hits the cap, the block file is still written and the forecast starts without the add-on. |
 | `CATCHUP_MAX_BLOCKS` | `100` | Missed blocks up to this distance are read in order, each at its own hash; further behind, the loop jumps to the head with one `WARN`. 0 and 1 always jump. |
-| `BATCH_REQUESTS` | `32` | JSON-RPC requests in one HTTP post at most. |
+| `BATCH_REQUESTS` | `32` | At most this many JSON-RPC requests in one storage post or key-page post. The block-information post is always one post (8 or 9 requests with today's item list). |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARN` or `ERROR`. |
 | `MAX_BLOCKS` | `0` | Stop after this many block files; 0 = no limit. |
 | `MAX_CALLS` | `0` | A cap on the HTTP posts of the whole run; the loop stops before passing it. 0 = no limit. |
@@ -221,38 +362,38 @@ projection. Compose passes them the same way. Run by hand, the options `--alpha-
 
 ## Resources and node use
 
-Measured with a stand-in node serving recorded main-network storage. A post is one HTTP round trip
-and can carry several JSON-RPC requests.
+Measured with a stand-in node serving recorded main-network storage, unless the row says otherwise.
+A post is one HTTP round trip and can carry several JSON-RPC requests.
 
 | What | Measured | How |
 |---|---|---|
 | One block at the head | 3 posts, 34 requests; 895,754 B sent, 1,131,265 B received (about 2.03 MB) | One block after the loop reached the head |
-| First block, or the head after a jump | 3 posts, 33 requests | Reading a new head |
-| A missed block within the catch-up limit | 2 posts, 32-33 requests | Each block read at its own hash |
-| A block that starts a forecast | 4 posts, 34 requests; 4,599 B more sent, 4,747 B more received | Against the steady block |
-| A poll with no new block | 1 post; 70 B sent, 102 B received | The same finalized head polled again |
-| Time per block | median 0.349 s, maximum 0.411 s | The loop following the stand-in; the node's own response time not included |
-| Block files | 242,804-242,855 B each; about 1.75 GB for 7,200 files | File sizes times the default retention |
-| Loop memory | 35.9 MiB | Following blocks with the forecast off |
-| Rebuild with the crates cached | 8 s | Offline, the dependency layer reused |
-| Forecast time to each horizon | 1 day: 3.5 min; 1 week: 31.8 min; 4 weeks: 146.2 min | One run from a recorded block, one core of a shared machine (load average about 8-11), an earlier build of the same forecast |
+| The first block after a start or after a frozen period | 3 posts, 33 requests | From the code: the same reads without the request for a block hash |
+| A missed block within the catch-up limit | 2 posts, 32-33 requests | From the code: each block read at its own hash, with no head read |
+| A block that starts a forecast | one more post with one request | From the code: the gamma add-on, when the start state has gamma targets |
+| A poll with no new block | 1 post | From the code: the finalized head read again |
+| Time per block | @BLOCK_SECONDS_LIVE@ | The `s=` field of the block lines on a live node |
+| Block files | @BLOCK_FILE_KB@ each, times the retention (7,200 by default) | A live block file |
+| Loop memory | @LOOP_RSS_MIB@ | The loop following a live node |
+| Forecast time to each horizon | 1 day: 3.5 min; 1 week: 31.8 min; 4 weeks: 146.2 min | One run from a recorded block, one core of a shared machine, an earlier build of the same forecast (binary sha12 `bb4c4508af18`) |
 | Forecast memory | peak 158.6 MiB | The same run |
 
 Compose limits the service to 4 CPUs and `2g` of memory; the in-memory `/tmp` can use `256m` of
 it. The container runs as a non-root user, with a read-only root filesystem, no capabilities and
-no new privileges; the loop writes only to `/data`.
+no new privileges; the loop writes only to `/data` (and the in-memory `/tmp`).
 
 ## Why our numbers differ
 
-For the 15 original keys at the default settings, the Python program's README section "Why our
-numbers differ" applies. For the native keys:
+For the 15 original keys at the default settings, this program ports the Python program's formulas
+(the comparison is under "How we know it is exact"); `yield_4wpct` is null here. For the native
+keys:
 
 | Key | How to read the native value |
 |---|---|
 | `next` | Balances after the next block's start hook, including any epoch payout. A pending balance can shrink on a block that also accrues new emissions. |
 | `sim.none.<horizon>.alpha_yield_pct` | Validator alpha drained during the horizon, as a percentage of the opening staked alpha base. The site's four-week alpha yield is 28 times its opening day rate; the native four-week value follows the simulated epochs. |
-| `sim.none.<horizon>.price_drop_pct` | The fall of the pool's spot price, in percent. The site's price drops and its net four-week yield assume that all newly credited root alpha is sold at each epoch, an upper bound on sales. The native forecast assumes nobody sells, so expect a smaller drop. Protocol buys and gamma conversions can still move the price. |
-| `drain_note` | Marks the subnets where, under null consensus with no UID holding stake, the drain goes to miners. This matters when a drained balance is read as validator yield. |
+| `sim.none.<horizon>.price_drop_pct` | The fall of the pool's spot price, in percent. The site's price drops and its net four-week yield assume that all newly credited root alpha is sold at each epoch, an upper bound on sales. The native forecast assumes nobody sells, so under comparable conditions expect a smaller drop. Protocol buys and gamma conversions can still move the price. |
+| `drain_note` | Set on every subnet with Null epoch consensus: there, if no UID holds stake, the drain goes to miners. The note does not check the stake itself. This matters when a drained balance is read as validator yield. |
 
 A worked example, from a saved 720-block forecast that starts at block 9,631,888, for subnet 17:
 
@@ -267,42 +408,75 @@ A worked example, from a saved 720-block forecast that starts at block 9,631,888
 
 This checks the arithmetic of the published numbers, not the model behind them.
 
-## Moving to a new subtensor release
+## Merging a subtensor upgrade
+
+Two tools: `tools/bump.sh` moves this crate to a new subtensor release, and
+`tools/drill/version-change.sh` rehearses what the service does when the node moves first.
 
 ```sh
-tools/bump.sh <subtensor commit> [--src <local subtensor clone>] [--offline]
+tools/bump.sh <subtensor commit, 40 hex>                      # fetches that one commit: needs the network
+tools/bump.sh <subtensor commit> --src <local subtensor clone>  # reads your clone, never fetches into it
+tools/bump.sh <subtensor commit> --src <clone> --offline      # containers with no network, cargo offline
+docker compose up --build                                     # then rebuild and restart the service
 ```
 
-It runs cargo in the pinned Rust image, so it needs Docker. With `--src` it reads that commit from
-your clone; without it, it fetches that one commit, which needs the network. `--offline` (with
-`--src`) uses no network at all and needs the crates in your cargo cache.
+`tools/bump.sh` runs cargo in the pinned Rust image, so it needs Docker. `--offline` needs the
+pinned Rust image and the crates already on this machine (Docker would otherwise try to pull the
+image). Its steps, each printed as one `STEP <x> ok` line:
 
-1. It reads subtensor's manifests and storage declarations at that commit and checks every storage
-   item we read against them (kind, hasher, key type) before changing any file. System, Balances
-   and Scheduler items come from polkadot-sdk and are listed as unchecked.
-2. It rewrites `Cargo.toml` to follow subtensor's pins and patches, rebuilds `Cargo.lock` from
-   subtensor's own lock file, builds the binary, and stops if its runtime spec is not the one in the
-   runtime source.
-3. It runs the unit tests and `tests/run.sh`. When the spec changed, the recorded pairs no longer
-   apply: it skips them and prints the one command that records a new pair on your own node. It
-   ends with a summary of what changed and what is left to do.
+- a. It reads subtensor's `Cargo.toml`, `Cargo.lock`, the manifests of its vendored patch crates
+  and the runtime and pallet sources at that commit, and the new runtime's spec version.
+- b. It re-derives, from those sources, the storage declarations of every item listed in the golden
+  fixtures' decls files and the recorder's item lists (these include every item of the loop's own
+  decls files), and stops if an item changed its kind, hasher or key type, or is gone. This runs
+  before any file of ours changes. System, Balances and Scheduler items and lines marked SKIP are
+  listed as unchecked; the gamma add-on's keys, which the loop builds in code, are not checked.
+- c. It rewrites `Cargo.toml`: every subtensor revision becomes the new commit, the polkadot-sdk
+  fork and revision follow subtensor's, and the `[patch]` tables are regenerated from subtensor's.
+- d. It rebuilds `Cargo.lock` from subtensor's own lock file, pruned by cargo to our graph, and
+  stops if unused patch entries remain.
+- e. It builds the binary and stops unless `version` reports the spec version of the runtime source.
+- f. It runs the Rust tests (`cargo test`) and `tests/run.sh` with the new binary. When the spec
+  changed, the recorded pairs no longer apply: it runs `tests/run.sh` without the binary, so they
+  are skipped.
+- g. When the spec changed, it lists the source lines that name the old spec, for review, and
+  prints the one command that records a new pair on your own node (`tools/bump/record-golden.sh`);
+  it never runs it.
+- h. It ends with `BUMP_SUMMARY` and what changed and what is left to do.
 
 Then rebuild and restart the service: `docker compose up --build` (@REBUILD_CMD_CONFIRMED@). A plain
 `docker compose up` keeps the image with the old binary. The rebuild needs the network even after an
 `--offline` bump: a new `Cargo.lock` makes Docker fetch the crates again.
 
-The first problem stops it with one line, `BUMP STOP at step <x>: <what to check>`, and exit code 1.
-Every stop, Ctrl-C and TERM included, first puts `Cargo.toml` and `Cargo.lock` back byte for byte,
-so a failed bump leaves the repository as it was. Run at the current pin, it changed nothing: both
-Cargo files, the 6 declaration files and the binary came out byte-equal (64 s with a warm cache).
-Started with `&` from a script (a shell that is not interactive), it inherits SIGINT ignored, so an
-interrupt does not stop it; TERM and HUP do.
+The first problem stops the bump with one line, `BUMP STOP at step <x>: <what to check>`, and exit
+code 1; a wrong command line exits 2 before anything changes. Once a step has changed `Cargo.toml`
+and `Cargo.lock`, a stop, Ctrl-C, TERM, HUP or a reader of its output that quits first tries to put
+them back byte for byte, and says whether it could; the copies stay in
+`target/bump/<sha12>/before/` (a KILL cannot be caught: restore from there, or with
+`git checkout -- Cargo.toml Cargo.lock`). Run at the current pin, it
+changed nothing: both Cargo files, the 6 declaration files and the binary came out byte-equal (64 s
+with a warm cache). Started with `&` from a script (a shell that is not interactive), it inherits
+SIGINT ignored, so an interrupt does not stop it; TERM and HUP do.
+
+The drill needs Docker and an image named `coldev-p3-drill-native`:
+
+```sh
+docker build -t coldev-p3-drill-native .   # the crate download needs the network unless Docker has it cached
+tools/drill/version-change.sh
+```
+
+It starts a stand-in node on 127.0.0.1 that serves the golden-2 fixture as a chain, one block every
+12 s, and the compose service against it with no build and no pull. It waits for the first file and
+a healthy service, then makes the node report runtime spec 498: it checks that `dtaostats.json` is
+marked stale with a reason and a fix, that no new block file is written, that the service turns
+unhealthy and that it is not restarted. Then the node reports 497 again, and it checks that output
+resumes and the service is healthy again, still with no restart. It removes the service and its
+volume at the end, and exits 0 when every check passed.
 
 ## Logs, and when something goes wrong
 
-`docker compose logs -f native` shows the loop's lines. Per block: `block=<H> rows=<subnets>
-calls=<posts> MB=<sent + received> s=<seconds> read_s=... compute_s=... sim_age=<blocks since the
-forecast's base block> meter=<equal>/<subnets> flags=...`. `DEBUG` adds the stage timings.
+`docker compose logs -f native` shows the loop's lines (the per-block line is under "For the
+owners" above).
 
 The latest file is marked stale (`meta.stale`, with `stale_reason`, `stale_since` and `stale_fix`)
 in three cases. The health check then fails, the process stays up, and no new block file is written.
@@ -310,13 +484,12 @@ in three cases. The health check then fails, the process stays up, and no new bl
 | Cause | What the loop does |
 |---|---|
 | The node refuses with HTTP 403 or 429 | One `ERROR`; it sends no more requests. Fix the node's rate limit, then `docker compose restart native`. |
-| The node runs another runtime spec | One `ERROR` naming `tools/bump.sh`; it checks again at each new finalized head and resumes by itself, with one `INFO` line, once the node runs spec 497 again. |
+| The node runs another runtime spec | One `ERROR` naming `tools/bump.sh`; no replay, no new block file and no new forecast. It checks again at each new finalized head and resumes by itself, with one `INFO` line, once the node runs spec 497 again. |
 | The binary gives no usable `version` answer | One `ERROR`; it asks again at every poll and logs one `INFO` line when the binary answers. |
 
-In a rehearsal on a stand-in node that switched to spec 498 and back, the file was marked stale
-after 11 s and the service turned unhealthy at 84 s; after the switch back, output resumed in 12 s
-and the service was healthy in 30 s, with no restart. Blocks finalized while the file is stale are
-never filled in afterwards.
+In the drill, the file was marked stale 11 s after the node switched to spec 498 and the service
+turned unhealthy at 84 s; after the switch back, output resumed in 12 s and the service was healthy
+in 30 s, with no restart. Blocks finalized while the file is stale are never filled in afterwards.
 
 A node that does not answer gives `WARN` lines and retries, waiting up to 60 s; a block that fails
 3 times is skipped. Requests go straight to `NODE_URL`: no proxy from the environment, no redirect.
@@ -327,13 +500,17 @@ failure up to 1 h.
 
 ```sh
 tests/run.sh [<binary>]
+cargo test --release --locked
 ```
 
-It runs every offline suite with the network cut (`unshare -rn`), and with a binary also the two
-recorded pairs: 9 suites, 245 tests in all. `tools/drill/version-change.sh` rehearses a runtime version change
-end to end with Docker against a stand-in node on 127.0.0.1 (its header says how to build the image
-for it). The stand-in never renews the TAO/USD price feed, so on it a forecast refuses to start
-after about 300 blocks; the drill stays shorter than that.
+`tests/run.sh` runs the offline Python and shell suites with the network cut (`unshare -rn`, or
+inside a namespace that has only loopback), and with a binary also the two recorded pairs: 9
+suites, 245 tests in all. Without a binary the recorded pairs and the tests that run the binary are
+skipped. The terms suite's comparison with the Python program's golden-2 file runs only when
+`P2_GOLDEN2_JSON` names that file. The Rust tests run separately, with `cargo test`. The drill
+above runs against a prebuilt image. The stand-in never renews the TAO/USD price feed, so on it a
+forecast refuses to start once the recorded feed is older than the chain's limit of 300 blocks; the
+drill stays shorter than that.
 
 ## Dependencies
 
@@ -352,13 +529,14 @@ and the loop's own files.
   `INFO` line at start says so. The test suites run with the network cut on the host.
 - Only the `none` scenario (nobody sells) is forecast. Yields count aggregate drains: individual
   validator payouts, changes in activity and user trades can make a realized return differ.
-- Root dividends recycle when a subnet has no eligible root earner. How the forecast spots a
-  recycle, and how it treats later drains without an earner, are assumptions still to be proven.
-  The basket recycle check could reject a correct block whose starting state holds basket entries;
-  no starting state holds any today.
-- A horizon not reached yet has null cells. A restart publishes the last complete forecast it saved
-  if it is at most 7,200 blocks old; rows stop showing a forecast more than 21,600 blocks old, even
-  while new runs keep failing.
+- Every positive root drain in the forecast is held (correction 10 undoes the chain's recycle). The
+  chain recycles a subnet's root share when no root earner qualifies (`coinbase/run_coinbase.rs`
+  lines 1075-1085); the forecast has no rule for a subnet that really has none. That is future work.
+- The seed does not read the basket queue, so a forecast starts with it empty; the basket recycle
+  check could reject a correct block if a starting state held basket entries.
+- Before the first forecast result, rows have no `sim`; a horizon not reached yet has null cells.
+  A restart publishes the last complete forecast it saved if it is at most 7,200 blocks old; rows
+  stop showing a forecast more than 21,600 blocks old, even while new runs keep failing.
 
 ## Next steps
 
@@ -367,4 +545,5 @@ and the loop's own files.
 - A rehearsal of moving down one subtensor release.
 - Faster cold starts: prefix reads on the owner's own node, and a seed of the full state.
 - The payee side (who receives each payout) and the forecast CSV.
+- A rule for subnets with no eligible root earner in the forecast.
 - @NULL_EMISSION_KEYS@
