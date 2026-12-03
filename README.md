@@ -53,8 +53,35 @@ blocks. Each file is written whole under a temporary name, then renamed into pla
 - **The original keys.** At the shared default settings, the file was compared with the Python
   program's file at the same block: @PARITY_DEFAULTS@.
 
-The forecast (`sim`) is a model, not a measurement, and no backtest has checked it yet.
+The forecast (`sim`) is a model, not a measurement, and no backtest has checked it yet; the
+cross-check below compares it with the Python program's forecast of the same model.
 [docs/design.md](docs/design.md) says what it assumes, what "exact" covers and how restarts work.
+
+## Cross-check with the Python program
+
+The Python program forecasts the same case, nobody sells, with its own code. Both forecasts were
+run from the same recorded block, @CROSSCHECK_BLOCK@, and compared subnet by subnet at each
+horizon. "Equal" counts the subnets within the tolerance; "Max difference" gives the largest
+difference in percentage points (pp), its relative size and the subnet:
+
+| Horizon | Fields compared | Equal | Max difference | Tolerance |
+|---|---|---|---|---|
+@CROSSCHECK_TABLE@
+
+Integers are compared exactly, where both files carry them. `alpha_yield_pct` must agree to a
+relative 1e-13; `price_drop_pct`, which can be close to 0, to 1e-13 percentage points plus a
+relative 1e-13. To reproduce the table from the forecast file and the Python program's compare
+file for each horizon:
+
+```sh
+@CROSSCHECK_CMD@
+```
+
+`tools/crosscheck.py` uses only the Python standard library and no network. It prints the table,
+a `NOTE` line for anything it did not compare, and last `CROSSCHECK_SUMMARY ... PASS` or `FAIL`
+(exit code 0 or 1; 2 with one `CROSSCHECK REFUSED` line when a file cannot be used). Agreement
+shows that the two programs compute the same model; whether the model is right is for the
+backtest (see Next steps).
 
 ## What is in the file
 
@@ -65,6 +92,80 @@ strings); `next`, the counters after the next block's start, including any epoch
 count written as text: `7200`, `50400`, `201600` by default), null with a `reason` until reached;
 and `drain_note` where it applies. `meta` gives the forecast's base block (`sim_block`), its age
 (`sim_age_blocks`) and the stale fields.
+
+## Default projection
+
+The forecast's one scenario, `none`, is the chain's own rules with no trade added:
+
+- At a drain the chain makes no trade. A subnet's root alpha accrues as pending root dividends
+  while the total moving price of the subnets that receive emissions is above 1, and is recycled
+  otherwise (`coinbase/run_coinbase.rs` lines 398-406; the price test is at lines 581-590). A root
+  dividend is credited into the validator's basket as it is, with no swap, no fee and no sell
+  pressure (`staking/basket_flush.rs` lines 408-419).
+- A basket is redeemed only when a staker calls `claim_root`; nothing swaps it by itself
+  (`coinbase/block_step.rs` line 34). That call is where the sale happens, and it is recorded in
+  `SubnetRootSellTao` (`staking/claim_root.rs` lines 908-911).
+
+The paths are under `pallets/subtensor/src/` at the subtensor commit pinned in `Cargo.toml`. In the
+forecast nobody calls `claim_root`, unstakes or trades.
+
+Each forecast lists what it assumes, in the program's words, in `meta.assumptions` of the file that
+`simulate` writes (the loop publishes only the numbers from it). The loop always runs it with the
+start block's price feed kept up and the epoch corrections on, and then the list is:
+
+1. Every value names its phase: start prices are read on the starting state before any block runs,
+   later prices after the block's subtensor start hook and the forecast's own writes.
+2. No discretionary sales: miners and validators keep their alpha, and root dividends stay unsold.
+3. A fixed stand-in block author receives the pool fees.
+4. No user transactions; governance and owner parameters stay as at the start block; queued
+   scheduler and encrypted calls are logged, never run.
+5. The chain's own epoch schedule runs as recorded, with its per-block cap and deferral; every
+   epoch slot is taken as consistent.
+6. Gamma conversion runs as chain code inside the block, on the recorded inputs.
+7. The runtime code is fixed at the compiled spec version; no upgrade inside the horizon.
+8. The TAO/USD price feed is sent again after every block's subtensor start hook, with the start
+   block's value. (Run by hand, `simulate --oracle frozen` keeps the start record instead, so it
+   ages out.)
+
+The rest are the epoch corrections. A starting state holds no neuron state, so on it the chain's
+own epoch would pay server alpha to nobody, recycle the whole root share and set the miner burned
+ratio to 0. The forecast corrects for that with named writes, each counted in `meta.corrections`
+of its file (run by hand, `simulate --corrections off` runs the chain's epoch as it is):
+
+9. Server and root pending emission are set aside every block, so the epoch with no neurons pays
+   and recycles none of them.
+10. At a drain, the drain block's own server and root amounts are set aside and the root recycle
+    is undone.
+11. The miner burned ratio is held at its start-block value.
+12. At a drain, the withheld miner share of the set-aside server alpha is recycled or burned as the
+    subnet's recycle-or-burn setting says (unset means burn); the rest is alpha held.
+13. Root dividends are alpha held, unsold.
+14. After a drain correction, the stored root proportion is recomputed from the corrected alpha
+    outstanding.
+15. Validator alpha that the epoch with no neurons credits to nobody stays outstanding, as real
+    stake would.
+
+### The eight model settings
+
+They are the Python program's eight settings, with its names, values and defaults (the site's
+meaning, except `ALPHA_OUT`, which defaults to the chain's `SubnetAlphaOut`). Each is an
+environment variable and a command-line option of the loop, and the file records the values in
+force in `meta.choices`. None of them changes `observed`, `next` or the forecast, which always use
+the chain's own numbers.
+
+| Setting | Default | What it changes | How to turn it off |
+|---|---|---|---|
+| `ALPHA_OUT` | `chain`: the chain's `SubnetAlphaOut` | The original key `alpha_out` and every original key made from it | Nothing to turn off. `site` (opt-in) adds the site's fixed patch by netuid; the chain carries its own correction since runtime 446, so the patch would count it twice. |
+| `ALPHA_HELD` | `site`: `TotalAlphaStaked` + `SubnetProtocolAlpha` | `alpha_held` and the original keys made from it | `unburned`: `SubnetAlphaOut` minus `AlphaBurned` |
+| `ALPHA_BURNED` | `site`: the site's alpha_out less the site's alpha_held | `alpha_burned` and the original keys made from it | `counter`: the chain's `AlphaBurned` |
+| `ROOT_PROP` | `site`: R*w / (R*w + alpha_in + alpha_out), with the site's alpha_out | `root_prop` and the original keys made from it | `stored`: the chain's `RootProp` / 2^32 |
+| `BURN_PCT` | `site`: 0.41 x `MinerBurned` | `burnpct` | `slot`: the subnet's own miner slot of `SubnetEmissionWeights` x `MinerBurned` |
+| `YIELD_BASE` | `site` | No key of this file (it is the base of the Python program's CSV yield columns) | Nothing to turn off |
+| `ROOT_SELL` | `all` | No value: it is recorded in `meta.choices` only, and the forecast is always the case where nobody sells | `none` records the case the forecast runs |
+| `MINER_SELL` | `all` | No value, as `ROOT_SELL` | `none`, as `ROOT_SELL`. `ROOT_SELL=none` with `MINER_SELL=all` is refused at start. |
+
+So every choice beyond the chain's rules is opt-in (`ALPHA_OUT=site`) or named: the site's
+formulas in `meta.choices`, and the forecast's assumptions and corrections in its own file.
 
 ## Settings
 
@@ -96,24 +197,10 @@ same line repeats until the value is fixed.
 Run by hand (`python3 tools/loop/loop.py`), `--max-blocks`, `--max-calls` and `--no-sim` win over
 the environment. `CARGO_JOBS`, set in the shell, limits the parallel compile jobs of the build.
 
-@CHOICES_ON_MAIN@
-
-### The eight model settings
-
-They have the same names, allowed values and defaults as in the Python program (the site's meaning,
-except `ALPHA_OUT`, which defaults to the chain's `SubnetAlphaOut`), and the file records the values
-in force in `meta.choices`. Each is an environment variable and a command-line option; the option
-wins.
-
-| Setting | Values (default first) | Meaning |
-|---|---|---|
-| `ALPHA_OUT` | `chain`, `site` | `chain` = the chain's `SubnetAlphaOut`. `site` adds the site's fixed patch by netuid; the chain carries its own correction since runtime 446, so the patch would count it twice. |
-| `ALPHA_HELD` | `site`, `unburned` | `site` = `TotalAlphaStaked` + `SubnetProtocolAlpha`. `unburned` = `SubnetAlphaOut` minus `AlphaBurned`. |
-| `ALPHA_BURNED` | `site`, `counter` | `site` = the site's alpha_out less the site's alpha_held. `counter` = `AlphaBurned`. |
-| `ROOT_PROP` | `site`, `stored` | `site` = R*w / (R*w + alpha_in + alpha_out), with the site's alpha_out. `stored` = `RootProp` / 2^32. |
-| `BURN_PCT` | `site`, `slot` | `site` = 0.41 x `MinerBurned`. `slot` = the subnet's own miner slot of `SubnetEmissionWeights` x `MinerBurned`. |
-| `YIELD_BASE` | `site`, `stake` | The base of the Python program's CSV yield columns. It changes no key of this file. |
-| `ROOT_SELL`, `MINER_SELL` | `all`, `none` | Recorded in `meta.choices` only. This backend forecasts only the case where nobody sells (`sim.none`) and writes no CSV, so these change no value. `ROOT_SELL=none` with `MINER_SELL=all` is refused at start. |
+The loop also reads the eight model settings `ALPHA_OUT`, `ALPHA_HELD`, `ALPHA_BURNED`,
+`ROOT_PROP`, `BURN_PCT`, `YIELD_BASE`, `ROOT_SELL` and `MINER_SELL`, described under Default
+projection. Run by hand, the options `--alpha-out` to `--miner-sell` win over the environment.
+@CHOICES_IN_COMPOSE@
 
 ## Resources and node use
 
