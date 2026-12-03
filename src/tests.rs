@@ -225,7 +225,7 @@ fn validators_keep_setting_their_weights() {
 
     // With the actor: a weight set once per epoch, so the validator stays active.
     let weights_only = sim::Actors { weights: true, ..sim::Actors::NONE };
-    let ((end, updated), cast) = run_actors(&base, &header, blocks, weights_only, last_update);
+    let ((end, updated), cast) = run_actors(&base, &header, blocks, weights_only.clone(), last_update);
     let setters = cast.weights.as_ref().expect("on");
     assert_eq!(setters.validators(), 1);
     assert!(setters.refused.is_empty(), "{:?}", setters.refused);
@@ -371,8 +371,11 @@ fn neurons_keep_registering_at_the_recent_rate() {
     });
     let dear = flat::base_from(&mut ext).expect("flat copy");
     // The same chain where a registration does not raise the burn price.
+    // (and whose two registrations burned 2 x the price now: see the counters below)
+    let counter = 1_000_000 + 2 * start_burn;
     ext.execute_with(|| {
-        pallet_subtensor::BurnIncreaseMult::<Runtime>::insert(netuid, substrate_fixed::types::U64F64::from_num(1))
+        pallet_subtensor::BurnIncreaseMult::<Runtime>::insert(netuid, substrate_fixed::types::U64F64::from_num(1));
+        pallet_subtensor::RAORecycledForRegistration::<Runtime>::insert(netuid, subtensor_runtime_common::TaoBalance::from(counter));
     });
     ext.commit_all().expect("commit");
     let flat_price = flat::base_from(&mut ext).expect("flat copy");
@@ -387,7 +390,7 @@ fn neurons_keep_registering_at_the_recent_rate() {
 
     // A steady burn price: the measured rate, 2 per `window` blocks.
     let (tao_void, n_void, _) = run_actors(&flat_price, &header, 200, sim::Actors::NONE, read).0;
-    let ((tao, n, _), cast) = run_actors(&flat_price, &header, 200, registering, read);
+    let ((tao, n, _), cast) = run_actors(&flat_price, &header, 200, registering.clone(), read);
     let r = cast.registrations.as_ref().expect("on");
     assert!(r.refused.is_empty(), "{:?}", r.refused);
     assert!((r.per_day() - 2.0 / window as f64 * 7200.0).abs() < 1e-9, "{} per day", r.per_day());
@@ -395,6 +398,22 @@ fn neurons_keep_registering_at_the_recent_rate() {
     assert_eq!(u64::from(n), u64::from(n_void) + r.registered, "each one takes a UID");
     assert!(tao > tao_void, "the burns went into the pool: {tao} vs {tao_void}");
     let steady = r.registered;
+
+    // Priced from the counters: registrations that burned what the price is now register
+    // as before; registrations that burned nothing (the owner has since raised the
+    // minimum burn, say) mean nobody pays the price now.
+    let history = |burned: u64| {
+        let recycled = [(u16::from(netuid), counter - burned)].into_iter().collect();
+        // From the subnet's registration: the two registrations above.
+        let h = sim::RegistrationHistory { block: u64::from(header.number) - window, recycled };
+        sim::Actors { registrations: true, history: Some(std::sync::Arc::new(h)), ..sim::Actors::NONE }
+    };
+    let (_, cast) = run_actors(&flat_price, &header, 200, history(2 * start_burn), read);
+    let r = cast.registrations.as_ref().expect("on");
+    assert_eq!((r.priced, r.registered), (1, steady));
+    let (_, cast) = run_actors(&flat_price, &header, 200, history(0), read);
+    let r = cast.registrations.as_ref().expect("on");
+    assert_eq!((r.priced, r.registered), (1, 0));
 
     // Each registration raises the price by 26 %: the next one waits until it has decayed
     // back to the starting price, so fewer happen and the price stays within one raise.

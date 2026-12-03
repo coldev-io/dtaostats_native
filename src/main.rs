@@ -224,10 +224,13 @@ async fn run(cmd: Cmd) -> Result<(), String> {
         }
         Cmd::Report { state, horizons, days, out, json_extras, actors } => {
             let horizons = pick_horizons(&horizons, days)?;
-            let actors = actors.parse()?;
+            let mut actors = actors.parse()?;
             let t = Instant::now();
             let (mut ext, _) = chain::load(&state).await?;
             log::info!("block #{} loaded in {:.1?}", ext.header.number, t.elapsed());
+            if !horizons.is_empty() {
+                chain::add_registration_history_from(&mut actors, &state.rpc, &mut ext).await;
+            }
             let t = Instant::now();
             let snapshot = ext.execute_with(metrics::collect);
             log::info!("{} subnets measured in {:.1?}", snapshot.subnets.len(), t.elapsed());
@@ -301,8 +304,9 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             follow::verify(state, blocks).await?
         }
         Cmd::TraceRoot { state, netuid, blocks, actors } => {
-            let actors = actors.parse()?;
+            let mut actors = actors.parse()?;
             let (mut ext, _) = chain::load(&state).await?;
+            chain::add_registration_history_from(&mut actors, &state.rpc, &mut ext).await;
             let header = ext.header.clone();
             let flat = flat::FlatExt::new(flat::base_from(&mut ext)?);
             drop(ext);
@@ -310,8 +314,9 @@ async fn run(cmd: Cmd) -> Result<(), String> {
         }
         Cmd::MetadataHash => println!("{}", metadata_hash::compute()?),
         Cmd::Backtest { state, days, out, actors } => {
-            let actors = actors.parse()?;
+            let mut actors = actors.parse()?;
             let mut ext = chain::load(&state).await?.0;
+            chain::add_registration_history_from(&mut actors, &state.rpc, &mut ext).await;
             let header = ext.header.clone();
             let from = format!("{:?}", sp_runtime::traits::Header::hash(&header));
             let flat = flat::FlatExt::new(flat::base_from(&mut ext)?);

@@ -102,6 +102,77 @@ pub async fn resolve_block(client: &WsClient, number: Option<u32>) -> Result<(H2
     Ok((hash, header.number))
 }
 
+/// The registration counters (`RAORecycledForRegistration`) of every subnet
+/// [`crate::sim::REGISTRATION_HISTORY_BLOCKS`] blocks before the state's block, from the
+/// node: the registrations actor prices recent registrations with them (DESIGN.md,
+/// "Actors in the forecast"). A lite node keeps the state of its last 2000 blocks; for
+/// an older block the node must be an archive.
+pub async fn registration_history(client: &WsClient, ext: &mut Ext) -> Result<crate::sim::RegistrationHistory, String> {
+    use codec::Decode;
+    use sp_core::storage::{StorageChangeSet, StorageKey};
+    let head = ext.header.number;
+    let block = head.checked_sub(crate::sim::REGISTRATION_HISTORY_BLOCKS).ok_or("chain too short")?;
+    let (hash, _) = resolve_block(client, Some(block)).await?;
+    let netuids: Vec<u16> = ext.execute_with(|| {
+        pallet_subtensor::Pallet::<Runtime>::get_all_subnet_netuids().into_iter().map(u16::from).collect()
+    });
+    let keys: Vec<StorageKey> = netuids
+        .iter()
+        .map(|&n| {
+            StorageKey(pallet_subtensor::RAORecycledForRegistration::<Runtime>::hashed_key_for(
+                subtensor_runtime_common::NetUid::from(n),
+            ))
+        })
+        .collect();
+    let sets: Vec<StorageChangeSet<H256>> = client
+        .request("state_queryStorageAt", rpc_params![keys.clone(), hash])
+        .await
+        .map_err(|e| format!("registration counters at #{block}: {e}"))?;
+    let values: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = sets
+        .into_iter()
+        .flat_map(|set| set.changes)
+        .filter_map(|(key, data)| Some((key.0, data?.0)))
+        .collect();
+    let recycled = netuids
+        .iter()
+        .zip(&keys)
+        .map(|(&n, key)| {
+            let value = values.get(&key.0).map_or(Ok(0), |v| u64::decode(&mut &v[..]));
+            value.map(|v| (n, v)).map_err(|e| format!("registration counter of sn{n}: {e}"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(crate::sim::RegistrationHistory { block: u64::from(block), recycled })
+}
+
+/// [`registration_history`] for the actors that need it; on failure the actors run
+/// without it (and say so).
+pub async fn add_registration_history(actors: &mut crate::sim::Actors, client: &WsClient, ext: &mut Ext) {
+    if !actors.registrations {
+        return;
+    }
+    match registration_history(client, ext).await {
+        Ok(h) => {
+            log::info!("registration counters read at #{} for {} subnets", h.block, h.recycled.len());
+            actors.history = Some(std::sync::Arc::new(h));
+        }
+        Err(e) => {
+            log::warn!("{e}");
+            actors.history = None;
+        }
+    }
+}
+
+/// [`add_registration_history`] from the node at `rpc`.
+pub async fn add_registration_history_from(actors: &mut crate::sim::Actors, rpc: &str, ext: &mut Ext) {
+    if !actors.registrations {
+        return;
+    }
+    match ws_client(rpc).await {
+        Ok(client) => add_registration_history(actors, &client, ext).await,
+        Err(e) => log::warn!("registration counters: node at {rpc} not reachable ({e})"),
+    }
+}
+
 async fn load_snapshot(path: &Path) -> Result<Ext, String> {
     log::info!("loading state from snapshot {}", path.display());
     let ext = Builder::<Block>::new()

@@ -161,7 +161,7 @@ pub fn next_block_with(parent: &Header, actions: impl FnOnce(u64)) -> Header {
 /// The chain's actors that keep acting in the simulated blocks besides the runtime's hooks
 /// (DESIGN.md, "Actors in the forecast"). Trading is never among them: the scenarios'
 /// sales are the only trades.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Actors {
     /// The TAO/USD oracle keeps feeding, at its cadence: without a feed younger than
     /// `TAO_USD_PRICE_MAX_AGE` (300 blocks) gamma emission stops converting.
@@ -177,17 +177,32 @@ pub struct Actors {
     /// registrations (`burned_register`: the burn buys alpha that is recycled, the TAO
     /// stays in the pool), with the chain's burn price adjustment running.
     pub registrations: bool,
+    /// The registration counters some blocks before the start (from the node), which
+    /// give the price the recent registrations paid; see [`Registrants`].
+    pub history: Option<std::sync::Arc<RegistrationHistory>>,
 }
+
+/// `RAORecycledForRegistration` per subnet at an earlier block: with the counters at the
+/// start, the TAO that the registrations since then burned.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegistrationHistory {
+    pub block: u64,
+    pub recycled: BTreeMap<u16, u64>,
+}
+
+/// How far back the registration counters are read: a lite node keeps the state of its
+/// last 2000 blocks.
+pub const REGISTRATION_HISTORY_BLOCKS: u32 = 1800;
 
 impl Default for Actors {
     fn default() -> Self {
-        Self { oracle: true, tao_usd: None, weights: true, registrations: true }
+        Self { oracle: true, tao_usd: None, weights: true, registrations: true, history: None }
     }
 }
 
 impl Actors {
     /// The chain in a void: only the hooks run.
-    pub const NONE: Actors = Actors { oracle: false, tao_usd: None, weights: false, registrations: false };
+    pub const NONE: Actors = Actors { oracle: false, tao_usd: None, weights: false, registrations: false, history: None };
 
     /// "oracle,weights,registrations" (the default, = "all") or "none".
     pub fn parse(text: &str, tao_usd: Option<f64>) -> Result<Actors, String> {
@@ -235,7 +250,7 @@ impl Actors {
         ActorSet {
             oracle: if self.oracle { OracleFeeder::new(self.tao_usd) } else { None },
             weights: self.weights.then(WeightSetters::new),
-            registrations: self.registrations.then(Registrants::new),
+            registrations: self.registrations.then(|| Registrants::new(self.history.as_deref())),
         }
     }
 }
@@ -299,14 +314,22 @@ const REGISTRATION_WINDOW_MIN: u64 = 1000;
 /// recycles the alpha, locks any collateral share, prunes the lowest-scoring UID and
 /// raises the burn price, and the hook decays it again.
 ///
-/// Demand answers the price: a registration waits while the burn price is above what it
-/// was at the start. Every registration raises the price, so a subnet registers at the
-/// measured rate or at the rate the price decay allows back to its starting level,
-/// whichever is lower (`ln 2 / (half-life · ln mult)` per block at the floor). Without
-/// this, a fixed rate above that pushes the burn up without bound.
+/// Demand answers the price: a registration waits while the burn price is above the
+/// price the recent registrations paid. That price comes from the registration counters
+/// (`RAORecycledForRegistration`, the burned share) [`REGISTRATION_HISTORY_BLOCKS`]
+/// blocks before the start and at the start: the TAO they burned, divided by the burned
+/// share and by the registrations of that window. Without counters from before the start
+/// (no node to ask), or without a registration in that window, the reference is the
+/// burn price at the start. Every registration raises the price, so a subnet registers
+/// at the measured rate or at the rate the price decay allows back to that reference,
+/// whichever is lower (`ln 2 / (half-life · ln mult)` per block). Without this, a fixed
+/// rate above that pushes the burn up without bound, and a subnet whose owner has just
+/// raised the minimum burn far above what its registrants paid would keep registering.
 pub(crate) struct Registrants {
-    /// (subnet, registrations per block, accumulated fraction, burn price at the start)
+    /// (subnet, registrations per block, accumulated fraction, price registrants pay)
     subnets: Vec<(NetUid, f64, f64, u64)>,
+    /// Subnets whose price comes from the counters.
+    pub(crate) priced: usize,
     pub(crate) waited: u64,
     keys: u64,
     pub(crate) registered: u64,
@@ -323,8 +346,16 @@ fn registrant_key(index: u64, role: u8) -> AccountId {
 }
 
 impl Registrants {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(history: Option<&RegistrationHistory>) -> Self {
         let now = u64::from(frame_system::Pallet::<Runtime>::block_number());
+        let history = history.filter(|h| h.block < now);
+        if history.is_none() {
+            log::warn!(
+                "actors: no registration counters from before the start; registrations wait only for the burn \
+                 price to fall back to its level at the start"
+            );
+        }
+        let mut priced = 0;
         let mut subnets = vec![];
         for netuid in SubtensorModule::get_all_subnet_netuids() {
             if netuid.is_root() {
@@ -341,12 +372,24 @@ impl Registrants {
                 .filter(|&b| b > from && b <= now)
                 .count();
             if count > 0 {
+                let mut price = u64::from(SubtensorModule::get_burn(netuid));
+                if let Some(h) = history {
+                    let recent = st::BlockAtRegistration::<Runtime>::iter_prefix_values(netuid)
+                        .filter(|&b| b > h.block && b <= now)
+                        .count();
+                    if recent > 0 {
+                        let then = h.recycled.get(&u16::from(netuid)).copied().unwrap_or(0);
+                        let burned = u64::from(st::RAORecycledForRegistration::<Runtime>::get(netuid)).saturating_sub(then);
+                        let lock = f64::from(st::CollateralLockShare::<Runtime>::get(netuid)) / f64::from(u16::MAX);
+                        price = (burned as f64 / (1.0 - lock).max(0.05) / recent as f64) as u64;
+                        priced += 1;
+                    }
+                }
                 // Start half way to the first registration.
-                let burn = u64::from(SubtensorModule::get_burn(netuid));
-                subnets.push((netuid, count as f64 / window as f64, 0.5, burn));
+                subnets.push((netuid, count as f64 / window as f64, 0.5, price));
             }
         }
-        Self { subnets, waited: 0, keys: 0, registered: 0, tao: 0.0, refused: BTreeMap::new(), new: vec![] }
+        Self { subnets, priced, waited: 0, keys: 0, registered: 0, tao: 0.0, refused: BTreeMap::new(), new: vec![] }
     }
 
     /// Registrations per day over all subnets, at the measured rates.
@@ -357,10 +400,10 @@ impl Registrants {
     fn in_block(&mut self, _n: u64) {
         use frame_support::traits::fungible::Mutate;
         for i in 0..self.subnets.len() {
-            let (netuid, rate, _, start_burn) = self.subnets[i];
+            let (netuid, rate, _, price) = self.subnets[i];
             self.subnets[i].2 += rate;
             while self.subnets[i].2 >= 1.0 {
-                if u64::from(SubtensorModule::get_burn(netuid)) > start_burn {
+                if u64::from(SubtensorModule::get_burn(netuid)) > price {
                     // Too dear for now: the next registration waits for the price to decay.
                     self.subnets[i].2 = 1.0;
                     self.waited += 1;
@@ -392,10 +435,11 @@ impl Registrants {
     fn summary(&self) -> String {
         let refused: u64 = self.refused.values().sum();
         let mut out = format!(
-            "{} registrations on {} subnets ({:.0}/day measured; {} block-waits for the price), {:.1} TAO burned",
+            "{} registrations on {} subnets ({:.0}/day measured, {} priced from the counters; {} block-waits for the price), {:.1} TAO burned",
             self.registered,
             self.subnets.len(),
             self.per_day(),
+            self.priced,
             self.waited,
             self.tao
         );

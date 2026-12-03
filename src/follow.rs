@@ -499,13 +499,9 @@ async fn follow(
                 jobs.retain(|j| !j.is_finished());
                 let due = last_start.is_none_or(|t| t.elapsed() >= schedule.every);
                 if !horizons.is_empty() && due && jobs.len() < schedule.jobs {
-                    jobs.push(start_forecast(
-                        &mut ext,
-                        horizons.to_vec(),
-                        schedule.actors,
-                        slot.clone(),
-                        saved.clone(),
-                    )?);
+                    let mut actors = schedule.actors.clone();
+                    chain::add_registration_history(&mut actors, &client, &mut ext).await;
+                    jobs.push(start_forecast(&mut ext, horizons.to_vec(), actors, slot.clone(), saved.clone())?);
                     last_start = Some(Instant::now());
                 }
                 publish(&mut ext, hash, &slot, output);
