@@ -55,6 +55,10 @@ pub struct StateArgs {
     /// Snapshot file to load instead of asking the node.
     #[arg(long)]
     pub snapshot: Option<PathBuf>,
+    /// State written by `scripts/fetch_state.py` (for past blocks a lite node no longer
+    /// keeps), instead of asking the node.
+    #[arg(long, conflicts_with = "snapshot")]
+    pub pairs: Option<PathBuf>,
     /// Fetch the complete state (every key) instead of the storage items the runtime
     /// declares minus the large ones it never reads during a block. Needed by `verify`.
     #[arg(long)]
@@ -157,6 +161,9 @@ fn at_block(mut ext: Ext) -> Ext {
 pub async fn load(args: &StateArgs) -> Result<(Ext, PathBuf), String> {
     if let Some(path) = &args.snapshot {
         return Ok((load_snapshot(path).await?, path.clone()));
+    }
+    if let Some(path) = &args.pairs {
+        return Ok((load_pairs(path)?, path.clone()));
     }
 
     let client = ws_client(&args.rpc).await?;

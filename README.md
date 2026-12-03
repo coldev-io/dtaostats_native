@@ -127,6 +127,23 @@ there): 1d, 7d and 28d keep the original keys (`yield_per_day`, `price_drop_one_
 `meta.forecast_from_block` gives the start block of each. `none` turns the forecast off.
 A run lasts as long as its longest horizon needs (6.5-8 minutes per simulated day).
 
+### Actors in the forecast
+
+The forecast excludes trading, but it does not run the chain in a void. Two actors that
+reach the chain through extrinsics keep acting inside every simulated block, through the
+pallet's own call code.
+* The TAO/USD oracle feeds its last price every 25 blocks, as on finney. Without it,
+  gamma emission stops converting 300 blocks in.
+* Each active validator re-sets its last weights once per epoch. Without that, every
+  validator would fall out of consensus after the activity cutoff.
+
+Everything else that comes from users is left out, each for a stated reason, with its
+measured effect: trades and root claims are trading; registrations swap TAO into the pool;
+owner, take and childkey changes are decisions nobody can foresee. `DTAOSTATS_ACTORS`
+(`oracle,weights` by default, `none` for hooks only) and `DTAOSTATS_TAO_USD` change this.
+The table of behaviours, choices, alternatives and measured effects is in DESIGN.md,
+"Actors in the forecast".
+
 ### Full stack with the frontend
 
 Full stack with the frontend (dtaostats_frontend), from the directory holding both:
@@ -179,6 +196,8 @@ full-state snapshot).
 ```sh
 dtaostats-native serve   [--horizons 1d,7d,28d] [--out out] # follow the chain (Docker default)
 dtaostats-native report  [--at N] [--horizons 1d] [--out out] # one block, then exit (28d: hours)
+dtaostats-native report  --pairs FILE --horizons 1d,7d,28d  # a past block fetched by scripts/fetch_state.py
+                         [--actors oracle,weights|none] [--tao-usd 400]   # (also serve, backtest, trace-root)
 dtaostats-native health  [--out out] [--max-behind 50]      # exit 1 if the output is stale or old
 dtaostats-native backtest --pairs FILE --days 6             # simulate from a past block (DESIGN.md)
 dtaostats-native verify  [--at N] --blocks 50               # re-execute real blocks, check roots

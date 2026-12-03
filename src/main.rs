@@ -158,9 +158,6 @@ enum Cmd {
     Backtest {
         #[command(flatten)]
         state: chain::StateArgs,
-        /// Start state written by `scripts/fetch_state.py` (instead of the state options).
-        #[arg(long)]
-        pairs: Option<PathBuf>,
         #[arg(long, default_value_t = 7)]
         days: u32,
         #[arg(long, default_value = "backtest")]
@@ -311,12 +308,9 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             print!("{}", sim::trace_root_dividends(flat, &header, netuid.map(Into::into), blocks, &actors));
         }
         Cmd::MetadataHash => println!("{}", metadata_hash::compute()?),
-        Cmd::Backtest { state, pairs, days, out, actors } => {
+        Cmd::Backtest { state, days, out, actors } => {
             let actors = actors.parse()?;
-            let mut ext = match pairs {
-                Some(path) => chain::load_pairs(&path)?,
-                None => chain::load(&state).await?.0,
-            };
+            let mut ext = chain::load(&state).await?.0;
             let header = ext.header.clone();
             let from = format!("{:?}", sp_runtime::traits::Header::hash(&header));
             let flat = flat::FlatExt::new(flat::base_from(&mut ext)?);

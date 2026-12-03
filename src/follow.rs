@@ -275,7 +275,7 @@ fn newest_full_snapshot(dir: &std::path::Path) -> Option<(u32, PathBuf)> {
 /// up by importing blocks, else a fresh one from the node.
 async fn initial_state(state: &StateArgs, head: u32) -> Result<Ext, String> {
     let full = StateArgs { full: true, ..state.clone() };
-    if state.snapshot.is_none() && state.at.is_none() {
+    if state.snapshot.is_none() && state.pairs.is_none() && state.at.is_none() {
         if let Some((n, path)) = newest_full_snapshot(&state.cache_dir) {
             if n <= head && head - n <= MAX_CATCH_UP {
                 log::info!("resuming from cached state at #{n}, {} blocks behind", head - n);
