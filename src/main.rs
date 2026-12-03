@@ -344,9 +344,13 @@ async fn run(cmd: Cmd) -> Result<(), String> {
                     };
                     let issued = TotalAlphaIssuance::<R>::iter().map(|(n, a)| (u16::from(n), u64::from(a)));
                     let recycled = AlphaRecycled::<R>::iter().map(|(n, a)| (u16::from(n), u64::from(a)));
+                    // TAO burned by registrations so far (the registrations actor's flow).
+                    let registrations = pallet_subtensor::RAORecycledForRegistration::<R>::iter()
+                        .map(|(n, t)| (u16::from(n), u64::from(t)));
                     serde_json::json!({
                         "total_alpha_issuance": per_subnet(issued.collect()),
                         "alpha_recycled": per_subnet(recycled.collect()),
+                        "tao_recycled_for_registration": per_subnet(registrations.collect()),
                     })
                 });
                 let text = counters.to_string();

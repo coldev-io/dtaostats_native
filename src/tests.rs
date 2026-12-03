@@ -342,8 +342,17 @@ fn neurons_keep_registering_at_the_recent_rate() {
     });
     ext.commit_all().expect("commit");
     // The window: since the subnet was registered (shorter than its immunity period).
-    let window = ext.execute_with(|| now() - pallet_subtensor::NetworkRegisteredAt::<Runtime>::get(netuid));
-    let base = flat::base_from(&mut ext).expect("flat copy");
+    let (window, start_burn) = ext.execute_with(|| {
+        let window = now() - pallet_subtensor::NetworkRegisteredAt::<Runtime>::get(netuid);
+        (window, u64::from(pallet_subtensor::Pallet::<Runtime>::get_burn(netuid)))
+    });
+    let dear = flat::base_from(&mut ext).expect("flat copy");
+    // The same chain where a registration does not raise the burn price.
+    ext.execute_with(|| {
+        pallet_subtensor::BurnIncreaseMult::<Runtime>::insert(netuid, substrate_fixed::types::U64F64::from_num(1))
+    });
+    ext.commit_all().expect("commit");
+    let flat_price = flat::base_from(&mut ext).expect("flat copy");
     let read = || {
         (
             u64::from(pallet_subtensor::SubnetTAO::<Runtime>::get(netuid)),
@@ -351,15 +360,27 @@ fn neurons_keep_registering_at_the_recent_rate() {
             u64::from(pallet_subtensor::Pallet::<Runtime>::get_burn(netuid)),
         )
     };
-    let (tao_void, n_void, _) = run_actors(&base, &header, 200, sim::Actors::NONE, read).0;
     let registering = sim::Actors { registrations: true, ..sim::Actors::NONE };
-    let ((tao, n, _), cast) = run_actors(&base, &header, 200, registering, read);
+
+    // A steady burn price: the measured rate, 2 per `window` blocks.
+    let (tao_void, n_void, _) = run_actors(&flat_price, &header, 200, sim::Actors::NONE, read).0;
+    let ((tao, n, _), cast) = run_actors(&flat_price, &header, 200, registering, read);
     let r = cast.registrations.as_ref().expect("on");
     assert!(r.refused.is_empty(), "{:?}", r.refused);
     assert!((r.per_day() - 2.0 / window as f64 * 7200.0).abs() < 1e-9, "{} per day", r.per_day());
     assert!((3..=5).contains(&r.registered), "{} registrations in 200 blocks", r.registered);
     assert_eq!(u64::from(n), u64::from(n_void) + r.registered, "each one takes a UID");
     assert!(tao > tao_void, "the burns went into the pool: {tao} vs {tao_void}");
+    let steady = r.registered;
+
+    // Each registration raises the price by 26 %: the next one waits until it has decayed
+    // back to the starting price, so fewer happen and the price stays within one raise.
+    let ((_, _, burn), cast) = run_actors(&dear, &header, 200, registering, read);
+    let r = cast.registrations.as_ref().expect("on");
+    assert!(r.refused.is_empty(), "{:?}", r.refused);
+    assert!(r.registered >= 1 && r.registered < steady, "{} vs {steady}", r.registered);
+    assert!(r.waited > 0);
+    assert!(burn as f64 <= start_burn as f64 * 1.26 + 1.0, "{burn} vs {start_burn}");
 }
 
 /// Storage of the pallets whose state the forecast reads.

@@ -293,9 +293,16 @@ const REGISTRATION_WINDOW_MAX: u64 = 7 * BLOCKS_PER_DAY as u64;
 /// comes from the registrant's balance); the pallet then swaps the burn into the pool,
 /// recycles the alpha, locks any collateral share, prunes the lowest-scoring UID and
 /// raises the burn price, and the hook decays it again.
+///
+/// Demand answers the price: a registration waits while the burn price is above what it
+/// was at the start. Every registration raises the price, so a subnet registers at the
+/// measured rate or at the rate the price decay allows back to its starting level,
+/// whichever is lower (`ln 2 / (half-life · ln mult)` per block at the floor). Without
+/// this, a fixed rate above that pushes the burn up without bound.
 pub(crate) struct Registrants {
-    /// (subnet, registrations per block, accumulated fraction)
-    subnets: Vec<(NetUid, f64, f64)>,
+    /// (subnet, registrations per block, accumulated fraction, burn price at the start)
+    subnets: Vec<(NetUid, f64, f64, u64)>,
+    pub(crate) waited: u64,
     keys: u64,
     pub(crate) registered: u64,
     pub(crate) tao: f64,
@@ -330,23 +337,30 @@ impl Registrants {
                 .count();
             if count > 0 {
                 // Start half way to the first registration.
-                subnets.push((netuid, count as f64 / window as f64, 0.5));
+                let burn = u64::from(SubtensorModule::get_burn(netuid));
+                subnets.push((netuid, count as f64 / window as f64, 0.5, burn));
             }
         }
-        Self { subnets, keys: 0, registered: 0, tao: 0.0, refused: BTreeMap::new(), new: vec![] }
+        Self { subnets, waited: 0, keys: 0, registered: 0, tao: 0.0, refused: BTreeMap::new(), new: vec![] }
     }
 
     /// Registrations per day over all subnets, at the measured rates.
     pub(crate) fn per_day(&self) -> f64 {
-        self.subnets.iter().map(|(_, r, _)| r).sum::<f64>() * f64::from(BLOCKS_PER_DAY)
+        self.subnets.iter().map(|(_, r, _, _)| r).sum::<f64>() * f64::from(BLOCKS_PER_DAY)
     }
 
     fn in_block(&mut self, _n: u64) {
         use frame_support::traits::fungible::Mutate;
         for i in 0..self.subnets.len() {
-            let (netuid, rate, _) = self.subnets[i];
+            let (netuid, rate, _, start_burn) = self.subnets[i];
             self.subnets[i].2 += rate;
             while self.subnets[i].2 >= 1.0 {
+                if u64::from(SubtensorModule::get_burn(netuid)) > start_burn {
+                    // Too dear for now: the next registration waits for the price to decay.
+                    self.subnets[i].2 = 1.0;
+                    self.waited += 1;
+                    break;
+                }
                 self.subnets[i].2 -= 1.0;
                 self.keys += 1;
                 let (coldkey, hotkey) = (registrant_key(self.keys, 0), registrant_key(self.keys, 1));
@@ -373,10 +387,11 @@ impl Registrants {
     fn summary(&self) -> String {
         let refused: u64 = self.refused.values().sum();
         let mut out = format!(
-            "{} registrations on {} subnets ({:.0}/day measured), {:.1} TAO burned",
+            "{} registrations on {} subnets ({:.0}/day measured; {} block-waits for the price), {:.1} TAO burned",
             self.registered,
             self.subnets.len(),
             self.per_day(),
+            self.waited,
             self.tao
         );
         if refused > 0 {
