@@ -8,6 +8,8 @@
 #   terms            tests/test_terms.py (the step's emission terms and their reader; as loop, and the
 #                    comparison with the Python program's golden-2 file when P2_GOLDEN2_JSON names it)
 #   bump             tests/test_bump.py (the tools that move to a new subtensor release)
+#   compose          tests/test_compose.py (docker-compose.yml, the Dockerfile's paths and the fake
+#                    nodes' address, read as files: no docker)
 #   golden           tests/golden.sh <binary>, only when a binary path is given as $1
 # Each suite runs under unshare -rn (a new network namespace with no route). Where the kernel
 # does not permit unshare (as inside a container), the suites run only if this network
@@ -57,6 +59,7 @@ fi
 suite no-node-address "tests/test_no_node_address.py" $NONET python3 -I -B "$ROOT/tests/test_no_node_address.py"
 suite verify "tests/test_verify.py" $NONET python3 -I -B "$ROOT/tests/test_verify.py"
 suite bump "tests/test_bump.py" $NONET python3 -I -B "$ROOT/tests/test_bump.py"
+suite compose "tests/test_compose.py" $NONET python3 -I -B "$ROOT/tests/test_compose.py"
 LOOPBIN=""
 if [ $# -ge 1 ]; then LOOPBIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); fi
 suite loop "tests/test_loop.py" $NONET env LOOP_TEST_REAL_BIN="$LOOPBIN" \

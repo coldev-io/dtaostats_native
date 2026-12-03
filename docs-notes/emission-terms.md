@@ -8,7 +8,7 @@ The step mode writes `s3-terms-<label>.json` (write-once) beside its candidate. 
 - `etao`: the split of the subnet's alpha_out in that hook. The parts are `burn`, `recycle`, `owner`, `validator` (the whole slot, before root's part), `miner` and `gamma`. Each is in alpha, then again in rao as `<part>_rao`.
 - `yield_per_day`, `yield_per_week`, `yield_per_4week` and `yield_per_year`: the observed yields, in percent. They go after `alpha_burned_pct`, where the Python program puts them.
 - `emission_share` and `emission_share_bits`: the subnet's share of the block emission, after the gate and the enable switch. The first is the U64F64 bits / 2^64; the second is the bits as a decimal string.
-- `gate` and `gate_bits`: the subnet's Hill gate factor in the same form. They are null on a row the hook does not gate, with the reason. The Python program leaves the two keys out of such a row.
+- `gate` and `gate_bits`: the subnet's Hill gate factor in the same form. A row the Python program writes without them (the hook gates nothing there) has neither key, as in the Python program; the terms file itself has a null gate there, with the reason.
 
 A subnet outside the emit set gets nothing from the hook, so every one of its values is 0, and so are its yields and its share. It has no gate factor.
 
@@ -82,4 +82,4 @@ Its guards:
 
 Because the gate is checked only through the gated shares, a factor wrong by the same ratio on every row would pass the line guard. The comparison with the Python program's file below is what pins the factor itself.
 
-On the Python program's golden-2 file (read in place, never copied), the share is equal on all 128 rows and the gate on its 108 gated rows. Our gate is null on the other rows, where the Python program has no gate key. A runtime bump that changes this code fails the line guard: the keys then go null with that reason until the port is redone.
+On the Python program's golden-2 file (read in place, never copied), the share is equal on all 128 rows and the gate on its 108 gated rows. On the other 20 rows neither program writes a gate key. A runtime bump that changes this code fails the line guard: the keys then go null with that reason until the port is redone.

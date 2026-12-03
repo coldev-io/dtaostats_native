@@ -7,7 +7,10 @@
 # "BUMP STOP at step <x>: <what to check>" and exit 1. A stop, or an interrupt, first puts
 # Cargo.toml and Cargo.lock back byte for byte as they were before the bump, so a failed bump
 # leaves the repository as it found it. Ctrl-C stops at once. A TERM sent to this shell alone
-# waits until the running command (a cargo container can take minutes) ends, then stops.
+# waits until the running command (a cargo container can take minutes) ends, then stops. Once a
+# stop has begun, a further Ctrl-C, TERM or HUP is ignored until both files are back. Once the
+# BUMP_SUMMARY line is out, the bump has finished: a reader that quits after it does not undo it,
+# and the rest of the summary goes to standard error.
 #   a  Get subtensor's root Cargo.toml and Cargo.lock, the manifests of its vendored patch crates,
 #      and the runtime and pallet sources, all at that commit. With --src they are read from the
 #      local clone (git show / git archive); without it, that one commit is fetched from
@@ -59,10 +62,12 @@
 # from there, or remove that directory, then run again).
 set -u -o pipefail
 # Where this run's own output goes (the terminal, or whatever ran us), kept on two spare
-# descriptors: a stop can come while a step's output is sent to its log. With either one closed
-# there is nothing to keep, and a later stop could not report or restore: stop now, before any change.
+# descriptors: a stop can come while a step's output is sent to its log. With standard output
+# closed there is nothing to keep, and a later stop could not report or restore: stop now, before
+# any change. (A closed standard error is not seen here, as bash takes descriptor 2 for the script
+# file; a stop then still restores, and only error text is lost.)
 exec {OUT_FD}>&1 {ERR_FD}>&2 || {
-  echo "BUMP STOP at step a: the bump's standard output or standard error is closed; nothing was changed" >&2
+  echo "BUMP STOP at step a: the bump's standard output is closed; nothing was changed" >&2
   exit 2
 }
 
@@ -106,20 +111,28 @@ restore() {
   if cp "$WD/before/Cargo.toml" "$ROOT/Cargo.toml" && cp "$WD/before/Cargo.lock" "$ROOT/Cargo.lock" \
     && cmp -s "$WD/before/Cargo.toml" "$ROOT/Cargo.toml" && cmp -s "$WD/before/Cargo.lock" "$ROOT/Cargo.lock"; then
     CHANGED=0
-    echo "BUMP NOTE Cargo.toml and Cargo.lock are restored, byte-equal to before the bump (copies in $WD/before/)"
+    say "BUMP NOTE Cargo.toml and Cargo.lock are restored, byte-equal to before the bump (copies in $WD/before/)"
   else
-    echo "BUMP NOTE could not restore Cargo.toml and Cargo.lock: copy them back from $WD/before/" \
-         "(git checkout -- Cargo.toml Cargo.lock also restores the committed ones)"
+    say "BUMP NOTE could not restore Cargo.toml and Cargo.lock: copy them back from $WD/before/" \
+        "(git checkout -- Cargo.toml Cargo.lock also restores the committed ones)"
   fi
 }
+# say <words>: one line on standard output, or on standard error when standard output has no reader.
+say() { printf '%s\n' "$*" 2>/dev/null || printf '%s\n' "$*" >&2; }
 stop() {
   exec 1>&"$OUT_FD" 2>&"$ERR_FD"
-  trap - INT TERM HUP
-  echo "BUMP STOP at step $STEP: $*"
+  # Nothing stops the restore half way: a second Ctrl-C, TERM or HUP, or a reader that quits, is
+  # ignored from here on (the cp and cmp of the restore start with them ignored too).
+  trap '' INT TERM HUP PIPE
+  say "BUMP STOP at step $STEP: $*"
   restore
   exit 1
 }
 trap 'stop "interrupted"' INT TERM HUP
+# A reader of this output that quits (tools/bump.sh | head ...) leaves the next write with no reader:
+# stop there and restore, instead of dying of SIGPIPE half way. A trap, not an ignore, so that the
+# commands started here keep the default.
+trap 'stop "its output has no reader any more (the command reading it quit)"' PIPE
 # Python with no network where the kernel allows it (a new network namespace with no route).
 if unshare -rn true 2>/dev/null; then NONET="unshare -rn"; else NONET=""; fi
 py() { $NONET python3 -I -B "$@"; }
@@ -391,19 +404,23 @@ fi
 STEP=h
 done_step "summary"
 echo "BUMP_SUMMARY subtensor ${OLD:0:12} -> ${SHA:0:12}, spec_version ${PAIR_SPEC:-none} -> $NEW_SPEC"
-echo "  Cargo.toml  $(sha12 "$WD/before/Cargo.toml") -> $(sha12 Cargo.toml), $TOML_LINES lines changed"
-echo "  Cargo.lock  $(sha12 "$WD/before/Cargo.lock") -> $(sha12 Cargo.lock), ${LOCKDIFF#LOCKDIFF }"
-echo "  decls       ${DECLS_SUMMARY#DECLS_SUMMARY }; files byte-equal $DECLS_EQUAL of $DECLS_N"
-echo "  unchecked   $UNCHECKED_N lines not re-derived (their pallets' source is not in subtensor's tree): ${UNCHECKED:-none}"
-echo "  build       ok, $NAME sha12 $(sha12 "$BIN"); version: $VERSION"
-echo "  tests       unit: $UNIT; ${RUN:-no RUN_SUMMARY}; golden $GOLDEN"
-echo "  lock        $LOCK_NOTE;$WAITS"
-echo "  seconds    $SECS total=$(( $(date -u +%s) - T_START ))"
+# The bump has finished. A reader that quits after the line above saw a finished bump, so a later
+# write with no reader must not undo it: no SIGPIPE from here on, and say puts such a line on
+# standard error instead.
+trap '' PIPE
+say "  Cargo.toml  $(sha12 "$WD/before/Cargo.toml") -> $(sha12 Cargo.toml), $TOML_LINES lines changed"
+say "  Cargo.lock  $(sha12 "$WD/before/Cargo.lock") -> $(sha12 Cargo.lock), ${LOCKDIFF#LOCKDIFF }"
+say "  decls       ${DECLS_SUMMARY#DECLS_SUMMARY }; files byte-equal $DECLS_EQUAL of $DECLS_N"
+say "  unchecked   $UNCHECKED_N lines not re-derived (their pallets' source is not in subtensor's tree): ${UNCHECKED:-none}"
+say "  build       ok, $NAME sha12 $(sha12 "$BIN"); version: $VERSION"
+say "  tests       unit: $UNIT; ${RUN:-no RUN_SUMMARY}; golden $GOLDEN"
+say "  lock        $LOCK_NOTE;$WAITS"
+say "  seconds    $SECS total=$(( $(date -u +%s) - T_START ))"
 if [ "$TOML_LINES" = 0 ] && cmp -s "$WD/before/Cargo.lock" Cargo.lock; then
-  echo "  left        nothing: Cargo.toml and Cargo.lock are unchanged${LEFT:+; $LEFT}"
+  say "  left        nothing: Cargo.toml and Cargo.lock are unchanged${LEFT:+; $LEFT}"
 else
   CHECK=""
   [ "$UNCHECKED_N" = 0 ] || CHECK="; check the $UNCHECKED_N UNCHECKED lines by hand against the new polkadot-sdk revision"
-  echo "  left        review git diff Cargo.toml Cargo.lock and commit them$CHECK${LEFT:+; $LEFT}"
+  say "  left        review git diff Cargo.toml Cargo.lock and commit them$CHECK${LEFT:+; $LEFT}"
 fi
 exit 0

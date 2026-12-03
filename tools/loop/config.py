@@ -1,6 +1,9 @@
 """Settings of the block loop, all in this one file.
 
-Every setting has a default below and can be changed by an environment variable of the same name.
+Every setting and every modelling choice has a default below and can be changed by an environment
+variable of the same name. An empty value, or one of spaces only, counts as unset: the default
+applies. (docker compose passes a name set to nothing in the shell or in an .env file, NAME=, as an
+empty value.)
 
   NODE_URL             the node to follow. Default: the local node on loopback, port 9944.
   REQUEST_SPACING      seconds between two HTTP posts to the node. Default 0. A known public
@@ -32,8 +35,22 @@ Every setting has a default below and can be changed by an environment variable 
   MAX_CALLS            a cap on the HTTP posts of the whole run, every post counted. The loop never
                        sends a post past it: when the next reads would pass it, it stops before
                        sending them. Default 0 = no limit.
-loop.py also takes --max-blocks N, --max-calls N and --no-sim (= SIM_CMD off: no simulation and no
-read for it); a flag wins over the environment.
+  ALPHA_OUT, ALPHA_HELD, ALPHA_BURNED, ROOT_PROP, BURN_PCT, YIELD_BASE, ROOT_SELL, MINER_SELL
+                       the Python program's eight modelling choices, with its names, values and
+                       defaults (CHOICES below). The first five pick how the legacy keys alpha_out,
+                       alpha_held, alpha_burned, root_prop and burnpct are counted, and every key made
+                       from them (legacy.py), five observed keys included: alpha_held_rao, eq_price,
+                       low_ratio_pct, liq_ratio_pct and alpha_burned_pct, as in the Python program.
+                       No other observed key follows them: the rest are the chain's own numbers
+                       (alpha_out_rao, alpha_out_unburned, alpha_burned_counter, root_prop_stored and
+                       burn_share among them) or null. YIELD_BASE, ROOT_SELL and MINER_SELL change no
+                       key of this file: the Python program uses them for its CSV yield columns and its
+                       forecast's yield_4wpct, which is null here. All eight are recorded in
+                       meta.choices. A value not listed stops the start, and so does ROOT_SELL=none
+                       with MINER_SELL=all, as in the Python program.
+loop.py also takes --max-blocks N, --max-calls N, --no-sim (= SIM_CMD off: no simulation and no
+read for it) and one option per choice (--alpha-out VALUE ... --miner-sell VALUE); a flag wins over
+the environment.
 """
 import dataclasses
 import shlex
@@ -66,6 +83,22 @@ DEFAULTS = {
     "MAX_CALLS": "0",
 }
 LOG_LEVELS = ("DEBUG", "INFO", "WARN", "ERROR")
+# The modelling choices, as the Python program defines them (its dtaostats/choices.py OPTIONS): setting ->
+# (allowed values, default), in its order. "site" is today's site definition; the other value is the chain's
+# own number. ALPHA_OUT defaults to the chain's: the site's patch counts the chain's own correction twice.
+CHOICES = {
+    "ALPHA_OUT": (("chain", "site"), "chain"),
+    "ALPHA_HELD": (("site", "unburned"), "site"),
+    "ALPHA_BURNED": (("site", "counter"), "site"),
+    "ROOT_PROP": (("site", "stored"), "site"),
+    "BURN_PCT": (("site", "slot"), "site"),
+    "YIELD_BASE": (("site", "stake"), "site"),
+    "ROOT_SELL": (("all", "none"), "all"),
+    "MINER_SELL": (("all", "none"), "all"),
+}
+DEFAULT_CHOICES = tuple((name, default) for name, (_, default) in CHOICES.items())
+# The Python program's line for the one pair of selling choices it has no forecast scenario for.
+REFUSED_SELL = "ROOT_SELL=none with MINER_SELL=all has no forecast scenario; use all/all, all/none or none/none"
 
 
 class ConfigError(ValueError):
@@ -90,6 +123,12 @@ class Config:
     catchup_max_blocks: int = 100
     sim_max_seconds: int = 21600
     warnings: tuple = ()  # WARN lines the loop prints once at start
+    choices: tuple = DEFAULT_CHOICES  # ((setting, value), ...) in CHOICES order
+
+    @property
+    def chosen(self):
+        """The modelling choices as {setting: value}, in CHOICES order."""
+        return dict(self.choices)
 
 
 def url_host(url):
@@ -119,8 +158,17 @@ def spacing_for(url, requested):
     return requested, None
 
 
+def _get(env, name):
+    """The value given for a setting or a choice, or its default (DEFAULTS, CHOICES) when the name is
+    missing, empty or only spaces."""
+    raw = env.get(name)
+    if raw is not None and raw.strip():
+        return raw
+    return DEFAULTS[name] if name in DEFAULTS else CHOICES[name][1]
+
+
 def _number(env, name, kind, low, low_inclusive=True):
-    raw = env.get(name, DEFAULTS[name])
+    raw = _get(env, name)
     try:
         value = kind(raw)
     except ValueError:
@@ -133,14 +181,14 @@ def _number(env, name, kind, low, low_inclusive=True):
 
 
 def load(env):
-    """The settings from a mapping such as os.environ; a missing name takes its default."""
-    url = env.get("NODE_URL", DEFAULTS["NODE_URL"])
+    """The settings from a mapping such as os.environ; a missing or empty name takes its default."""
+    url = _get(env, "NODE_URL")
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ConfigError(f"NODE_URL={redact(url)!r} is not an http or https URL with a host")
     spacing, warning = spacing_for(url, _number(env, "REQUEST_SPACING", float, 0.0))
 
-    raw = env.get("HORIZONS", DEFAULTS["HORIZONS"])
+    raw = _get(env, "HORIZONS")
     try:
         horizons = tuple(int(x) for x in raw.split(","))
     except ValueError:
@@ -148,11 +196,9 @@ def load(env):
     if not horizons or horizons[0] < 1 or any(b <= a for a, b in zip(horizons, horizons[1:])):
         raise ConfigError(f"HORIZONS={raw!r} must be positive and strictly increasing")
 
-    out_dir = env.get("OUT_DIR", DEFAULTS["OUT_DIR"])
-    binary = env.get("BIN", DEFAULTS["BIN"])
-    if not out_dir or not binary:
-        raise ConfigError("OUT_DIR and BIN must not be empty")
-    raw = env.get("SIM_CMD", DEFAULTS["SIM_CMD"]).strip()
+    out_dir = _get(env, "OUT_DIR")
+    binary = _get(env, "BIN")
+    raw = _get(env, "SIM_CMD").strip()
     if raw == "off":
         sim_cmd = ()
     elif raw == "":
@@ -163,10 +209,19 @@ def load(env):
         except ValueError as e:
             raise ConfigError(f"SIM_CMD cannot be split into words: {e}")
 
-    level = env.get("LOG_LEVEL", DEFAULTS["LOG_LEVEL"]).upper()
+    level = _get(env, "LOG_LEVEL").upper()
     level = "WARN" if level == "WARNING" else level
     if level not in LOG_LEVELS:
         raise ConfigError(f"LOG_LEVEL={level!r} is not one of {', '.join(LOG_LEVELS)}")
+
+    chosen = []
+    for name, (allowed, _) in CHOICES.items():  # the Python program's check and words: the first bad one
+        value = _get(env, name)  # a blank choice is unset, as for the settings above
+        if value not in allowed:
+            raise ConfigError(f"{name} must be one of {', '.join(allowed)}, not {value!r}")
+        chosen.append((name, value))
+    if dict(chosen)["ROOT_SELL"] == "none" and dict(chosen)["MINER_SELL"] == "all":
+        raise ConfigError(REFUSED_SELL)
 
     return Config(
         node_url=url,
@@ -185,4 +240,5 @@ def load(env):
         catchup_max_blocks=_number(env, "CATCHUP_MAX_BLOCKS", int, 0),
         sim_max_seconds=_number(env, "SIM_MAX_SECONDS", int, 1),
         warnings=(warning,) if warning else (),
+        choices=tuple(chosen),
     )

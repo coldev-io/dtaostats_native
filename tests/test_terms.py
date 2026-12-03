@@ -68,7 +68,7 @@ class Reader(unittest.TestCase):
         self.assertEqual(tuple(o), terms.observed_order(legacy.OBSERVED_KEYS))
         at = list(o).index("alpha_burned_pct")
         self.assertEqual(list(o)[at + 1:at + 5], list(terms.YIELDS))
-        self.assertEqual([k for k in o if k not in terms.YIELDS], list(legacy.OBSERVED_KEYS))
+        self.assertEqual([k for k in o if k not in terms.YIELDS], [k for k in legacy.OBSERVED_KEYS if k not in terms.YIELDS])
         o2 = parts[2]["observed"]
         self.assertEqual((o2["tao_emission"], o2["etao"]["miner"], o2["etao"]["miner_rao"]), (0.0, 0.0, "0"))
         self.assertEqual([o2[k] for k in terms.YIELDS], [0.0] * 4)
@@ -245,26 +245,23 @@ class Step(unittest.TestCase):
 
 
 # The 20 rows of the golden-2 block that the hook does not gate (a share of 0 before the gate). The
-# Python program writes no gate key on them; this branch writes a null gate with its reason. Once the
-# branch that ports the Python program's gate presence row by row is merged, the gate key must be
-# absent on exactly these rows: turn the null check below into an absence check then.
+# Python program writes no gate key on them, and with main's gate presence (merged) neither do we: the
+# gate keys must be absent on exactly these rows. The terms file itself has a null gate there.
 GATELESS_G2 = (10, 23, 27, 47, 52, 69, 70, 72, 74, 78, 84, 87, 95, 100, 108, 115, 119, 126, 129, 130)
 
 
 @needs_bin
 class Gateless(unittest.TestCase):
-    def test_the_20_rows_the_hook_does_not_gate_have_a_null_gate_with_its_reason(self):
+    def test_the_20_rows_the_hook_does_not_gate_have_no_gate_keys(self):
         h = Harness(self, [fake_node.block_from_seed(golden_seed("golden2"))]).start()
         doc = read_json(h.at(0))
         rows = {int(k[2:]): v["observed"] for k, v in doc.items() if k.startswith("sn")}
         self.assertEqual(len(rows), 128)
-        self.assertEqual(tuple(n for n, o in sorted(rows.items()) if o["gate"] is None), GATELESS_G2)
-        why = doc["meta"]["native_null_reasons"]["observed"]["gate"]
-        self.assertEqual(doc["meta"]["native_null_reasons"]["observed"]["gate_bits"], why)
+        self.assertEqual(tuple(n for n, o in sorted(rows.items()) if "gate" not in o), GATELESS_G2)
+        self.assertTrue(all(("gate" in o) == ("gate_bits" in o) for o in rows.values()))
+        self.assertTrue(all(o["gate"] is not None for n, o in rows.items() if n not in GATELESS_G2))
         for n in GATELESS_G2:
-            self.assertIsNone(rows[n]["gate_bits"])
             self.assertEqual((rows[n]["emission_share"], rows[n]["emission_share_bits"]), (0.0, "0"))
-            self.assertIn(f"sn{n} share 0 before the gate", why)
 
 
 @needs_bin
@@ -281,9 +278,10 @@ class PythonProgram(unittest.TestCase):
         ours = {k: v for k, v in doc.items() if k.startswith("sn")}
         theirs = {k: v for k, v in p2.items() if k.startswith("sn")}
         self.assertEqual(sorted(ours), sorted(theirs))
-        # the Python program leaves gate and gate_bits out of a row the hook does not gate: ours is null there
-        differ = {name: {k: (ours[name]["observed"][k], theirs[name]["observed"].get(k)) for k in terms.KEYS
-                         if ours[name]["observed"][k] != theirs[name]["observed"].get(k)}
+        # the Python program leaves gate and gate_bits out of a row the hook does not gate, and so do we
+        gone = "absent"  # a key the row does not have
+        differ = {name: {k: (ours[name]["observed"].get(k, gone), theirs[name]["observed"].get(k, gone)) for k in terms.KEYS
+                         if ours[name]["observed"].get(k, gone) != theirs[name]["observed"].get(k, gone)}
                   for name in theirs}
         differ = {name: d for name, d in differ.items() if d}
         self.assertEqual(differ, {})
@@ -291,13 +289,12 @@ class PythonProgram(unittest.TestCase):
         self.assertEqual((len(theirs), len(nonzero)), (128, 102))
         gated = [name for name, row in theirs.items() if "gate_bits" in row["observed"]]
         self.assertEqual(len(gated), 108)
-        self.assertEqual(sorted(gated), sorted(name for name, row in ours.items() if row["observed"]["gate_bits"] is not None))
+        self.assertEqual(sorted(gated), sorted(name for name, row in ours.items() if "gate_bits" in row["observed"]))
         # the four yields: a number on all 128 rows (equal above), in the Python program's order
         self.assertEqual(sum(all(isinstance(row["observed"][k], float) for k in terms.YIELDS) for row in ours.values()), 128)
         self.assertEqual(list(ours["sn1"]["observed"]), [k for k in theirs["sn1"]["observed"] if k in ours["sn1"]["observed"]])
         nulls = doc["meta"]["native_null_reasons"]["observed"]
-        self.assertEqual(sorted(k for k in terms.KEYS if k in nulls), ["gate", "gate_bits"])
-        self.assertTrue(nulls["gate"].startswith("no gate factor on these rows: "))
+        self.assertEqual(sorted(k for k in terms.KEYS if k in nulls), [])
 
 
 if __name__ == "__main__":

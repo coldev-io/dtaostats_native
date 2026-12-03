@@ -17,8 +17,8 @@ Python program's numbers on all 128 rows of the golden-2 block, and 7 x the day'
                     (emission_share_bits / 2^64), from the step's port of the runtime's private
                     share code, checked against the hook's own shares line;
   emission_share_bits  its U64F64 bits, a decimal string;
-  gate              the subnet's Hill gate factor in H+1 (gate_bits / 2^64); null on a row the hook
-                    gates no subnet (a share of 0 before the gate, or a bar of 0), with the reason;
+  gate              the subnet's Hill gate factor in H+1 (gate_bits / 2^64); absent, with gate_bits, on
+                    a row the Python program writes without them (the hook gates nothing there);
   gate_bits         its U64F64 bits, a decimal string.
 The four yields go after alpha_burned_pct, the Python program's place for them. They are null on a
 row whose S0 is 0 or below.
@@ -154,8 +154,9 @@ def fill(parts, path):
     out, not_above_0 = {}, {}
     for n in sorted(parts):
         row = rows.get(n, {})
-        values = observed(row)
         group = parts[n]["observed"]
+        # only the keys the row has: a row the Python program writes without a gate has no gate keys
+        values = {k: v for k, v in observed(row).items() if k in group}
         group.update(values)
         ordered = {k: group[k] for k in observed_order(group)}
         group.clear()  # the same dict, in the new order

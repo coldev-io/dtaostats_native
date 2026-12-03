@@ -17,22 +17,27 @@ writes no checkpoint once a check has failed: a checkpoint present under its own
 It is not yet checked: the run's end checks (drains against epochs, bucket conservation) come
 after the last checkpoint, and a run that fails them exits non-zero with no final file.
 
-A complete result is the final file of a run that exited 0 (or the one saved in
-OUT_DIR/sim/latest.json). Once one is held it stays carried until the next complete result
-replaces it: the checkpoints of later runs are not read. Only while no complete result is held (a
-cold start, or nothing carried from latest.json) does the loop carry the running process's newest
-file present (the final one, else the checkpoint of the highest horizon), read whole with its
-signature (modification time, size and inode, of the open file once read), never a temporary name;
+A complete result is the final file of a run that exited 0, with meta.complete true (or the one
+saved in OUT_DIR/sim/latest.json, marked complete). Once one is held it stays carried until the
+next complete result replaces it: the checkpoints of later runs are not read. Only while no
+complete result is held (a cold start, or nothing carried from latest.json) does the loop carry
+the running process's newest file present (the final one, else the checkpoint of the highest
+horizon), read whole with its signature (modification time, size and inode, of the open file once
+read), never a temporary name;
 a horizon it has not reached gets both values null with the reason "not reached yet",
 meta.native_horizons_reached lists the reached ones, and meta.native_run_checks_pending repeats the
 checkpoint's meta.run_checks_pending when it has one. So a fresh start fills in horizon by horizon,
 and a later run never blanks a horizon. A final file may also be rewritten in place as horizons are
 reached (with those reasons and meta.horizons_reached); each change is carried the same way. A
 carried result's meta.sim_block must be the run's block. Only a complete result is saved to
-latest.json (loaded again at start, so a restart keeps publishing it); a checkpoint never is.
+latest.json, with "complete": true (loaded again at start, so a restart keeps publishing it); a
+checkpoint never is, and a latest.json not marked complete (older builds of this loop saved
+partial results there too) is not loaded. A run's final file whose meta.complete is not true is
+not complete: it is not used, the same as a final file that does not parse.
 When a run whose checkpoint was carried ends without a usable final file (a non-zero exit, no
-file, the time limit), what was carried before the run started is put back; when that was nothing,
-every cell is null with a reason that the run's end checks did not pass. A failed run logs one WARN
+file, a final file that is not complete or does not parse, the time limit), what was carried
+before the run started is put back; when that was nothing, every cell is null with a reason that
+the run's end checks did not pass. A failed run logs one WARN
 line with its exit code, the end of its error output and what it put back; the block files never
 wait for a simulation. When a run ends by itself, whatever is left of its process group gets
 SIGKILL.
@@ -103,16 +108,19 @@ def _number_or_null(x):
     return x is None or (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x))
 
 
-def parse_result(doc, horizons, block=None):
+def parse_result(doc, horizons, block=None, complete=False):
     """{"sim_block": B, "subnets": {...}, "horizons_reached": [...]} keeping the configured horizons
     only; BadResult if the result does not hold every configured horizon in the agreed shape, or (with
-    `block`) if its meta.sim_block is not that block. A checkpoint (meta.complete false) holds only
+    `block`) if its meta.sim_block is not that block, or (with complete=True: a run's final file, or
+    the saved result) if its meta.complete is not true. A checkpoint (meta.complete false) holds only
     the horizons its meta.horizons lists, each a configured one: those are the reached ones (meta.horizons
     wins over any meta.horizons_reached), and every other configured horizon is filled in with both
     values null and the reason "not reached yet". A checkpoint's meta.run_checks_pending, when it has
     one (a list of names), is kept as "run_checks_pending"."""
     if not isinstance(doc, dict) or not isinstance(doc.get("meta"), dict):
         raise BadResult("no meta object")
+    if complete and doc["meta"].get("complete") is not True:
+        raise BadResult("not complete: its meta.complete is not true")
     b = doc["meta"].get("sim_block")
     if not isinstance(b, int) or isinstance(b, bool) or b < 0:
         raise BadResult("meta.sim_block is not a block number")
@@ -215,9 +223,12 @@ class SimRunner:
             return None
         try:
             saved = _strict_json(path)
+            if not isinstance(saved, dict):
+                raise BadResult("it is not a JSON object")
             sim = parse_result({"meta": {"sim_block": saved.get("sim_block"),
+                                         "complete": saved.get("complete"),
                                          "horizons_reached": saved.get("horizons_reached")},
-                                "subnets": saved.get("subnets")}, self.horizons)
+                                "subnets": saved.get("subnets")}, self.horizons, complete=True)
             sim["sim_s"] = float(saved["sim_s"])
             sim["label"] = str(saved.get("label"))
             sim["complete"] = True  # only a complete result is saved
@@ -301,7 +312,7 @@ class SimRunner:
                                  put_back, self._failed())
                 return "failed"
             try:
-                sim = parse_result(_strict_json(run["result"]), self.horizons, run["block"])
+                sim = parse_result(_strict_json(run["result"]), self.horizons, run["block"], complete=True)
             except (OSError, ValueError, BadResult) as e:
                 put_back = self._withdraw(run, "exit 0 with no usable final file", seconds)
                 self.log.warning("the simulation from block %d exited 0 but its result is not used: %s; "
@@ -415,7 +426,8 @@ class SimRunner:
         return tail[-chars:] or "(no error output)"
 
     def _save(self, sim):
-        data = json.dumps({"sim_block": sim["sim_block"], "sim_s": sim["sim_s"], "label": sim["label"],
+        data = json.dumps({"complete": True,  # load() takes only a file marked complete
+                           "sim_block": sim["sim_block"], "sim_s": sim["sim_s"], "label": sim["label"],
                            "horizons": list(self.horizons), "horizons_reached": sim["horizons_reached"],
                            "subnets": sim["subnets"]},
                           sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
