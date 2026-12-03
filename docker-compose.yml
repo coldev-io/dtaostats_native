@@ -1,0 +1,22 @@
+# docker compose up -d --build
+#
+# Settings are environment variables: set them in the shell or in a .env file next
+# to this one, for example
+#   NODE_URL=ws://192.168.1.10:9944
+# The container shares the host's network, so the default is a node on this machine.
+services:
+  dtaostats-native:
+    build: .
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      NODE_URL: ${NODE_URL:-ws://127.0.0.1:9944}
+      HORIZONS: ${HORIZONS:-1d=7200,1w=50400,4w=201600}
+      HEAD: ${HEAD:-best}
+      WORKERS: ${WORKERS:-}
+      KEEP_BLOCKS: ${KEEP_BLOCKS:-50}
+      LOG_EVERY: ${LOG_EVERY:-25}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      # The documents appear in ./out on the host.
+      - ./out:/data

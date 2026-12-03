@@ -1,0 +1,8 @@
+[env]
+# The runtime is linked as a native library; its wasm blob is never used.
+SKIP_WASM_BUILD = "1"
+
+[net]
+# The polkadot-sdk repository is large; the git command line fetches it more reliably
+# than cargo's built-in client.
+git-fetch-with-cli = true

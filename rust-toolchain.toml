@@ -1,0 +1,4 @@
+# Keep in step with subtensor's own rust-toolchain.toml (scripts/sync-subtensor.sh does this).
+[toolchain]
+channel = "1.89"
+profile = "minimal"
