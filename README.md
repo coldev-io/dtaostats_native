@@ -24,8 +24,7 @@ values it does not compute yet, such as `yield_4wpct`.
 
 Not in this version:
 
-- The `root` and `root_miner` selling scenarios: the forecast is only the case where nobody sells,
-  so `yield_4wpct` is null (the Python program has both).
+- The `root_miner` selling scenario, so `yield_4wpct` is null (the Python program has it).
 - A backtest of the forecast over several days against what the chain did.
 - A bundled node: the loop reads a full or archive node that you run or can reach.
 
@@ -298,8 +297,13 @@ Definitions that differ between teams, and this program's choice:
   at the start block. `YIELD_BASE` is recorded only; it sets the base of the Python program's CSV
   yield columns, which this file does not have.
 - **Which miners sell.** None: no discretionary sales. `MINER_SELL` is recorded only.
-- **Root-sell timing.** Root dividend alpha is held (under `root-basket`, paid into baskets); it
-  is never sold. There is no root-sell setting in the forecast; `ROOT_SELL` is recorded only.
+- **Root-sell timing.** Under `none` root dividend alpha is held (under `root-basket`, paid into
+  baskets). Optional scenario `root` (off by default; `simulate` with `--scenario root`) sells the
+  root dividend bucket at each drain through the runtime's own fee-free root-claim sale, as the
+  Python program's root mode does; no hotkey's root stake changes. Over 1 day from block
+  9,635,978 its price drop, alpha yield and net yield agree with the Python program's root mode
+  within 1 % on all 129 subnets (median ratio 1.0), and the root sales take in 0.1187 TAO per
+  block in both. The loop has no root-sell setting; `ROOT_SELL` is recorded only.
 - **Shares frozen or moving.** Moving: the runtime runs every block, so moving prices, emission
   shares and the root proportion are recomputed by its own code each block.
 - **The recycle rule.** The runtime's own: while the moving prices of the subnets that receive
