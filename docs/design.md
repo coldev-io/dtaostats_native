@@ -210,4 +210,44 @@ Not run: other pallets' hooks (no effect on pools), extrinsics (no trading
 is the premise; the sell-pressure scenario is the only exception),
 `on_idle` subnet dissolution, new subnet registrations, the drand pulses
 for commit-reveal weights (not fetched: weights stay as they are) and the
-root claimant index walk (see *Skipped walks*).
+root claimant index walk (see *Skipped walks*). The oracle's feeds and the
+validators' weight setting are kept going on purpose (next section).
+
+## Not a void: the actors that keep acting
+
+Running `block_step` with no extrinsics at all is the chain in a void, and
+two things then die that change the numbers:
+
+1. **The TAO/USD oracle.** Its feed arrives by extrinsic. A gamma mint
+   needs a feed at most 300 blocks old (`TAO_USD_PRICE_MAX_AGE`), so after
+   an hour every gamma conversion fails (`TaoUsdPriceUnavailable`) and the
+   source subnets' alpha is no longer sold. On chain the oracle feeds
+   continuously: the unconverted gamma backlog is empty.
+2. **Weight setting.** Validators set weights by extrinsic too. Without it
+   they all pass the activity cutoff within about a day, and epochs then
+   pay incentive differently. That moves the owners' `MinerBurned`, which
+   scales the emission shares: a subnet whose owner withholds 100 % of
+   miner incentive (and so gets no TAO emission) starts receiving emission
+   in a void run, which is an artifact, not a forecast.
+
+What the exact runs do instead (`sim::Actors`, only for projections; the
+next-block report and `--verify` run the chain untouched):
+
+| actor | what it keeps doing | trade-off |
+|---|---|---|
+| TAO/USD oracle | feeds its last price every 100 blocks, through the runtime's own `do_feed_tao_usd_price` | TAO/USD is held constant; inside `block_step` it only values the gamma credited (and its minimum-amount check), never the alpha sold |
+| validators and other active neurons | keep their cadence: before each epoch of their subnet, `LastUpdate` of every neuron active at the snapshot moves on by the blocks elapsed; their weights stay as they are | weights are held constant, and commit-reveal commits are not revealed (drand pulses after the snapshot do not exist yet), which is what "nobody changes anything" means |
+
+Alternatives considered: feeding a TAO/USD trend (speculation, and it does
+not change alpha amounts); patching the oracle's age check (would modify
+the runtime, against the premise of this tool); submitting real
+`set_weights` extrinsics (needs signatures and the commit-reveal flow for
+the same effect on epochs as keeping `LastUpdate` fresh); leaving the void
+(numbers that describe a chain nobody runs).
+
+Owners change nothing (burn, weights, gamma shares, emission split), no
+subnets register or dissolve, and root stakers either never claim
+(`no_trade`) or claim and sell as dividends accrue (`sell_pressure`). The
+fast model makes the same assumptions implicitly: `MinerBurned` and the
+emission weights stay as they are, and gamma converts within the runtime's
+limits.

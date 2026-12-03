@@ -204,6 +204,7 @@ fn start_run(
     let name = scenario.name();
     let snap = prepare(latest, rpc, shared)?;
     let mut run = Run::new(&snap, scenario);
+    run.keep_actors_alive();
     let day = state::probing(|| run.advance_to(BLOCKS_PER_DAY));
     if let (Ok(day), true) = (&day, run.gaps().is_empty()) {
         let day = day.clone();
@@ -224,6 +225,7 @@ fn start_run(
         return None;
     }
     let mut run = Run::new(&more, scenario);
+    run.keep_actors_alive();
     run.fetch_from(more.source(rpc));
     match run.advance_to(BLOCKS_PER_DAY) {
         Ok(day) => Some((run, day)),

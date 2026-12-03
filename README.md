@@ -19,6 +19,11 @@ reads.
   block through every horizon on background threads and reports it next to
   the fast projections (`exact`), so the fast model is checked against the
   runtime continuously.
+- **Not a void**: nobody trades, but the chain's actors keep acting - the
+  TAO/USD oracle keeps feeding (gamma conversions need it) and validators
+  keep their weights and cadence (otherwise epochs, `MinerBurned` and with
+  them the emission shares drift within a day). The choices and their
+  trade-offs: [docs/design.md](docs/design.md#not-a-void-the-actors-that-keep-acting).
 - **Easy to follow subtensor**: nothing in subtensor is modified. The crate
   is dropped into a subtensor checkout (`support/`, already a workspace
   member); `subtensor.version` names the release. A runtime upgrade is a

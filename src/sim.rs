@@ -14,13 +14,14 @@ use std::time::Instant;
 use frame_support::storage::{StoragePrefixedMap, TransactionOutcome, with_transaction};
 use node_subtensor_runtime::Runtime;
 use pallet_subtensor::{
-    AlphaDividendsPerSubnet, AlphaV2, EmissionGateBar, EmissionIndex, LastEpochBlock, MaxEpochsPerBlock, MinerBurned,
-    PendingBasketDeposits, PendingGammaEmission, PendingOwnerCut, PendingRootAlphaDivs, PendingServerEmission,
-    PendingValidatorEmission, SubnetAlphaInEmission, SubnetAlphaOut, SubnetAlphaOutEmission, SubnetExcessTao,
-    SubnetMovingPrice, SubnetProtocolAlpha, SubnetTAO, SubnetTaoInEmission, UnconvertedGammaEmission,
+    AlphaDividendsPerSubnet, AlphaV2, EmissionGateBar, EmissionIndex, LastEpochBlock, LastUpdate, MaxEpochsPerBlock,
+    MinerBurned, PendingBasketDeposits, PendingGammaEmission, PendingOwnerCut, PendingRootAlphaDivs,
+    PendingServerEmission, PendingValidatorEmission, SubnetAlphaInEmission, SubnetAlphaOut, SubnetAlphaOutEmission,
+    SubnetExcessTao, SubnetMovingPrice, SubnetProtocolAlpha, SubnetTAO, SubnetTaoInEmission, TaoUsdPrice,
+    TaoUsdPriceOracle, UnconvertedGammaEmission,
 };
 use sp_runtime::{AccountId32, DispatchError};
-use subtensor_runtime_common::{AlphaBalance, NetUid, TaoBalance, Token};
+use subtensor_runtime_common::{AlphaBalance, MechId, NetUid, NetUidStorageIndex, TaoBalance, Token};
 use subtensor_swap_interface::SwapHandler;
 
 use crate::ext::{Gaps, MemExt, SkippedWalk, Source, Unpublished};
@@ -189,11 +190,19 @@ pub fn held_alpha(netuid: NetUid) -> u64 {
 /// Growth of one staked α in the epoch that just ran on `netuid`: the alpha
 /// dividends it paid (before validator take) shared over all held α except
 /// the protocol's - the definition the Python backend and the old site use.
+/// The runtime records each validator's dividends after its take
+/// (`AlphaDividendsPerSubnet` holds the nominators' part), so the take, read
+/// as the epoch used it, is added back.
 fn epoch_growth(netuid: NetUid) -> f64 {
-    let dividends: u128 =
-        AlphaDividendsPerSubnet::<Runtime>::iter_prefix_values(netuid).map(|d| d.to_u64() as u128).sum();
+    let dividends: f64 = AlphaDividendsPerSubnet::<Runtime>::iter_prefix(netuid)
+        .map(|(hotkey, nominators)| {
+            let take = Subtensor::get_hotkey_take_float(&hotkey).to_num::<f64>();
+            let nominators = nominators.to_u64() as f64;
+            if take < 1.0 { nominators / (1.0 - take) } else { nominators }
+        })
+        .sum();
     let staked = held_alpha(netuid).saturating_sub(SubnetProtocolAlpha::<Runtime>::get(netuid).to_u64());
-    if staked == 0 { 0.0 } else { (dividends as f64 / staked as f64).ln_1p() }
+    if staked == 0 { 0.0 } else { (dividends / staked as f64).ln_1p() }
 }
 
 /// Holders sell this block's miner incentive (the part the owner does not
@@ -237,6 +246,89 @@ fn record_first(first: &mut FirstBlock) {
     first.gate_bar_bits = EmissionGateBar::<Runtime>::get().to_bits();
 }
 
+/// Blocks between the simulated oracle's feeds (a gamma mint needs a feed at
+/// most `TAO_USD_PRICE_MAX_AGE` = 300 blocks old).
+const ORACLE_FEED_EVERY: u64 = 100;
+
+/// What the chain's actors keep doing in a projection although nobody
+/// trades (the chain must not run "in a void"):
+///
+/// - the TAO/USD oracle keeps feeding its last price through the runtime's
+///   own `do_feed_tao_usd_price`, so gamma conversions go on (without feeds
+///   they stop after 300 blocks). Trade-off: TAO/USD is held constant;
+/// - neurons that were active at the snapshot keep setting the same weights
+///   at their usual cadence: before each epoch of their subnet their
+///   `LastUpdate` moves on by the blocks elapsed. Without this, validators
+///   pass the activity cutoff within about a day and epochs pay out
+///   differently - including the owner's `MinerBurned`, which scales the
+///   emission shares. Trade-off: weights are held constant (no new
+///   commit-reveal reveals), which is what "nobody changes anything" means.
+struct Actors {
+    oracle: Option<AccountId32>,
+    last_feed: u64,
+    /// Per subnet, per mechanism: the snapshot's `LastUpdate` and the neurons
+    /// within the activity cutoff then.
+    neurons: BTreeMap<NetUid, Vec<(NetUidStorageIndex, Vec<u64>, Vec<usize>)>>,
+}
+
+impl Actors {
+    /// Inside the externalities, at the snapshot.
+    fn read(block0: u64, nets: &[NetUid]) -> Self {
+        let mut neurons = BTreeMap::new();
+        for &net in nets {
+            let cutoff = Subtensor::get_activity_cutoff_blocks(net);
+            let mechanisms = u8::from(Subtensor::get_current_mechanism_count(net)).max(1);
+            let per_mechanism = (0..mechanisms)
+                .map(|m| {
+                    let index = Subtensor::get_mechanism_storage_index(net, MechId::from(m));
+                    let last = LastUpdate::<Runtime>::get(index);
+                    let active = last
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| **b > 0 && **b + cutoff >= block0)
+                        .map(|(u, _)| u)
+                        .collect();
+                    (index, last, active)
+                })
+                .collect();
+            neurons.insert(net, per_mechanism);
+        }
+        Self {
+            oracle: TaoUsdPriceOracle::<Runtime>::get(),
+            last_feed: TaoUsdPrice::<Runtime>::get().map_or(0, |state| state.fed_at),
+            neurons,
+        }
+    }
+
+    /// Before block `n`'s `block_step`.
+    fn act(&mut self, block0: u64, n: u64) {
+        if let Some(oracle) = &self.oracle {
+            if n >= self.last_feed + ORACLE_FEED_EVERY {
+                if let Some(state) = TaoUsdPrice::<Runtime>::get() {
+                    let origin = node_subtensor_runtime::RuntimeOrigin::signed(oracle.clone());
+                    if Subtensor::do_feed_tao_usd_price(origin, state.feed).is_ok() {
+                        self.last_feed = n;
+                    }
+                }
+            }
+        }
+        for (&net, mechanisms) in &self.neurons {
+            if !Subtensor::should_run_epoch(net, n) {
+                continue;
+            }
+            for (index, at_snapshot, active) in mechanisms {
+                let mut last = LastUpdate::<Runtime>::get(*index);
+                for &uid in active {
+                    if let (Some(slot), Some(then)) = (last.get_mut(uid), at_snapshot.get(uid)) {
+                        *slot = then + (n - block0);
+                    }
+                }
+                LastUpdate::<Runtime>::insert(*index, last);
+            }
+        }
+    }
+}
+
 /// One scenario in progress: the runtime state `offset` blocks after the
 /// snapshot. `advance_to` runs `block_step` block by block.
 pub struct Run {
@@ -256,6 +348,7 @@ struct Progress {
     first: FirstBlock,
     cost: StepCost,
     started: Instant,
+    actors: Option<Actors>,
 }
 
 impl Run {
@@ -271,8 +364,16 @@ impl Run {
             first: FirstBlock::default(),
             cost: StepCost::default(),
             started: Instant::now(),
+            actors: None,
         };
         Self { ext, progress, start }
+    }
+
+    /// Keep the oracle and the active neurons going (see `Actors`); for
+    /// projections, not for checking a real block.
+    pub fn keep_actors_alive(&mut self) {
+        let Self { ext, progress, .. } = self;
+        progress.actors = Some(ext.execute_with(|| Actors::read(progress.block0, &progress.nets)));
     }
 
     /// Leave out what the next block's report does not depend on (see
@@ -337,6 +438,9 @@ impl Progress {
             let n = self.block0 + self.offset;
             System::set_block_number(n as u32);
             System::reset_events();
+            if let Some(actors) = self.actors.as_mut() {
+                actors.act(self.block0, n);
+            }
             let step = Instant::now();
             if let Err(e) = Subtensor::block_step() {
                 log::warn!("block_step at {n}: {e}");
@@ -428,6 +532,9 @@ pub fn horizon_probe(snap: &Snapshot) -> Gaps {
     let mut ext = externalities(snap);
     probe_with(&mut ext, || {
         System::set_block_number((snap.block + 1) as u32);
+        let mut actors = Actors::read(snap.block, &netuids());
+        actors.last_feed = 0;
+        actors.act(snap.block, snap.block + 1);
         let pots: BTreeMap<NetUid, _> = netuids()
             .into_iter()
             .map(|n| {
