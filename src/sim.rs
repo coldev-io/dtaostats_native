@@ -283,6 +283,10 @@ impl ActorSet {
 
 /// Longest look-back for the registration rate.
 const REGISTRATION_WINDOW_MAX: u64 = 7 * BLOCKS_PER_DAY as u64;
+/// Shortest look-back: a few subnets set an immunity period of 1-300 blocks, where one
+/// registration more or less would swing the rate by up to 7200/day. Beyond the immunity
+/// period some registrations may already be pruned, so there the rate is a lower bound.
+const REGISTRATION_WINDOW_MIN: u64 = 1000;
 
 /// New neurons keep registering, each subnet at the rate it had recently: the UIDs whose
 /// `BlockAtRegistration` falls in the last `ImmunityPeriod` blocks (at most 7 days, at
@@ -326,7 +330,7 @@ impl Registrants {
                 continue;
             }
             let window = u64::from(st::ImmunityPeriod::<Runtime>::get(netuid))
-                .min(REGISTRATION_WINDOW_MAX)
+                .clamp(REGISTRATION_WINDOW_MIN, REGISTRATION_WINDOW_MAX)
                 .min(now.saturating_sub(st::NetworkRegisteredAt::<Runtime>::get(netuid)));
             if window == 0 {
                 continue;
