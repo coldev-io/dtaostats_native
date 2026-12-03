@@ -151,6 +151,8 @@ Settings (environment or `.env`):
 | `DTAOSTATS_PER_BLOCK` | unset | `1`: also `./out/blocks/<block>.json` for every block |
 | `DTAOSTATS_ARCHIVE_KEEP` | `7200` | blocks kept in `./out/blocks` (`0` = all) |
 | `DTAOSTATS_JSON_EXTRAS` | `0` | `1`: every per-subnet key in the JSON, not only the core set |
+| `DTAOSTATS_ACTORS` | `oracle,weights` | non-trading actors that keep acting in the forecast (Actors in the forecast); `none` = runtime hooks only |
+| `DTAOSTATS_TAO_USD` | empty (last feed) | TAO/USD price the simulated oracle feeds, in US dollars |
 | `DTAOSTATS_OUT_DIR` | `./out` | where the JSON/CSV are written on the host |
 | `DTAOSTATS_UID` / `DTAOSTATS_GID` | `1000` | user the container runs as; the output files belong to it |
 | `DTAOSTATS_CPUS` | `0` (no limit) | cores the container may use |

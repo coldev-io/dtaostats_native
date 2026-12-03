@@ -2,29 +2,34 @@
 //!
 //! Every simulated block goes through `Executive::initialize_block` (all `on_initialize`
 //! hooks: coinbase, epochs, basket flush, moving prices, ...), the timestamp inherent,
-//! and `Executive::finalize_block` (`on_idle`, `on_finalize`). No signed extrinsics are
-//! applied. On top of that, a scenario may sell alpha after each block through the
-//! pallet's swap (`swap_alpha_for_tao`, which `remove_stake` uses):
+//! and `Executive::finalize_block` (`on_idle`, `on_finalize`). Inside each block the
+//! chain's non-trading actors keep acting ([`Actors`]): the TAO/USD oracle feeds its
+//! price and validators re-set their weights, through the pallet's own call code. On top
+//! of that, a scenario may sell alpha after each block through the pallet's swap
+//! (`swap_alpha_for_tao`, which `remove_stake` uses):
 //!
 //! * `Hold`: nobody trades; root dividends stay in the validators' beta baskets.
 //! * `RootSell`: every root dividend is claimed and sold as soon as it is credited to a
 //!   basket (the assumption of the original page's price-drop columns).
 //! * `RootAndMinersSell`: in addition, miners sell their incentive after each epoch.
 //!
-//! In every scenario the neurons keep their weights and their weight-setting cadence:
+//! In every scenario the validators keep their weights and their weight-setting cadence:
 //! empty blocks carry no `set_weights`, and without [`WeightSetters`] every validator
-//! would drop out of consensus after `ActivityCutoff` blocks, changing who earns what.
+//! would drop out of consensus after the activity cutoff, changing who earns what.
 
 use std::{collections::BTreeMap, time::Instant};
 
 use codec::Encode;
 use node_subtensor_runtime::{
-    Executive, Header, Runtime, RuntimeCall, SubtensorModule, UncheckedExtrinsic,
+    Executive, Header, Runtime, RuntimeCall, RuntimeOrigin, SubtensorModule, UncheckedExtrinsic,
 };
 use pallet_subtensor as st;
 use sp_consensus_aura::{AURA_ENGINE_ID, Slot};
-use sp_runtime::{Digest, DigestItem, traits::Header as _};
-use subtensor_runtime_common::{AccountId, NetUid, NetUidStorageIndex};
+use sp_runtime::{
+    Digest, DigestItem,
+    traits::{Dispatchable, Header as _},
+};
+use subtensor_runtime_common::{AccountId, MechId, NetUid};
 
 use crate::{flat::State, metrics};
 
@@ -120,7 +125,14 @@ impl Scenario {
 }
 
 /// Execute one block containing only the timestamp inherent. Returns its header.
+#[cfg(test)]
 pub fn next_block(parent: &Header) -> Header {
+    next_block_with(parent, |_| {})
+}
+
+/// Execute one block: the timestamp inherent, then `actions(block number)` (the actors'
+/// calls, inside the block as their extrinsics would be), then finalization.
+pub fn next_block_with(parent: &Header, actions: impl FnOnce(u64)) -> Header {
     let slot = u64::from(pallet_aura::CurrentSlot::<Runtime>::get()) + 1;
     let digest = Digest {
         logs: vec![DigestItem::PreRuntime(AURA_ENGINE_ID, Slot::from(slot).encode())],
@@ -141,44 +153,249 @@ pub fn next_block(parent: &Header) -> Header {
         Ok(Ok(())) => {}
         other => panic!("timestamp inherent rejected at block {}: {other:?}", header.number),
     }
+    actions(u64::from(header.number));
     Executive::finalize_block()
 }
 
-/// Neurons that were active at the start keep setting (the same) weights: their
-/// `LastUpdate` is moved forward so that its age stays what it was at the start, the
-/// state `set_weights` / weight reveals would leave. Inactive neurons stay inactive.
+/// The chain's actors that keep acting in the simulated blocks besides the runtime's hooks
+/// (DESIGN.md, "Actors in the forecast"). Trading is never among them: the scenarios'
+/// sales are the only trades.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Actors {
+    /// The TAO/USD oracle keeps feeding, at its cadence: without a feed younger than
+    /// `TAO_USD_PRICE_MAX_AGE` (300 blocks) gamma emission stops converting.
+    pub oracle: bool,
+    /// The price it feeds, in gamma units (1e9 per US dollar); `None`: its last feed.
+    pub tao_usd: Option<u64>,
+    /// Validators that were active keep re-setting their last weights at their cadence,
+    /// through the pallet's own weight-setting code (what `set_weights` and weight
+    /// reveals run): otherwise every validator falls out of consensus after the activity
+    /// cutoff.
+    pub weights: bool,
+}
+
+impl Default for Actors {
+    fn default() -> Self {
+        Self { oracle: true, tao_usd: None, weights: true }
+    }
+}
+
+impl Actors {
+    /// The chain in a void: only the hooks run.
+    pub const NONE: Actors = Actors { oracle: false, tao_usd: None, weights: false };
+
+    /// "oracle,weights" (the default), "all" or "none".
+    pub fn parse(text: &str, tao_usd: Option<f64>) -> Result<Actors, String> {
+        let mut out = Actors::NONE;
+        for part in text.split(',').map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()) {
+            match part.as_str() {
+                "none" => {}
+                "all" => out = Actors { tao_usd: None, ..Actors::default() },
+                "oracle" => out.oracle = true,
+                "weights" => out.weights = true,
+                _ => return Err(format!("unknown actor {part:?}: use oracle, weights, all or none")),
+            }
+        }
+        if let Some(usd) = tao_usd {
+            if !(usd.is_finite() && usd > 0.0) {
+                return Err(format!("bad TAO/USD price {usd}"));
+            }
+            out.tao_usd = Some((usd * 1e9).round() as u64);
+        }
+        Ok(out)
+    }
+
+    pub fn describe(&self) -> String {
+        let mut parts = vec![];
+        if self.oracle {
+            parts.push(match self.tao_usd {
+                Some(p) => format!("TAO/USD oracle feeding {:.2} USD", p as f64 / 1e9),
+                None => "TAO/USD oracle feeding its last price".to_string(),
+            });
+        }
+        if self.weights {
+            parts.push("validators re-setting their weights".to_string());
+        }
+        if parts.is_empty() { "none (only the runtime's hooks)".into() } else { parts.join(", ") }
+    }
+
+    /// The actors as of the current state.
+    pub(crate) fn start(&self) -> ActorSet {
+        ActorSet {
+            oracle: if self.oracle { OracleFeeder::new(self.tao_usd) } else { None },
+            weights: self.weights.then(WeightSetters::new),
+        }
+    }
+}
+
+/// The actors of one simulation, with their counters.
+#[derive(Default)]
+pub(crate) struct ActorSet {
+    pub(crate) oracle: Option<OracleFeeder>,
+    pub(crate) weights: Option<WeightSetters>,
+}
+
+impl ActorSet {
+    /// Inside block `n`, after its inherents.
+    pub(crate) fn in_block(&mut self, n: u64) {
+        if let Some(o) = self.oracle.as_mut() {
+            o.in_block(n);
+        }
+        if let Some(w) = self.weights.as_mut() {
+            w.in_block(n);
+        }
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        let mut parts = vec![];
+        if let Some(o) = &self.oracle {
+            parts.push(format!("oracle fed {} times ({} refused)", o.fed, o.refused));
+        }
+        if let Some(w) = &self.weights {
+            parts.push(w.summary());
+        }
+        if parts.is_empty() { "no actors".into() } else { parts.join("; ") }
+    }
+}
+
+/// Feeds between the oracle's TAO/USD feeds on the chain (measured: DESIGN.md).
+pub(crate) const ORACLE_FEED_EVERY: u64 = 25;
+
+/// The TAO/USD oracle: `feed_tao_usd_price` dispatched with the oracle account's origin
+/// every [`ORACLE_FEED_EVERY`] blocks, the pallet's own code (checks, accepted-price
+/// ramp, event). Without it, gamma minting refuses every conversion
+/// (`TaoUsdPriceUnavailable`) once the last feed is `TAO_USD_PRICE_MAX_AGE` blocks old,
+/// and the alpha of gamma shares piles up unconverted: no sale on the source subnet, no
+/// buy-and-burn on the target.
+pub(crate) struct OracleFeeder {
+    oracle: AccountId,
+    price: u64,
+    last: u64,
+    pub(crate) fed: u32,
+    pub(crate) refused: u32,
+}
+
+impl OracleFeeder {
+    fn new(tao_usd: Option<u64>) -> Option<Self> {
+        let Some(oracle) = st::TaoUsdPriceOracle::<Runtime>::get() else {
+            log::warn!("actors: no TAO/USD oracle account in the state; nothing is fed");
+            return None;
+        };
+        let state = st::TaoUsdPrice::<Runtime>::get();
+        let Some(price) = tao_usd.or(state.as_ref().map(|s| s.feed)) else {
+            log::warn!("actors: the TAO/USD oracle never fed and no price was given; nothing is fed");
+            return None;
+        };
+        let last = state.map_or(0, |s| s.fed_at);
+        Some(Self { oracle, price, last, fed: 0, refused: 0 })
+    }
+
+    fn in_block(&mut self, n: u64) {
+        if n < self.last.saturating_add(ORACLE_FEED_EVERY) {
+            return;
+        }
+        let call = RuntimeCall::SubtensorModule(st::Call::feed_tao_usd_price { price: self.price });
+        match call.dispatch(RuntimeOrigin::signed(self.oracle.clone())) {
+            Ok(_) => {
+                self.fed += 1;
+                self.last = n;
+            }
+            Err(e) => {
+                if self.refused == 0 {
+                    log::warn!("actors: TAO/USD feed refused at block {n}: {:?}", e.error);
+                }
+                self.refused += 1;
+                // Try again at the next block.
+            }
+        }
+    }
+}
+
+/// One validator's weight row on one mechanism, re-set every `period` blocks.
+struct Setter {
+    netuid: NetUid,
+    mecid: MechId,
+    hotkey: AccountId,
+    period: u64,
+    next: u64,
+}
+
+/// Validators that were active at the start keep setting weights: each re-sets the row
+/// it last set (or revealed), at its cadence, through `do_set_mechanism_weights`, the code
+/// `set_weights` and the reveal of committed weights run (checks, `LastUpdate`, event).
+/// Their cadence: once per epoch (`tempo + 1` blocks, at least the rate limit), or the
+/// age of their last update if that was longer, never more than the activity cutoff,
+/// so who is active stays as it was. Neurons that were inactive, or never set weights
+/// (miners), do nothing. A refused call is counted and the validator ages as on the chain.
 pub(crate) struct WeightSetters {
-    /// storage index (subnet, mechanism) -> per uid: age of the last update, if active
-    ages: Vec<(NetUidStorageIndex, Vec<Option<u64>>)>,
+    setters: Vec<Setter>,
+    pub(crate) set: u64,
+    pub(crate) refused: BTreeMap<String, u64>,
 }
 
 impl WeightSetters {
     pub(crate) fn new() -> Self {
         let now = u64::from(frame_system::Pallet::<Runtime>::block_number());
-        let ages = st::LastUpdate::<Runtime>::iter()
-            .map(|(index, updates)| {
-                let cutoff = u64::from(st::ActivityCutoff::<Runtime>::get(SubtensorModule::get_netuid(index)));
-                let ages = updates
-                    .iter()
-                    .map(|&u| (u.saturating_add(cutoff) >= now).then(|| now.saturating_sub(u)))
-                    .collect();
-                (index, ages)
-            })
-            .collect();
-        Self { ages }
+        let mut setters = vec![];
+        for (index, updates) in st::LastUpdate::<Runtime>::iter() {
+            let Ok((netuid, mecid)) = SubtensorModule::get_netuid_and_subid(index) else { continue };
+            if netuid.is_root() {
+                continue;
+            }
+            let cutoff = SubtensorModule::get_activity_cutoff_blocks(netuid);
+            let epoch = (u64::from(st::Tempo::<Runtime>::get(netuid)) + 1)
+                .max(SubtensorModule::get_weights_set_rate_limit(netuid))
+                .min(cutoff);
+            for (uid, &updated) in updates.iter().enumerate() {
+                // The epoch's activity test: inactive once `updated + cutoff < block`.
+                let Ok(uid) = u16::try_from(uid) else { continue };
+                if updated == 0 || updated.saturating_add(cutoff) < now {
+                    continue;
+                }
+                if st::Weights::<Runtime>::get(index, uid).is_empty() {
+                    continue;
+                }
+                let Ok(hotkey) = st::Keys::<Runtime>::try_get(netuid, uid) else { continue };
+                let period = now.saturating_sub(updated).max(epoch).max(1);
+                setters.push(Setter { netuid, mecid, hotkey, period, next: (updated + period).max(now + 1) });
+            }
+        }
+        Self { setters, set: 0, refused: BTreeMap::new() }
     }
 
-    /// Before block `n`.
-    pub(crate) fn before_block(&self, n: u64) {
-        for (index, ages) in &self.ages {
-            st::LastUpdate::<Runtime>::mutate(index, |updates| {
-                for (u, age) in updates.iter_mut().zip(ages) {
-                    if let Some(age) = age {
-                        *u = n.saturating_sub(*age);
-                    }
-                }
+    fn in_block(&mut self, n: u64) {
+        for s in self.setters.iter_mut().filter(|s| s.next <= n) {
+            s.next = n + s.period;
+            let index = SubtensorModule::get_mechanism_storage_index(s.netuid, s.mecid);
+            let Ok(uid) = SubtensorModule::get_uid_for_net_and_hotkey(s.netuid, &s.hotkey) else {
+                *self.refused.entry("not registered".into()).or_default() += 1;
+                continue;
+            };
+            let (uids, values): (Vec<u16>, Vec<u16>) = st::Weights::<Runtime>::get(index, uid).into_iter().unzip();
+            let version = SubtensorModule::get_weights_version_key(s.netuid);
+            let origin = RuntimeOrigin::signed(s.hotkey.clone());
+            let result = frame_support::storage::with_storage_layer(|| {
+                SubtensorModule::do_set_mechanism_weights(origin, s.netuid, s.mecid, uids, values, version)
             });
+            match result {
+                Ok(()) => self.set += 1,
+                Err(e) => *self.refused.entry(format!("{e:?}")).or_default() += 1,
+            }
         }
+    }
+
+    pub(crate) fn validators(&self) -> usize {
+        self.setters.len()
+    }
+
+    fn summary(&self) -> String {
+        let refused: u64 = self.refused.values().sum();
+        let mut out = format!("{} validator rows re-set weights {} times", self.validators(), self.set);
+        if refused > 0 {
+            let why: Vec<String> = self.refused.iter().map(|(e, c)| format!("{e} x{c}")).collect();
+            out += &format!(", {refused} refused ({})", why.join(", "));
+        }
+        out
     }
 }
 
@@ -401,6 +618,7 @@ pub fn trace_root_dividends(
     header: &Header,
     netuid: Option<NetUid>,
     blocks: u32,
+    actors: &Actors,
 ) -> String {
     let rao = |a: u64| a as f64 / 1e9;
     let ours = move |n: NetUid| netuid.is_none_or(|m| m == n);
@@ -411,7 +629,7 @@ pub fn trace_root_dividends(
             .collect()
     };
     let spot = |n: NetUid| Swap::current_price(n).to_num::<f64>();
-    let weights = ext.execute_with(WeightSetters::new);
+    let mut cast = ext.execute_with(|| actors.start());
     let mut root = RootSellers::default();
     let mut out = String::from(
         "block,pending_alpha,accrued_alpha,to_queue_alpha,queued_alpha,credited_alpha,sold_alpha,\
@@ -422,9 +640,8 @@ pub fn trace_root_dividends(
     for _ in 0..blocks {
         let row = ext.execute_with(|| {
             let n = u64::from(parent.number) + 1;
-            weights.before_block(n);
             root.before_block();
-            parent = next_block(&parent);
+            parent = next_block_with(&parent, |n| cast.in_block(n));
             root.after_block(n);
             let now = pending();
             // Per subnet: an epoch drains the pending amount into the queue.
@@ -494,6 +711,7 @@ pub fn simulate(
     header: &Header,
     marks: &[u32],
     scenario: Scenario,
+    actors: &Actors,
     on_checkpoint: OnCheckpoint,
 ) -> Trajectory {
     let days = marks.last().copied().unwrap_or(0).div_ceil(BLOCKS_PER_DAY);
@@ -503,8 +721,8 @@ pub fn simulate(
     });
     let miners_sell = scenario == Scenario::RootAndMinersSell;
     let root_sells = scenario != Scenario::Hold;
-    let (probe, weights, mut sellers, mut root) = ext.execute_with(|| {
-        (StakeProbe::new(&netuids), WeightSetters::new(), MinerSellers::new(&netuids), RootSellers::default())
+    let (probe, mut cast, mut sellers, mut root) = ext.execute_with(|| {
+        (StakeProbe::new(&netuids), actors.start(), MinerSellers::new(&netuids), RootSellers::default())
     });
     let sample = |probe: &StakeProbe| {
         netuids
@@ -522,14 +740,13 @@ pub fn simulate(
     while done < total {
         parent = ext.execute_with(|| {
             let n = u64::from(parent.number) + 1;
-            weights.before_block(n);
             if miners_sell {
                 sellers.before_block(n);
             }
             if root_sells {
                 root.before_block();
             }
-            let header = next_block(&parent);
+            let header = next_block_with(&parent, |n| cast.in_block(n));
             if miners_sell {
                 sellers.after_block(n);
             }
@@ -566,6 +783,7 @@ pub fn simulate(
         root.flushes,
         sellers.sold_tao
     );
+    log::info!("sim [{}]: actors: {}", scenario.name(), cast.summary());
     traj.root_sold_tao = root.sold_tao;
     traj.root_stalled = root.stalled();
     traj.blocks = total;
@@ -573,22 +791,30 @@ pub fn simulate(
     traj
 }
 
-/// The forecast's assumptions without any trading (the hold scenario: empty blocks,
-/// neurons keep their weights), for backtests against the real chain. `at_day` sees
-/// the simulated state after every day.
-pub fn simulate_hold<S: State>(mut ext: S, header: &Header, days: u32, mut at_day: impl FnMut(u32, &mut S)) {
+/// The forecast's assumptions without any trading (the hold scenario: no trades, the
+/// actors keep acting), for backtests against the real chain. `at_day` sees the simulated
+/// state after every day.
+pub fn simulate_hold<S: State>(
+    mut ext: S,
+    header: &Header,
+    days: u32,
+    actors: &Actors,
+    mut at_day: impl FnMut(u32, &mut S),
+) {
     let started = Instant::now();
-    let weights = ext.execute_with(WeightSetters::new);
+    let mut cast = ext.execute_with(|| actors.start());
     let mut parent = header.clone();
     for done in 1..=days * BLOCKS_PER_DAY {
-        parent = ext.execute_with(|| {
-            weights.before_block(u64::from(parent.number) + 1);
-            next_block(&parent)
-        });
+        parent = ext.execute_with(|| next_block_with(&parent, |n| cast.in_block(n)));
         ext.commit();
         if done % BLOCKS_PER_DAY == 0 {
             let day = done / BLOCKS_PER_DAY;
-            log::info!("backtest: day {day}/{days} (block #{}), {:.0?} elapsed", parent.number, started.elapsed());
+            log::info!(
+                "backtest: day {day}/{days} (block #{}), {:.0?} elapsed; actors: {}",
+                parent.number,
+                started.elapsed(),
+                cast.summary()
+            );
             at_day(day, &mut ext);
         }
     }

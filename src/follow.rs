@@ -150,6 +150,7 @@ pub struct ForecastSlot {
 fn start_forecast(
     ext: &mut Ext,
     horizons: Vec<sim::Horizon>,
+    actors: sim::Actors,
     slot: Arc<Mutex<ForecastSlot>>,
     saved: PathBuf,
 ) -> Result<JoinHandle<()>, String> {
@@ -173,7 +174,7 @@ fn start_forecast(
             let label = horizons.iter().find(|h| h.blocks == reached).map_or("?", |h| h.label.as_str());
             log::info!("forecast from #{from}: {label} horizon published after {:.0?}", t.elapsed());
         };
-        run_scenarios(&base, &header, &horizons, &publish);
+        run_scenarios(&base, &header, &horizons, &actors, &publish);
         slot.lock().expect("not poisoned").running_from.remove(&from);
         log::info!("forecast from #{from} done in {:.0?}", t.elapsed());
     }))
@@ -203,6 +204,7 @@ pub fn run_scenarios(
     base: &flat::Base,
     header: &Header,
     horizons: &[sim::Horizon],
+    actors: &sim::Actors,
     publish: &(dyn Fn(&[sim::Trajectory]) + Sync),
 ) -> Vec<sim::Trajectory> {
     let marks: Vec<u32> = horizons.iter().map(|h| h.blocks).collect();
@@ -227,7 +229,7 @@ pub fn run_scenarios(
             .iter()
             .map(|&sc| {
                 let (on_checkpoint, marks) = (&on_checkpoint, &marks);
-                s.spawn(move || sim::simulate(FlatExt::new(base.clone()), header, marks, sc, on_checkpoint))
+                s.spawn(move || sim::simulate(FlatExt::new(base.clone()), header, marks, sc, actors, on_checkpoint))
             })
             .collect();
         jobs.into_iter().filter_map(|j| j.join().ok()).collect()
@@ -420,6 +422,8 @@ fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, output: 
 pub struct Schedule {
     pub every: Duration,
     pub jobs: usize,
+    /// Who keeps acting in the simulated blocks.
+    pub actors: sim::Actors,
 }
 
 /// `serve`: follow the finalized chain and rewrite the output after every block.
@@ -495,7 +499,13 @@ async fn follow(
                 jobs.retain(|j| !j.is_finished());
                 let due = last_start.is_none_or(|t| t.elapsed() >= schedule.every);
                 if !horizons.is_empty() && due && jobs.len() < schedule.jobs {
-                    jobs.push(start_forecast(&mut ext, horizons.to_vec(), slot.clone(), saved.clone())?);
+                    jobs.push(start_forecast(
+                        &mut ext,
+                        horizons.to_vec(),
+                        schedule.actors,
+                        slot.clone(),
+                        saved.clone(),
+                    )?);
                     last_start = Some(Instant::now());
                 }
                 publish(&mut ext, hash, &slot, output);

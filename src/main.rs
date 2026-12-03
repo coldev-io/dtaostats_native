@@ -25,6 +25,33 @@ struct Cli {
     cmd: Cmd,
 }
 
+/// Who keeps acting in the simulated blocks (DESIGN.md, "Actors in the forecast").
+#[derive(clap::Args, Clone)]
+struct ActorArgs {
+    /// Non-trading actors of the chain that keep acting in simulated blocks: "oracle"
+    /// (the TAO/USD feed, without which gamma emission stops after 300 blocks), "weights"
+    /// (validators re-set their weights at their cadence), "all" or "none" (only the
+    /// runtime's hooks run).
+    #[arg(long, env = "DTAOSTATS_ACTORS", default_value = "oracle,weights")]
+    actors: String,
+    /// TAO/USD price the oracle feeds, in US dollars (default or empty: its last feed).
+    #[arg(long, env = "DTAOSTATS_TAO_USD")]
+    // (A string: compose passes an empty value for "unset".)
+    tao_usd: Option<String>,
+}
+
+impl ActorArgs {
+    fn parse(&self) -> Result<sim::Actors, String> {
+        let tao_usd = match self.tao_usd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => Some(s.parse::<f64>().map_err(|_| format!("bad TAO/USD price {s:?}"))?),
+            None => None,
+        };
+        let actors = sim::Actors::parse(&self.actors, tao_usd)?;
+        log::info!("actors in simulated blocks: {}", actors.describe());
+        Ok(actors)
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Fetch the state at a block into a snapshot file.
@@ -70,6 +97,8 @@ enum Cmd {
         /// always has all). The variable takes 1/0, true/false, yes/no.
         #[arg(long, env = "DTAOSTATS_JSON_EXTRAS", value_parser = clap::builder::BoolishValueParser::new())]
         json_extras: bool,
+        #[command(flatten)]
+        actors: ActorArgs,
     },
     /// Follow the chain: execute every finalized block natively, rewrite the output after
     /// each one, and keep a forecast running in the background.
@@ -105,6 +134,8 @@ enum Cmd {
         /// Blocks the archive keeps (0 = all; 7200 = one day, ~1 GB with the core keys).
         #[arg(long, env = "DTAOSTATS_ARCHIVE_KEEP", default_value_t = 7200)]
         archive_keep: u64,
+        #[command(flatten)]
+        actors: ActorArgs,
     },
     /// Per-block trace of one subnet's root dividends (accrual, epoch, basket queue,
     /// basket credit, sale) in the root-sells scenario, as CSV on stdout.
@@ -116,6 +147,8 @@ enum Cmd {
         netuid: Option<u16>,
         #[arg(long, default_value_t = 720)]
         blocks: u32,
+        #[command(flatten)]
+        actors: ActorArgs,
     },
     /// Print the runtime's metadata hash (for `RUNTIME_METADATA_HASH`).
     MetadataHash,
@@ -132,6 +165,8 @@ enum Cmd {
         days: u32,
         #[arg(long, default_value = "backtest")]
         out: PathBuf,
+        #[command(flatten)]
+        actors: ActorArgs,
     },
     /// Exit 0 while the output is recent and not marked stale (container health check).
     Health {
@@ -189,8 +224,9 @@ async fn run(cmd: Cmd) -> Result<(), String> {
                 sim::bench(flat::FlatExt::new(base), &header, blocks, chunk);
             }
         }
-        Cmd::Report { state, horizons, days, out, json_extras } => {
+        Cmd::Report { state, horizons, days, out, json_extras, actors } => {
             let horizons = pick_horizons(&horizons, days)?;
+            let actors = actors.parse()?;
             let t = Instant::now();
             let (mut ext, _) = chain::load(&state).await?;
             log::info!("block #{} loaded in {:.1?}", ext.header.number, t.elapsed());
@@ -218,7 +254,7 @@ async fn run(cmd: Cmd) -> Result<(), String> {
                         log::warn!("{e}");
                     }
                 };
-                let runs = follow::run_scenarios(&base, &header, &horizons, &partial);
+                let runs = follow::run_scenarios(&base, &header, &horizons, &actors, &partial);
                 let longest = horizons.last().map_or("", |h| h.label.as_str());
                 log::info!("simulated {longest} x {} scenarios in {:.0?}", runs.len(), t.elapsed());
                 Some(sim::forecast(from, &horizons, &runs))
@@ -237,10 +273,12 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             forecast_jobs,
             archive_dir,
             archive_keep,
+            actors,
         } => {
             metadata_hash::check()?;
             let horizons = pick_horizons(&horizons, days)?;
             let schedule = follow::Schedule {
+                actors: actors.parse()?,
                 every: std::time::Duration::from_secs(60 * forecast_every),
                 jobs: match forecast_jobs {
                     0 => {
@@ -264,15 +302,17 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             metadata_hash::check()?;
             follow::verify(state, blocks).await?
         }
-        Cmd::TraceRoot { state, netuid, blocks } => {
+        Cmd::TraceRoot { state, netuid, blocks, actors } => {
+            let actors = actors.parse()?;
             let (mut ext, _) = chain::load(&state).await?;
             let header = ext.header.clone();
             let flat = flat::FlatExt::new(flat::base_from(&mut ext)?);
             drop(ext);
-            print!("{}", sim::trace_root_dividends(flat, &header, netuid.map(Into::into), blocks));
+            print!("{}", sim::trace_root_dividends(flat, &header, netuid.map(Into::into), blocks, &actors));
         }
         Cmd::MetadataHash => println!("{}", metadata_hash::compute()?),
-        Cmd::Backtest { state, pairs, days, out } => {
+        Cmd::Backtest { state, pairs, days, out, actors } => {
+            let actors = actors.parse()?;
             let mut ext = match pairs {
                 Some(path) => chain::load_pairs(&path)?,
                 None => chain::load(&state).await?.0,
@@ -321,7 +361,7 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             };
             let mut flat = flat;
             write(0, &mut flat);
-            sim::simulate_hold(flat, &header, days, write);
+            sim::simulate_hold(flat, &header, days, &actors, write);
         }
         Cmd::Health { out, max_behind } => {
             let now = std::time::SystemTime::now()

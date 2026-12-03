@@ -112,7 +112,8 @@ fn simulation_runs_all_scenarios() {
     // Two horizons: 12 hours, then 1 day (only the first 7200 blocks are simulated).
     let horizons = sim::parse_horizons("1d,12h").unwrap();
     assert_eq!(horizons.iter().map(|h| h.blocks).collect::<Vec<_>>(), [3600, 7200]);
-    let runs = crate::follow::run_scenarios(&base, &header, &horizons, &|runs: &[sim::Trajectory]| {
+    let actors = sim::Actors::default();
+    let runs = crate::follow::run_scenarios(&base, &header, &horizons, &actors, &|runs: &[sim::Trajectory]| {
         published.lock().unwrap().push(sim::forecast(0, &horizons, runs).from_block)
     });
     assert_eq!(
@@ -163,22 +164,166 @@ fn horizons_are_named_like_the_python_backend() {
     assert!(!report::is_forecast_key("yield_per_year"));
 }
 
+/// Run `blocks` blocks with `actors` on a flat copy of `base`; returns what `inspect` reads
+/// at the end and the actors' counters.
+fn run_actors<R>(
+    base: &flat::Base,
+    header: &Header,
+    blocks: u64,
+    actors: sim::Actors,
+    inspect: impl FnOnce() -> R,
+) -> (R, sim::ActorSet) {
+    let mut ext = FlatExt::new(base.clone());
+    let mut cast = ext.execute_with(|| actors.start());
+    let mut h = header.clone();
+    for _ in 0..blocks {
+        h = ext.execute_with(|| sim::next_block_with(&h, |n| cast.in_block(n)));
+        ext.commit();
+    }
+    (ext.execute_with(inspect), cast)
+}
+
+fn now() -> u64 {
+    u64::from(frame_system::Pallet::<Runtime>::block_number())
+}
+
 #[test]
-fn active_neurons_keep_setting_weights() {
-    let (mut ext, _, netuid) = small_chain();
-    ext.execute_with(|| {
-        let index = NetUidStorageIndex::from(netuid);
-        let before = pallet_subtensor::LastUpdate::<Runtime>::get(index);
-        let now = u64::from(frame_system::Pallet::<Runtime>::block_number());
-        let cutoff = u64::from(pallet_subtensor::ActivityCutoff::<Runtime>::get(netuid));
-        assert!(!before.is_empty() && before.iter().all(|u| u + cutoff >= now), "{before:?}");
-        let setters = sim::WeightSetters::new();
-        let later = now + 10 * cutoff;
-        setters.before_block(later);
-        let after = pallet_subtensor::LastUpdate::<Runtime>::get(index);
-        let expected: Vec<u64> = before.iter().map(|u| later - (now - u)).collect();
-        assert_eq!(after, expected);
+fn actors_parse() {
+    assert_eq!(sim::Actors::parse("oracle,weights", None), Ok(sim::Actors::default()));
+    assert_eq!(sim::Actors::parse("all", None), Ok(sim::Actors::default()));
+    assert_eq!(sim::Actors::parse("none", None), Ok(sim::Actors::NONE));
+    assert_eq!(sim::Actors::parse("", None), Ok(sim::Actors::NONE));
+    let a = sim::Actors::parse(" Oracle ", Some(412.5)).unwrap();
+    assert_eq!(a, sim::Actors { oracle: true, tao_usd: Some(412_500_000_000), weights: false });
+    assert!(sim::Actors::parse("oracle,trading", None).is_err());
+    assert!(sim::Actors::parse("oracle", Some(-1.0)).is_err());
+}
+
+#[test]
+fn validators_keep_setting_their_weights() {
+    let (mut ext, header, netuid) = small_chain();
+    let index = NetUidStorageIndex::from(netuid);
+    let (tempo, cutoff) = ext.execute_with(|| {
+        // The owner's validator sets a self-weight, as on a subnet without commit-reveal.
+        pallet_subtensor::CommitRevealWeightsEnabled::<Runtime>::insert(netuid, false);
+        pallet_subtensor::WeightsSetRateLimit::<Runtime>::insert(netuid, 0);
+        dispatch(
+            &hotkey(),
+            pallet_subtensor::Call::set_weights { netuid, dests: vec![0], weights: vec![u16::MAX], version_key: 0 },
+        );
+        assert_eq!(pallet_subtensor::LastUpdate::<Runtime>::get(index)[0], now());
+        let tempo = u64::from(pallet_subtensor::Tempo::<Runtime>::get(netuid));
+        (tempo, pallet_subtensor::Pallet::<Runtime>::get_activity_cutoff_blocks(netuid))
     });
+    ext.commit_all().expect("commit");
+    let base = flat::base_from(&mut ext).expect("flat copy");
+    let start = u64::from(header.number);
+    let blocks = cutoff + 2 * (tempo + 1);
+    let last_update = || (now(), pallet_subtensor::LastUpdate::<Runtime>::get(index)[0]);
+
+    // With the actor: a weight set once per epoch, so the validator stays active.
+    let weights_only = sim::Actors { weights: true, ..sim::Actors::NONE };
+    let ((end, updated), cast) = run_actors(&base, &header, blocks, weights_only, last_update);
+    let setters = cast.weights.as_ref().expect("on");
+    assert_eq!(setters.validators(), 1);
+    assert!(setters.refused.is_empty(), "{:?}", setters.refused);
+    assert!(setters.set >= blocks / (tempo + 1), "{} sets in {blocks} blocks", setters.set);
+    assert!(updated + tempo + 1 >= end && updated + cutoff >= end, "active: {updated} at {end}");
+
+    // In a void the validator ages out of consensus.
+    let ((end, updated), _) = run_actors(&base, &header, blocks, sim::Actors::NONE, last_update);
+    assert_eq!(updated, start);
+    assert!(updated + cutoff < end, "inactive after the cutoff");
+}
+
+fn owner2() -> AccountId {
+    AccountId::from([4u8; 32])
+}
+fn hotkey2() -> AccountId {
+    AccountId::from([5u8; 32])
+}
+fn oracle() -> AccountId {
+    AccountId::from([6u8; 32])
+}
+
+/// `small_chain` plus a second started subnet, the target of a 10 % gamma share of the
+/// first, and a TAO/USD oracle that fed once (200 USD). Returns (state, header, source,
+/// target).
+fn gamma_chain() -> (TestExternalities<sp_runtime::traits::BlakeTwo256>, Header, NetUid, NetUid) {
+    let (mut ext, mut header, source) = small_chain();
+    let target = ext.execute_with(|| {
+        RuntimeCall::Balances(node_subtensor_runtime::BalancesCall::transfer_keep_alive {
+            dest: owner2().into(),
+            value: (100_000 * TAO).into(),
+        })
+        .dispatch(RuntimeOrigin::signed(coldkey()))
+        .expect("funded");
+        // (Genesis rate-limits network registrations chain-wide.)
+        pallet_subtensor::NetworkRateLimit::<Runtime>::put(0);
+        dispatch(&owner2(), pallet_subtensor::Call::register_network { hotkey: hotkey2() });
+        let target = pallet_subtensor::NetworksAdded::<Runtime>::iter_keys()
+            .find(|n| pallet_subtensor::SubnetOwner::<Runtime>::get(n) == owner2())
+            .expect("second subnet registered");
+        dispatch(&owner2(), pallet_subtensor::Call::start_call { netuid: target });
+        dispatch(
+            &staker(),
+            pallet_subtensor::Call::add_stake { hotkey: hotkey2(), netuid: target, amount_staked: (1_000 * TAO).into() },
+        );
+        // What root's admin calls set on mainnet: gamma on, the share, the oracle account.
+        pallet_subtensor::GammaEnabled::<Runtime>::put(true);
+        pallet_subtensor::SubnetGammaEnabled::<Runtime>::insert(target, true);
+        pallet_subtensor::SubnetGammaEmission::<Runtime>::mutate(source, |shares| {
+            shares.try_push((target, u64::MAX / 10)).expect("room for a share")
+        });
+        pallet_subtensor::TaoUsdPriceOracle::<Runtime>::put(oracle());
+        header = sim::next_block(&header);
+        dispatch(&oracle(), pallet_subtensor::Call::feed_tao_usd_price { price: 200 * TAO });
+        header = sim::next_block(&header);
+        target
+    });
+    ext.commit_all().expect("commit");
+    (ext, header, source, target)
+}
+
+#[test]
+fn oracle_keeps_gamma_converting() {
+    let (mut ext, header, source, target) = gamma_chain();
+    let tempo = ext.execute_with(|| u64::from(pallet_subtensor::Tempo::<Runtime>::get(source)));
+    let base = flat::base_from(&mut ext).expect("flat copy");
+    // Past the feed's maximum age, then two more epochs of the source subnet.
+    let blocks = pallet_subtensor::TAO_USD_PRICE_MAX_AGE + 2 * (tempo + 1) + 2;
+    let read = || {
+        let gamma = pallet_subtensor::GammaDeposits::<Runtime>::get(target, hotkey())
+            .map_or(0, |d| u64::from(d.balance));
+        let unconverted = u64::from(pallet_subtensor::UnconvertedGammaEmission::<Runtime>::get(source, target));
+        let price = pallet_subtensor::Pallet::<Runtime>::mint_tao_usd_price(now()).ok();
+        let feed = pallet_subtensor::TaoUsdPrice::<Runtime>::get().map(|s| s.feed);
+        (gamma, unconverted, price, feed)
+    };
+
+    // In a void the feed expires: gamma minting refuses every conversion and the alpha
+    // allotted to the share piles up.
+    let ((gamma_void, unconverted_void, price, _), _) = run_actors(&base, &header, blocks, sim::Actors::NONE, read);
+    assert_eq!(price, None, "feed expired");
+    assert!(unconverted_void > 0);
+
+    // The oracle keeps feeding its last price: the share keeps converting.
+    let oracle_only = sim::Actors { oracle: true, ..sim::Actors::NONE };
+    let ((gamma, unconverted, price, feed), cast) = run_actors(&base, &header, blocks, oracle_only, read);
+    let feeder = cast.oracle.as_ref().expect("on");
+    assert_eq!(feeder.refused, 0);
+    assert!(u64::from(feeder.fed) >= blocks / sim::ORACLE_FEED_EVERY - 1, "{} feeds", feeder.fed);
+    assert_eq!(feed, Some(200 * TAO));
+    assert_eq!(price, Some(200 * TAO));
+    assert!(gamma > gamma_void, "converted: {gamma} vs {gamma_void}");
+    assert!(unconverted < unconverted_void, "{unconverted} vs {unconverted_void}");
+
+    // A given price: the feed moves at once, the accepted price ramps toward it.
+    let at_300 = sim::Actors { oracle: true, tao_usd: Some(300 * TAO), weights: false };
+    let ((_, _, price, feed), _) = run_actors(&base, &header, 50, at_300, read);
+    assert_eq!(feed, Some(300 * TAO));
+    let price = price.expect("fresh");
+    assert!(price > 200 * TAO && price < 300 * TAO, "ramping: {price}");
 }
 
 /// Storage of the pallets whose state the forecast reads.
@@ -411,10 +556,11 @@ fn root_sell_scenario_sells_queued_root_dividends() {
     ext.commit_all().expect("commit");
     let base = flat::base_from(&mut ext).expect("flat copy");
     let none = &|_: &sim::Trajectory| {};
-    let sell = sim::simulate(FlatExt::new(base.clone()), &header, &[50], sim::Scenario::RootSell, none);
+    let actors = sim::Actors::default();
+    let sell = sim::simulate(FlatExt::new(base.clone()), &header, &[50], sim::Scenario::RootSell, &actors, none);
     assert!(sell.root_sold_tao > 0.0, "root dividends sold: {}", sell.root_sold_tao);
     assert!(!sell.root_stalled);
-    let hold = sim::simulate(FlatExt::new(base), &header, &[50], sim::Scenario::Hold, none);
+    let hold = sim::simulate(FlatExt::new(base), &header, &[50], sim::Scenario::Hold, &actors, none);
     assert_eq!(hold.root_sold_tao, 0.0);
     let (p_sell, _) = sell.samples[&50][&u16::from(netuid)];
     let (p_hold, _) = hold.samples[&50][&u16::from(netuid)];
