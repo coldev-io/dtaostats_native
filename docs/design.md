@@ -11,7 +11,7 @@ results.
 | Choice | Reason and consequence |
 |---|---|
 | Link the pinned runtime | Coinbase, epoch scheduling, pool swaps, rounding and fees follow subtensor's own code and production constants. Each release needs a matching binary. |
-| Read selected storage at one hash | Reading pools, emission settings, pendings, clocks and prices lets the service start without copying the whole node. It repeats these reads for each block it follows. The two recorded seeds hold 11,246 and 11,245 keys, keys recorded as absent included, and a forecast's gamma add-on read 27 more at golden block 2. The distinct key count for a cold start on a live node: (measured value to follow). |
+| Read selected storage at one hash | Reading pools, emission settings, pendings, clocks and prices lets the service start without copying the whole node. It repeats these reads for each block it follows. The two recorded seeds hold 11,246 and 11,245 keys, keys recorded as absent included, and a forecast's gamma add-on read 27 more at golden block 2. |
 | Run blocks in local memory | The forecast carries writes forward to the next simulated block. It uses a flat store and skips computing a per-block state root. Chain amounts use integer rao and the runtime's fixed-point prices and shares. |
 | Keep the loop outside the runtime | Python handles node access, file publication and process restarts. Rust handles state transitions. The loop keeps publishing new blocks while a forecast works through its horizons. |
 
@@ -28,7 +28,7 @@ forecast, the loop needs the binary's `version` and `simulate` commands.
 
 | Point in the block | What the file or comparison means |
 |---|---|
-| End of H | Each `sn<netuid>.observed` group describes the pool and subnet at H: raw chain values (rao amounts and fixed-point bits as decimal strings) and values derived from them. Three keys are the exception: `tao_emission`, `tao_emission_rao` and `etao` are emission terms of H+1 that the replay step computes and checks, null with a reason when it could not check them. |
+| End of H | Each `sn<netuid>.observed` group describes the pool and subnet at H: raw chain values (rao amounts and fixed-point bits as decimal strings) and values derived from them. The emission terms of H+1 are the exception: `tao_emission`, `tao_emission_rao`, `etao`, the four `yield_per_*` keys, `emission_share`, `emission_share_bits`, `gate` and `gate_bits`, which the replay step computes and checks, null with a reason when it could not check them. |
 | H+1 before epoch drains | Coinbase applies the gate, allocates emissions and accrues the pending amounts. This is an intermediate point inside the replay. |
 | H+1 after drains | A due epoch can clear or distribute those pendings. A later balance alone cannot tell how much accrued earlier in that block. |
 | H+1 after subtensor's block step | The replay's `next` balances include any epoch drain, basket flush, moving-price and root-proportion updates. `meta.native_drained` lists the subnets whose epoch drained at H+1 in the replay; their next `RootProp` depends on epoch inputs the starting state does not hold. |
@@ -50,9 +50,10 @@ changed a counter.
 
 Both recorded pairs are ordinary blocks: block 9,632,036 and block 9,631,888, each with its child.
 In the replay of each child block no epoch drained, the gate bar did not change (no gate refresh),
-no gamma conversion ran, and the scheduler and encrypted-transaction queues were empty; the only
-events were balance deposits and one issuance. So the pairs prove the 13 counters on ordinary
-blocks; an epoch drain, a gate refresh and a gamma conversion are checked only by the live meter.
+and the scheduler and encrypted-transaction queues were empty; the only events were balance
+deposits and one issuance. So the pairs prove the 13 counters on ordinary blocks; they do not cover
+an epoch drain or a gate refresh. The live meter's one-tempo run covered epoch drains on 127 of 130
+subnets and one gate block (the README gives its result).
 The replay uses the parent's stored price feed and a fixed stand-in block author (a synthetic Aura
 digest for slot H+1 and one stand-in authority), for the recorded pairs as for live blocks; it does
 not read the real child's author.
@@ -73,9 +74,9 @@ change pool prices.
 | `root_miner` (planned) | Add a sale of each miner's liquid pay at the same epoch. Collateral stays locked. The miner sale pays the pool fee and the miner receives the TAO. |
 
 The site's one-day, one-week and four-week price drops and its net four-week yield assume the
-`root` scenario, as the site describes its model. Selling all root alpha credited at every epoch is
-an upper bound on claims. The native `none` scenario holds those dividends unsold, so under
-comparable conditions its price drop should be smaller. The
+`root` scenario at the default settings, as the site describes its model. Selling all root alpha
+credited at every epoch is an upper bound on claims. The native `none` scenario holds those
+dividends unsold, so under comparable conditions its price drop should be smaller. The
 site's four-week alpha yield is 28 times its opening day rate. The native four-week
 `alpha_yield_pct` is a new measure of alpha drained over simulated epochs. The site's estimated
 four-week return (`yield_4wpct`) also assumes miner sales. The file leaves that original key null
@@ -105,9 +106,9 @@ epoch deferrals, queued dissolutions or registrations, and matured weight commit
 the state available. Idle work has the block weight left after initialization. The simulator leaves
 out scheduled calls and encrypted transactions waiting for dispatch. A queue that is not empty at
 the starting block limits what can be claimed about end-of-block fields. The model also leaves out
-individual payee splits and new validator activity. Because the seed holds no neuron state and the
-yield counts the validator share the runtime drains each epoch, the activity cutoff does not change
-the yield (the README's definitions list gives the figures).
+individual payee splits and new validator activity. Because the seed holds no neuron state, the
+forecast does not model validators going inactive at the activity cutoff (the README's definitions
+list gives the blocks at which they would).
 
 ## What happens at a simulated epoch
 
@@ -118,7 +119,7 @@ one-block verification replay runs without these adjustments.
 
 | Amount | Forecast treatment |
 |---|---|
-| Miner incentives | Set aside accrued server alpha. At the drain, hold `MinerBurned` at its opening value. Apply that fraction to the server amount, round down, and recycle or burn it according to `RecycleOrBurn`. The remainder is held alpha. |
+| Miner incentives | Set aside accrued server alpha. At the drain, apply `MinerBurned` as it stood before this drain (its opening value until the first drain) to the server amount, round down, and recycle or burn it according to `RecycleOrBurn`. The remainder is held alpha. Then write `MinerBurned` as the chain's drain does: the withheld share over the server amount, rounded down. |
 | Root dividends | Set aside the root pending every block. At each drain, the root amount that the epoch took goes to the root bucket and the chain's recycle of it (an epoch with no neuron state finds no root earner) is undone; the bucket is held alpha. So every positive root drain is held (under `root-basket`, a subnet with a record at the start block has it paid as described above). The forecast has no rule for a subnet that really has no eligible root earner, which the chain would recycle; the match of a recycle to a drain rests on equal amounts, not on its cause. Both are assumptions, and the no-earner rule is future work. |
 | Validator dividends | The yield counts aggregate validator alpha drained after root's share. The amount an individual validator receives depends on the epoch's payouts. |
 | Owner cut and gamma | The owner cut stays outstanding. The runtime attempts gamma conversion using the seeded arrears, limits, fees and feed. A failed conversion can leave alpha for a later epoch. |
@@ -151,18 +152,18 @@ right after, and clears `AlphaDividendsPerSubnet[netuid]` (run_coinbase.rs, abou
 is harmless on seeds without neuron state.
 
 In a 720-block run from recorded state with the feed maintained, the runtime processed 263 epochs,
-with 257 nonzero server drains and 257 nonzero root drains, and gamma converted 19 times; the run
-passed its end checks.
+with 257 nonzero server drains and 257 nonzero root drains, and gamma converted 19 times.
 
 ## Publication, checkpoints and restarts
 
 The loop catches up missed finalized blocks one by one, reading each at its own hash. If the gap
 exceeds `CATCHUP_MAX_BLOCKS`, it reports the gap and resumes at the head. It writes each JSON file
-in full before renaming it into place. Block files never wait for a forecast.
+in full before renaming it into place. Block files never wait for a forecast run, only for the
+gamma add-on read of a block that starts one.
 
-At most one forecast run goes at a time, from the newest block. One run serves all configured
-horizons. As it passes each horizon it saves a checkpoint, and it saves none once a check has
-failed. Its end checks (drains against epochs, bucket conservation) come after the last checkpoint;
+At most one forecast run goes at a time, from the block where it starts. One run serves all
+configured horizons. As it passes each horizon it saves a checkpoint, and it saves none once a
+check has failed. Its end checks (drains against epochs, bucket conservation) come after the last checkpoint;
 a run that fails them leaves no final result.
 
 - At a cold start, with no complete result held, rows have no `sim` until the first checkpoint.
