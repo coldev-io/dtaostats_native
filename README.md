@@ -97,6 +97,8 @@ block. From a live run with the forecast off (the node's address replaced by `<n
 2026-12-03T00:50:49Z INFO block=9637912 rows=130 calls=3 MB=2.115 s=3.252 read_s=2.669 compute_s=0.584 sim_age=- meter=129/130 flags=-
 ```
 
+The last line was read while the loop was stopping, so its read time is short.
+
 `docker compose ps` shows the service `healthy` after the first file is written.
 
 The files are in the Docker volume `coldev-p3_data`, mounted at `/data` in the container.
@@ -118,9 +120,11 @@ temporary name, then renamed into place. `docker volume inspect coldev-p3_data` 
   include later writes in that block. There is no comparison for the first block processed, after a
   gap, or when the parent hash differs. The result is in `meta.native_meter`, running totals in
   `meta.native_meter_total`, and the log line shows `meter=<subnets equal>/<subnets compared>`.
-  In a 5-minute live run the next-block meter matched 3,112 of 3,120 values. All 8 others were
-  `RootProp` on the subnet whose epoch ran in that block, where the epoch payout needs neuron state
-  the light seed does not hold (at most 1.25e-4 relative). A one-tempo run follows.
+  In a 5-minute live run the next-block meter matched all 13 counters (its 12 own and the shared
+  gate bar) on 3,112 of 3,120 subnet-blocks (37,456 of 37,464 distinct values: 12 per subnet and the
+  gate bar once per block); the 8 unequal values were all `RootProp` on the subnet
+  whose epoch ran in that block, where the epoch payout needs neuron state the light seed does not
+  hold (at most 1.25e-4 relative). A one-tempo run follows.
 - **The original keys.** At the shared default settings, the file was compared with the Python
   program's file at the same block: (measured value to follow).
 
