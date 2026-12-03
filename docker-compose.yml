@@ -1,0 +1,33 @@
+services:
+  dtaostats-native:
+    build:
+      context: .
+      args:
+        # The one upgrade knob: the subtensor release whose runtime is built in.
+        # It must match the chain's runtime (the log says so if it does not).
+        SUBTENSOR_TAG: ${SUBTENSOR_TAG:-v498}
+    image: dtaostats-native:${SUBTENSOR_TAG:-v498}
+    environment:
+      # Your own subtensor node (archive or lite). host.docker.internal is the machine
+      # running Docker, for a node there with its RPC on port 9944.
+      NODE_URL: ${NODE_URL:-ws://host.docker.internal:9944}
+      # Price-drop horizons in days, and whether root's dividend α is sold (chain or none).
+      HORIZON_DAYS: ${HORIZON_DAYS:-1,7,28}
+      ROOT_SELLING: ${ROOT_SELLING:-chain}
+      FOLLOW: ${FOLLOW:-best}
+      # How validators act in a horizon: refresh (re-set their last weights; the chain's whole
+      # epoch runs) or held (repeat the last epoch's outcome, as Part 2 does).
+      WEIGHTS: ${WEIGHTS:-refresh}
+      # The runtime's own log level (our one line per block is always shown).
+      LOG_LEVEL: ${LOG_LEVEL:-warn}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # Where dtaostats.json and dtaostats.csv land. Point it at the frontend's ./data to
+      # serve them, e.g. DATA_DIR=../dtaostats_frontend/data docker compose up -d
+      - ${DATA_DIR:-./data}:/data
+    init: true
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
