@@ -55,7 +55,7 @@ services:
       DTAOSTATS_FORECAST_JOBS: ${DTAOSTATS_FORECAST_JOBS:-0}      # overlapping runs, 3 cores each; 0 = fit the CPU limit
       DTAOSTATS_ARCHIVE_DIR: ${DTAOSTATS_PER_BLOCK:+/out/blocks}  # DTAOSTATS_PER_BLOCK=1: also ./out/blocks/<block>.json
       DTAOSTATS_ARCHIVE_KEEP: ${DTAOSTATS_ARCHIVE_KEEP:-7200}    # blocks kept there (0 = all)
-      DTAOSTATS_ACTORS: ${DTAOSTATS_ACTORS:-oracle,weights}      # who keeps acting in forecasts; "none" = hooks only
+      DTAOSTATS_ACTORS: ${DTAOSTATS_ACTORS:-all}                 # oracle,weights,registrations (= all); "none" = hooks only
       DTAOSTATS_TAO_USD: ${DTAOSTATS_TAO_USD:-}                  # USD price the oracle feeds; empty = its last feed
       DTAOSTATS_OUT: /out
       DTAOSTATS_CACHE: /cache

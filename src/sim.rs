@@ -172,19 +172,23 @@ pub struct Actors {
     /// reveals run): otherwise every validator falls out of consensus after the activity
     /// cutoff.
     pub weights: bool,
+    /// New neurons keep registering on each subnet at the rate of its recent
+    /// registrations (`burned_register`: the burn buys alpha that is recycled, the TAO
+    /// stays in the pool), with the chain's burn price adjustment running.
+    pub registrations: bool,
 }
 
 impl Default for Actors {
     fn default() -> Self {
-        Self { oracle: true, tao_usd: None, weights: true }
+        Self { oracle: true, tao_usd: None, weights: true, registrations: true }
     }
 }
 
 impl Actors {
     /// The chain in a void: only the hooks run.
-    pub const NONE: Actors = Actors { oracle: false, tao_usd: None, weights: false };
+    pub const NONE: Actors = Actors { oracle: false, tao_usd: None, weights: false, registrations: false };
 
-    /// "oracle,weights" (the default), "all" or "none".
+    /// "oracle,weights,registrations" (the default, = "all") or "none".
     pub fn parse(text: &str, tao_usd: Option<f64>) -> Result<Actors, String> {
         let mut out = Actors::NONE;
         for part in text.split(',').map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()) {
@@ -193,7 +197,10 @@ impl Actors {
                 "all" => out = Actors { tao_usd: None, ..Actors::default() },
                 "oracle" => out.oracle = true,
                 "weights" => out.weights = true,
-                _ => return Err(format!("unknown actor {part:?}: use oracle, weights, all or none")),
+                "registrations" => out.registrations = true,
+                _ => {
+                    return Err(format!("unknown actor {part:?}: use oracle, weights, registrations, all or none"));
+                }
             }
         }
         if let Some(usd) = tao_usd {
@@ -216,6 +223,9 @@ impl Actors {
         if self.weights {
             parts.push("validators re-setting their weights".to_string());
         }
+        if self.registrations {
+            parts.push("neurons registering at the recent rate".to_string());
+        }
         if parts.is_empty() { "none (only the runtime's hooks)".into() } else { parts.join(", ") }
     }
 
@@ -224,6 +234,7 @@ impl Actors {
         ActorSet {
             oracle: if self.oracle { OracleFeeder::new(self.tao_usd) } else { None },
             weights: self.weights.then(WeightSetters::new),
+            registrations: self.registrations.then(Registrants::new),
         }
     }
 }
@@ -233,6 +244,7 @@ impl Actors {
 pub(crate) struct ActorSet {
     pub(crate) oracle: Option<OracleFeeder>,
     pub(crate) weights: Option<WeightSetters>,
+    pub(crate) registrations: Option<Registrants>,
 }
 
 impl ActorSet {
@@ -244,6 +256,14 @@ impl ActorSet {
         if let Some(w) = self.weights.as_mut() {
             w.in_block(n);
         }
+        if let Some(r) = self.registrations.as_mut() {
+            r.in_block(n);
+        }
+    }
+
+    /// Neurons registered since the last call: (subnet, hotkey).
+    pub(crate) fn take_new_neurons(&mut self) -> Vec<(NetUid, AccountId)> {
+        self.registrations.as_mut().map(|r| std::mem::take(&mut r.new)).unwrap_or_default()
     }
 
     pub(crate) fn summary(&self) -> String {
@@ -254,7 +274,116 @@ impl ActorSet {
         if let Some(w) = &self.weights {
             parts.push(w.summary());
         }
+        if let Some(r) = &self.registrations {
+            parts.push(r.summary());
+        }
         if parts.is_empty() { "no actors".into() } else { parts.join("; ") }
+    }
+}
+
+/// Longest look-back for the registration rate.
+const REGISTRATION_WINDOW_MAX: u64 = 7 * BLOCKS_PER_DAY as u64;
+
+/// New neurons keep registering, each subnet at the rate it had recently: the UIDs whose
+/// `BlockAtRegistration` falls in the last `ImmunityPeriod` blocks (at most 7 days, at
+/// most since the subnet was registered), per block. Within the immunity period a new
+/// UID cannot be pruned (unless every UID is immune), so that count is every
+/// registration of the window. Each one is a real `burned_register` from a fresh
+/// coldkey/hotkey pair, funded with the current burn price (minted: on the chain the TAO
+/// comes from the registrant's balance); the pallet then swaps the burn into the pool,
+/// recycles the alpha, locks any collateral share, prunes the lowest-scoring UID and
+/// raises the burn price, and the hook decays it again.
+pub(crate) struct Registrants {
+    /// (subnet, registrations per block, accumulated fraction)
+    subnets: Vec<(NetUid, f64, f64)>,
+    keys: u64,
+    pub(crate) registered: u64,
+    pub(crate) tao: f64,
+    pub(crate) refused: BTreeMap<String, u64>,
+    new: Vec<(NetUid, AccountId)>,
+}
+
+fn registrant_key(index: u64, role: u8) -> AccountId {
+    let mut seed = b"dtaostats-native forecast registrant".to_vec();
+    seed.extend_from_slice(&index.to_le_bytes());
+    seed.push(role);
+    AccountId::from(sp_core::hashing::blake2_256(&seed))
+}
+
+impl Registrants {
+    pub(crate) fn new() -> Self {
+        let now = u64::from(frame_system::Pallet::<Runtime>::block_number());
+        let mut subnets = vec![];
+        for netuid in SubtensorModule::get_all_subnet_netuids() {
+            if netuid.is_root() {
+                continue;
+            }
+            let window = u64::from(st::ImmunityPeriod::<Runtime>::get(netuid))
+                .min(REGISTRATION_WINDOW_MAX)
+                .min(now.saturating_sub(st::NetworkRegisteredAt::<Runtime>::get(netuid)));
+            if window == 0 {
+                continue;
+            }
+            let from = now - window;
+            let count = st::BlockAtRegistration::<Runtime>::iter_prefix_values(netuid)
+                .filter(|&b| b > from && b <= now)
+                .count();
+            if count > 0 {
+                // Start half way to the first registration.
+                subnets.push((netuid, count as f64 / window as f64, 0.5));
+            }
+        }
+        Self { subnets, keys: 0, registered: 0, tao: 0.0, refused: BTreeMap::new(), new: vec![] }
+    }
+
+    /// Registrations per day over all subnets, at the measured rates.
+    pub(crate) fn per_day(&self) -> f64 {
+        self.subnets.iter().map(|(_, r, _)| r).sum::<f64>() * f64::from(BLOCKS_PER_DAY)
+    }
+
+    fn in_block(&mut self, _n: u64) {
+        use frame_support::traits::fungible::Mutate;
+        for i in 0..self.subnets.len() {
+            let (netuid, rate, _) = self.subnets[i];
+            self.subnets[i].2 += rate;
+            while self.subnets[i].2 >= 1.0 {
+                self.subnets[i].2 -= 1.0;
+                self.keys += 1;
+                let (coldkey, hotkey) = (registrant_key(self.keys, 0), registrant_key(self.keys, 1));
+                let burn = u64::from(SubtensorModule::get_burn(netuid));
+                // The burn plus room to stay alive (existential deposit 500 rao).
+                let funds = burn.saturating_add(1_000_000);
+                let call = RuntimeCall::SubtensorModule(st::Call::burned_register { netuid, hotkey: hotkey.clone() });
+                let result = frame_support::storage::with_storage_layer(|| -> Result<(), sp_runtime::DispatchError> {
+                    node_subtensor_runtime::Balances::mint_into(&coldkey, funds.into())?;
+                    call.dispatch(RuntimeOrigin::signed(coldkey.clone())).map(|_| ()).map_err(|e| e.error)
+                });
+                match result {
+                    Ok(_) => {
+                        self.registered += 1;
+                        self.tao += burn as f64 / 1e9;
+                        self.new.push((netuid, hotkey));
+                    }
+                    Err(e) => *self.refused.entry(format!("{e:?}")).or_default() += 1,
+                }
+            }
+        }
+    }
+
+    fn summary(&self) -> String {
+        let refused: u64 = self.refused.values().sum();
+        let mut out = format!(
+            "{} registrations on {} subnets ({:.0}/day measured), {:.1} TAO burned",
+            self.registered,
+            self.subnets.len(),
+            self.per_day(),
+            self.tao
+        );
+        if refused > 0 {
+            let why: Vec<String> = self.refused.iter().map(|(e, c)| format!("{e} x{c}")).collect();
+            out += &format!(", {refused} refused ({})", why.join(", "));
+        }
+        out
     }
 }
 
@@ -456,6 +585,11 @@ impl MinerSellers {
             miners.insert(netuid, keys);
         }
         Self { miners, before: BTreeMap::new(), sold_tao: 0.0 }
+    }
+
+    /// A neuron registered during the simulation (registrations actor) mines and sells too.
+    fn add(&mut self, netuid: NetUid, hotkey: AccountId) {
+        self.miners.entry(netuid).or_default().push(hotkey);
     }
 
     /// Before block `n`: remember the stake of miners on subnets whose epoch may fire.
@@ -747,6 +881,11 @@ pub fn simulate(
                 root.before_block();
             }
             let header = next_block_with(&parent, |n| cast.in_block(n));
+            for (netuid, hotkey) in cast.take_new_neurons() {
+                if miners_sell {
+                    sellers.add(netuid, hotkey);
+                }
+            }
             if miners_sell {
                 sellers.after_block(n);
             }

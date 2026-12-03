@@ -129,18 +129,24 @@ A run lasts as long as its longest horizon needs (6.5-8 minutes per simulated da
 
 ### Actors in the forecast
 
-The forecast excludes trading, but it does not run the chain in a void. Two actors that
+The forecast excludes trading, but it does not run the chain in a void. Three actors that
 reach the chain through extrinsics keep acting inside every simulated block, through the
 pallet's own call code.
 * The TAO/USD oracle feeds its last price every 25 blocks, as on finney. Without it,
   gamma emission stops converting 300 blocks in.
 * Each active validator re-sets its last weights once per epoch. Without that, every
   validator would fall out of consensus after the activity cutoff.
+* New neurons register on each subnet at the rate it had in its recent past, as real
+  `burned_register` calls. Their burns put TAO into the pools; on some subnets that is
+  more than the coinbase does.
 
 Everything else that comes from users is left out, each for a stated reason, with its
-measured effect: trades and root claims are trading; registrations swap TAO into the pool;
-owner, take and childkey changes are decisions nobody can foresee. `DTAOSTATS_ACTORS`
-(`oracle,weights` by default, `none` for hooks only) and `DTAOSTATS_TAO_USD` change this.
+measured effect:
+* trades and root claims are trading;
+* owner, take and childkey changes are decisions nobody can foresee.
+
+`DTAOSTATS_ACTORS` (`all` by default, `none` for hooks only, or a list such as
+`oracle,weights`) and `DTAOSTATS_TAO_USD` change this.
 The table of behaviours, choices, alternatives and measured effects is in DESIGN.md,
 "Actors in the forecast".
 
@@ -168,7 +174,7 @@ Settings (environment or `.env`):
 | `DTAOSTATS_PER_BLOCK` | unset | `1`: also `./out/blocks/<block>.json` for every block |
 | `DTAOSTATS_ARCHIVE_KEEP` | `7200` | blocks kept in `./out/blocks` (`0` = all) |
 | `DTAOSTATS_JSON_EXTRAS` | `0` | `1`: every per-subnet key in the JSON, not only the core set |
-| `DTAOSTATS_ACTORS` | `oracle,weights` | non-trading actors that keep acting in the forecast (Actors in the forecast); `none` = runtime hooks only |
+| `DTAOSTATS_ACTORS` | `all` (= `oracle,weights,registrations`) | non-trading actors that keep acting in the forecast (Actors in the forecast); `none` = runtime hooks only |
 | `DTAOSTATS_TAO_USD` | empty (last feed) | TAO/USD price the simulated oracle feeds, in US dollars |
 | `DTAOSTATS_OUT_DIR` | `./out` | where the JSON/CSV are written on the host |
 | `DTAOSTATS_UID` / `DTAOSTATS_GID` | `1000` | user the container runs as; the output files belong to it |
@@ -197,7 +203,7 @@ full-state snapshot).
 dtaostats-native serve   [--horizons 1d,7d,28d] [--out out] # follow the chain (Docker default)
 dtaostats-native report  [--at N] [--horizons 1d] [--out out] # one block, then exit (28d: hours)
 dtaostats-native report  --pairs FILE --horizons 1d,7d,28d  # a past block fetched by scripts/fetch_state.py
-                         [--actors oracle,weights|none] [--tao-usd 400]   # (also serve, backtest, trace-root)
+                         [--actors all|none|oracle,weights,...] [--tao-usd 400]   # (also serve, backtest, trace-root)
 dtaostats-native health  [--out out] [--max-behind 50]      # exit 1 if the output is stale or old
 dtaostats-native backtest --pairs FILE --days 6             # simulate from a past block (DESIGN.md)
 dtaostats-native verify  [--at N] --blocks 50               # re-execute real blocks, check roots

@@ -189,12 +189,14 @@ fn now() -> u64 {
 
 #[test]
 fn actors_parse() {
-    assert_eq!(sim::Actors::parse("oracle,weights", None), Ok(sim::Actors::default()));
+    assert_eq!(sim::Actors::parse("oracle,weights,registrations", None), Ok(sim::Actors::default()));
     assert_eq!(sim::Actors::parse("all", None), Ok(sim::Actors::default()));
     assert_eq!(sim::Actors::parse("none", None), Ok(sim::Actors::NONE));
     assert_eq!(sim::Actors::parse("", None), Ok(sim::Actors::NONE));
+    let a = sim::Actors::parse("oracle,weights", None).unwrap();
+    assert!(a.oracle && a.weights && !a.registrations);
     let a = sim::Actors::parse(" Oracle ", Some(412.5)).unwrap();
-    assert_eq!(a, sim::Actors { oracle: true, tao_usd: Some(412_500_000_000), weights: false });
+    assert_eq!(a, sim::Actors { oracle: true, tao_usd: Some(412_500_000_000), ..sim::Actors::NONE });
     assert!(sim::Actors::parse("oracle,trading", None).is_err());
     assert!(sim::Actors::parse("oracle", Some(-1.0)).is_err());
 }
@@ -319,11 +321,45 @@ fn oracle_keeps_gamma_converting() {
     assert!(unconverted < unconverted_void, "{unconverted} vs {unconverted_void}");
 
     // A given price: the feed moves at once, the accepted price ramps toward it.
-    let at_300 = sim::Actors { oracle: true, tao_usd: Some(300 * TAO), weights: false };
+    let at_300 = sim::Actors { oracle: true, tao_usd: Some(300 * TAO), ..sim::Actors::NONE };
     let ((_, _, price, feed), _) = run_actors(&base, &header, 50, at_300, read);
     assert_eq!(feed, Some(300 * TAO));
     let price = price.expect("fresh");
     assert!(price > 200 * TAO && price < 300 * TAO, "ramping: {price}");
+}
+
+#[test]
+fn neurons_keep_registering_at_the_recent_rate() {
+    // 100 blocks of history with 2 registrations near the end: 2 per 100 blocks.
+    let (mut ext, mut header, netuid) = small_chain();
+    ext.execute_with(|| {
+        for _ in 0..98 {
+            header = sim::next_block(&header);
+        }
+        for seed in [10u8, 11] {
+            dispatch(&staker(), pallet_subtensor::Call::burned_register { netuid, hotkey: AccountId::from([seed; 32]) });
+        }
+    });
+    ext.commit_all().expect("commit");
+    // The window: since the subnet was registered (shorter than its immunity period).
+    let window = ext.execute_with(|| now() - pallet_subtensor::NetworkRegisteredAt::<Runtime>::get(netuid));
+    let base = flat::base_from(&mut ext).expect("flat copy");
+    let read = || {
+        (
+            u64::from(pallet_subtensor::SubnetTAO::<Runtime>::get(netuid)),
+            pallet_subtensor::SubnetworkN::<Runtime>::get(netuid),
+            u64::from(pallet_subtensor::Pallet::<Runtime>::get_burn(netuid)),
+        )
+    };
+    let (tao_void, n_void, _) = run_actors(&base, &header, 200, sim::Actors::NONE, read).0;
+    let registering = sim::Actors { registrations: true, ..sim::Actors::NONE };
+    let ((tao, n, _), cast) = run_actors(&base, &header, 200, registering, read);
+    let r = cast.registrations.as_ref().expect("on");
+    assert!(r.refused.is_empty(), "{:?}", r.refused);
+    assert!((r.per_day() - 2.0 / window as f64 * 7200.0).abs() < 1e-9, "{} per day", r.per_day());
+    assert!((3..=5).contains(&r.registered), "{} registrations in 200 blocks", r.registered);
+    assert_eq!(u64::from(n), u64::from(n_void) + r.registered, "each one takes a UID");
+    assert!(tao > tao_void, "the burns went into the pool: {tao} vs {tao_void}");
 }
 
 /// Storage of the pallets whose state the forecast reads.
