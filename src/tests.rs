@@ -253,7 +253,7 @@ fn validators_keep_setting_their_weights() {
             pallet_subtensor::TimelockedWeightCommits::<Runtime>::iter_prefix(index).map(|(_, q)| q.len()).sum();
         (now(), pallet_subtensor::LastUpdate::<Runtime>::get(index)[0], pallet_subtensor::Weights::<Runtime>::get(index, 0), pending)
     };
-    let ((end, updated, kept, pending), cast) = run_actors(&base, &header, blocks, weights_only, inspect);
+    let ((end, updated, kept, pending), cast) = run_actors(&base, &header, blocks, weights_only.clone(), inspect);
     let setters = cast.weights.as_ref().expect("on");
     assert!(setters.refused.is_empty(), "{:?}", setters.refused);
     assert_eq!(setters.set, 0);
@@ -261,6 +261,40 @@ fn validators_keep_setting_their_weights() {
     assert!(updated + tempo + 1 >= end && updated + cutoff >= end, "active: {updated} at {end}");
     assert_eq!(kept, row, "weights held");
     assert!(pending <= 4, "unrevealed commits are dropped after their reveal epoch: {pending} pending");
+
+    // An active validator with no row (as sn132's uid 0 at block 9635978) commits too,
+    // where commit-reveal is on, and its row stays empty.
+    ext.execute_with(|| {
+        pallet_subtensor::Weights::<Runtime>::remove(index, 0);
+        pallet_subtensor::ValidatorPermit::<Runtime>::mutate(netuid, |p| p[0] = true);
+        pallet_subtensor::MinAllowedWeights::<Runtime>::insert(netuid, 1);
+    });
+    ext.commit_all().expect("commit");
+    let base = flat::base_from(&mut ext).expect("flat copy");
+    let ((end, updated, kept, _), cast) = run_actors(&base, &header, blocks, weights_only.clone(), inspect);
+    let setters = cast.weights.as_ref().expect("on");
+    assert_eq!(setters.validators(), 1);
+    assert!(setters.refused.is_empty(), "{:?}", setters.refused);
+    assert!(setters.committed >= blocks / (tempo + 1), "{} commits in {blocks} blocks", setters.committed);
+    assert!(updated + cutoff >= end, "active without a row: {updated} at {end}");
+    assert!(kept.is_empty());
+
+    // Where commit-reveal is off it can only set an empty row, which a subnet asking for
+    // at least one weight refuses: it is left to age out. With no minimum it re-sets.
+    ext.execute_with(|| pallet_subtensor::CommitRevealWeightsEnabled::<Runtime>::insert(netuid, false));
+    ext.commit_all().expect("commit");
+    let base = flat::base_from(&mut ext).expect("flat copy");
+    let (_, cast) = run_actors(&base, &header, blocks, weights_only.clone(), inspect);
+    assert_eq!(cast.weights.as_ref().expect("on").validators(), 0);
+    ext.execute_with(|| pallet_subtensor::MinAllowedWeights::<Runtime>::insert(netuid, 0));
+    ext.commit_all().expect("commit");
+    let base = flat::base_from(&mut ext).expect("flat copy");
+    let ((end, updated, kept, _), cast) = run_actors(&base, &header, blocks, weights_only, inspect);
+    let setters = cast.weights.as_ref().expect("on");
+    assert!(setters.refused.is_empty(), "{:?}", setters.refused);
+    assert!(setters.set >= blocks / (tempo + 1), "{} sets in {blocks} blocks", setters.set);
+    assert!(updated + cutoff >= end, "active: {updated} at {end}");
+    assert!(kept.is_empty());
 }
 
 fn owner2() -> AccountId {

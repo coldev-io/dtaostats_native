@@ -550,6 +550,8 @@ impl WeightSetters {
                 continue;
             }
             let cutoff = SubtensorModule::get_activity_cutoff_blocks(netuid);
+            let commit_reveal = SubtensorModule::get_commit_reveal_weights_enabled(netuid);
+            let permits = st::ValidatorPermit::<Runtime>::get(netuid);
             let epoch = (u64::from(st::Tempo::<Runtime>::get(netuid)) + 1)
                 .max(SubtensorModule::get_weights_set_rate_limit(netuid))
                 .min(cutoff);
@@ -560,7 +562,15 @@ impl WeightSetters {
                     continue;
                 }
                 if st::Weights::<Runtime>::get(index, uid).is_empty() {
-                    continue;
+                    // A validator with no row still acts on the chain: a commit carries no
+                    // row, so where commit-reveal is on it commits like the others. Where it
+                    // is off, an empty set is valid only on a subnet that asks for no
+                    // minimum number of weights; elsewhere it has no call that keeps it
+                    // active without inventing weights, and it ages out.
+                    let permit = permits.get(usize::from(uid)).copied().unwrap_or(false);
+                    if !permit || !(commit_reveal || SubtensorModule::check_length(netuid, uid, &[], &[])) {
+                        continue;
+                    }
                 }
                 let Ok(hotkey) = st::Keys::<Runtime>::try_get(netuid, uid) else { continue };
                 let period = now.saturating_sub(updated).max(epoch).max(1);
