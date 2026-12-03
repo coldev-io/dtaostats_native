@@ -175,10 +175,6 @@ dtaostats-native-s3 simulate <seed.json> <decls.txt> <out_dir> --label golden2 -
 ```
 
 The figures above came from an earlier build of the same forecast (binary sha12 `bb4c4508af18`).
-
-Against a published runtime reference at block 9,635,978, on a like yield base, both programs are
-within 1 % on 118 of 129 subnets at 1 day; the 6 misses that every Python implementation shares are
-differences of definition.
 Its seed was `tests/fixtures/golden2/seed-9631888.json` with the `kv` of
 `tests/fixtures/gamma/golden2-gamma-9631888-arch.json` merged in, as the loop merges the add-on
 (`tools/loop/gamma.py`, `merged`; our file had sha12 `7daa48f67ff7`), and its decls were
@@ -187,6 +183,23 @@ are claimed for a later binary.
 
 This shows where the two programs agree and why they differ; whether the model is right is for
 the backtest (see Next steps).
+
+### Against a published runtime reference
+
+Against a published runtime reference at block 9,635,978, converted to this program's yield base:
+
+- 1 day: median ratio 1.002; both programs are within 1 % on 118 of 129 subnets, and the 6 misses
+  that every Python implementation shares are differences of definition.
+- 1 week: this program's yield has median ratio 1.004 and 88 of 129 subnets within 1 %. The gap
+  grows with how fast a subnet's stake grows: within 1 % on 85 of 90 established subnets (the three
+  lower quartiles of emission / stake), but up to +46 % on young subnets that emit several times
+  their stake in a week (subnets 78, 130 and 7), because this program's yield divides by the stake
+  at the start block and the reference by the growing stake.
+- 4 weeks: (to follow).
+
+In that comparison this program and the Python program give bit-equal 1-week yields on 84 of 129
+subnets; the largest relative gap is 1.36e-3 (subnets 90 and 74), and every other subnet is within
+1e-9.
 
 ## What is in the file
 
