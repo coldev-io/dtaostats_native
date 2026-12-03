@@ -68,7 +68,7 @@ change pool prices.
 | Selling scenario | Assumption |
 |---|---|
 | `none` (available) | No discretionary root or miner sales during the horizon. |
-| `root-basket` (available, off by default) | No sales either. At each drain of a subnet that has a `RootAlphaDividendsPerSubnet` record at the start block, the runtime's own `distribute_dividends_and_incentives` pays the drain's root alpha: each validator's take is staked and the rest is queued for its basket, which the chain's per-block flush deposits as a stake move to the escrow coldkey, with no pool trade. The one assumption beyond the runtime is the split: the chain derives it from each epoch; the forecast takes it from that record at the start block, in fixed proportions of each amount grossed up by the hotkey's take. A subnet with no record keeps its root alpha held. `meta.basket` gives the escrow alpha of the basket hotkeys and the queued deposits at the latest horizon. The seed must hold the basket items (see below). |
+| `root-basket` (available, off by default) | No sales either. At each drain of a subnet that has a `RootAlphaDividendsPerSubnet` record at the start block, the runtime's own `distribute_dividends_and_incentives` pays the drain's root alpha: each validator's take is staked and the rest is queued for its basket, which the chain's per-block flush deposits as a stake move to the escrow coldkey, with no pool trade. The one assumption beyond the runtime is the split: the chain derives it from each epoch; the forecast takes it from that record at the start block, in fixed proportions of each amount grossed up by the hotkey's take. A subnet with no record keeps its root alpha held. `meta.basket` gives the escrow alpha of the basket hotkeys and the queued deposits at the latest horizon, and the result files each subnet's cells under the key `root-basket` in place of `none`. The seed must hold the basket items (see below). |
 | `root` (planned) | After each subnet's epoch, sell all root alpha credited there in that epoch. Use the fee-free claim path in permitted chunks and credit the TAO to root reserves. This is an upper bound on claims. Higher root reserves can change the next injection cap across the network. |
 | `root_miner` (planned) | Add a sale of each miner's liquid pay at the same epoch. Collateral stays locked. The miner sale pays the pool fee and the miner receives the TAO. |
 
@@ -136,9 +136,19 @@ share. Counting drained validator alpha alone misses these payee-level effects. 
 check can also reject a correct block if the starting state contains basket entries. The loop's seed does
 not read the basket queue, so a forecast starts with it empty. A seed that also reads the queue, the
 basket and deferred maps, and the basket hotkeys' stake and share epochs by key (as `root-basket`
-needs) lets the chain's own flush deposit the queued credits under `none` too. Part of the queue is
-then recycled, which moves the root proportion, the drains and the yields slightly.
+needs) lets the chain's own flush deposit the queued credits under `none` too, which moves the root
+proportion, the drains and the yields slightly. The flush can also recycle a queued credit (one
+whose hotkey is not on root and has no deferred rate). In the 7,200-block `none` run with the queue
+seeded, `AlphaRecycled` ended 7.58 alpha higher on 16 subnets than without it; that total also
+carries the knock-on changes in the drains, so it is not a count of recycled credits alone.
 `DeferredBasketConversions` is not read: only claims, dissolution and hotkey swaps read it.
+
+Under `root-basket` there is a one-block lag: the chain enqueues a root dividend inside the coinbase
+and flushes in the same block (block_step.rs:21-25), but the harness pays the drain after the
+block's hook, so each credit's first flush chance comes one block later. The extra
+`distribute_dividends_and_incentives` call also writes `MinerBurned`, which the harness writes again
+right after, and clears `AlphaDividendsPerSubnet[netuid]` (run_coinbase.rs, about line 898); this
+is harmless on seeds without neuron state.
 
 In a 720-block run from recorded state with the feed maintained, the runtime processed 263 epochs,
 with 257 nonzero server drains and 257 nonzero root drains, and gamma converted 19 times; the run

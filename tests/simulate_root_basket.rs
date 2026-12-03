@@ -1,10 +1,12 @@
 //! The root-basket scenario on a small fixture, run on the built binary: the golden-2 seed plus one
 //! root validator's own keys for netuid 17 (tests/fixtures/golden2/basket-17.json, read from the
 //! chain at the same block hash), 8 blocks. Netuid 17's first root drain falls in them and the
-//! runtime pays it through the basket path. In these 8 blocks the fixture's payment stays in the
-//! pending basket queue (the chain's flush has not deposited it yet; the full 700-block run does),
-//! so the test pins the alpha the basket path took in: escrow alpha credited plus the growth of the
-//! pending deposits, both from the result's meta.basket. Writes only under cargo's temporary
+//! runtime pays it through the basket path. The credit queued at block B+2 is not dust: its value
+//! is far above the dust bar. The runtime's deposit admission re-queues it until block B+507 (most
+//! likely the NAV admission check; the cause is not proven), so in these 8 blocks it stays in the
+//! pending basket queue. The test therefore pins the alpha the basket path took in (escrow alpha
+//! credited plus the growth of the pending deposits, both from the result's meta.basket) and that
+//! the result files its cells under the scenario's own name. Writes only under cargo's temporary
 //! directory for tests.
 
 use std::fs;
@@ -54,4 +56,7 @@ fn root_basket_pays_root_alpha_into_the_basket_within_eight_blocks() {
     let queued = num("pending_deposits_now") - num("pending_deposits_start");
     assert!(credited >= 0 && queued >= 0, "the basket path lost alpha: {b}");
     assert!(credited + queued > 0, "the basket path took in no alpha: {b}");
+    for (net, s) in fin["subnets"].as_object().unwrap() {
+        assert!(s.get("root-basket").is_some() && s.get("none").is_none(), "netuid {net}: cells not under root-basket: {s}");
+    }
 }

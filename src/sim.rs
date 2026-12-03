@@ -336,8 +336,9 @@ pub fn readout(
     out
 }
 
-/// The subnets part of the result: {"<netuid>": {"none": {"<h>": cell}}}.
-pub fn subnets_json(cells: &BTreeMap<u16, BTreeMap<u32, Cell>>) -> Value {
+/// The subnets part of the result: {"<netuid>": {"<scenario>": {"<h>": cell}}}, keyed by the
+/// scenario's own name ("none" or "root-basket").
+pub fn subnets_json(cells: &BTreeMap<u16, BTreeMap<u32, Cell>>, scenario: &str) -> Value {
     let num = |x: Option<f64>| x.filter(|v| v.is_finite()).map(|v| json!(v)).unwrap_or(Value::Null);
     let mut subnets = Map::new();
     for (n, row) in cells {
@@ -352,7 +353,7 @@ pub fn subnets_json(cells: &BTreeMap<u16, BTreeMap<u32, Cell>>) -> Value {
             hm.insert(h.to_string(), Value::Object(cm));
         }
         let mut sc = Map::new();
-        sc.insert("none".into(), Value::Object(hm));
+        sc.insert(scenario.into(), Value::Object(hm));
         subnets.insert(n.to_string(), Value::Object(sc));
     }
     Value::Object(subnets)
@@ -967,7 +968,7 @@ impl Run<'_> {
         let cells = readout(self.p.b0, hs, &self.p.s0, &self.drains_v, &self.prices);
         let mut top = Map::new();
         top.insert("meta".into(), self.meta(hs, complete, blocks_run));
-        top.insert("subnets".into(), subnets_json(&cells));
+        top.insert("subnets".into(), subnets_json(&cells, self.a.scenario.name()));
         let mut s = serde_json::to_string(&Value::Object(top)).expect("result json");
         s.push('\n');
         s.into_bytes()
@@ -1918,7 +1919,8 @@ mod tests {
         assert_eq!(c(9, 2).price_drop_pct, Some(50.0));
         assert_eq!(c(9, 5).price_drop_pct, Some(0.0));
         // The JSON: reason only on a null value; netuid, scenario, horizon keys.
-        let j = subnets_json(&out);
+        let j = subnets_json(&out, "none");
+        assert_eq!(subnets_json(&out, "root-basket")["7"]["root-basket"], j["7"]["none"]);
         assert_eq!(j["7"]["none"]["2"], json!({"alpha_yield_pct": 0.003, "price_drop_pct": 25.0}));
         assert!(j["9"]["none"]["5"]["alpha_yield_pct"].is_null());
         assert!(j["9"]["none"]["5"]["reason"].is_string());
