@@ -59,8 +59,8 @@ not read the real child's author.
 
 ## What the forecast assumes
 
-The native forecast accepts only the scenario `none`; another scenario name is refused with exit
-code 2. Under `none` nobody sells or claims: miners keep their alpha, and with the corrections on
+The native forecast accepts the scenarios `none` (the default) and `root-basket`; another scenario
+name is refused with exit code 2. Under `none` nobody sells or claims: miners keep their alpha, and with the corrections on
 the root share is held as alpha before it reaches a basket. The chain's own trades still run:
 protocol buys, gamma conversion (which pays the pool fee) and queued clean-up work can still
 change pool prices.
@@ -68,6 +68,7 @@ change pool prices.
 | Selling scenario | Assumption |
 |---|---|
 | `none` (available) | No discretionary root or miner sales during the horizon. |
+| `root-basket` (available, off by default) | No sales either. At each drain of a subnet that has a `RootAlphaDividendsPerSubnet` record at the start block, the runtime's own `distribute_dividends_and_incentives` pays the drain's root alpha: each validator's take is staked and the rest is queued for its basket, which the chain's per-block flush deposits as a stake move to the escrow coldkey, with no pool trade. The one assumption beyond the runtime is the split: the chain derives it from each epoch; the forecast takes it from that record at the start block, in fixed proportions of each amount grossed up by the hotkey's take. A subnet with no record keeps its root alpha held. `meta.basket` gives the escrow alpha of the basket hotkeys and the queued deposits at the latest horizon. The seed must hold the basket items (see below). |
 | `root` (planned) | After each subnet's epoch, sell all root alpha credited there in that epoch. Use the fee-free claim path in permitted chunks and credit the TAO to root reserves. This is an upper bound on claims. Higher root reserves can change the next injection cap across the network. |
 | `root_miner` (planned) | Add a sale of each miner's liquid pay at the same epoch. Collateral stays locked. The miner sale pays the pool fee and the miner receives the TAO. |
 
@@ -118,7 +119,7 @@ one-block verification replay runs without these adjustments.
 | Amount | Forecast treatment |
 |---|---|
 | Miner incentives | Set aside accrued server alpha. At the drain, hold `MinerBurned` at its opening value. Apply that fraction to the server amount, round down, and recycle or burn it according to `RecycleOrBurn`. The remainder is held alpha. |
-| Root dividends | Set aside the root pending every block. At each drain, the root amount that the epoch took goes to the root bucket and the chain's recycle of it (an epoch with no neuron state finds no root earner) is undone; the bucket is held alpha. So every positive root drain is held. The forecast has no rule for a subnet that really has no eligible root earner, which the chain would recycle; the match of a recycle to a drain rests on equal amounts, not on its cause. Both are assumptions, and the no-earner rule is future work. |
+| Root dividends | Set aside the root pending every block. At each drain, the root amount that the epoch took goes to the root bucket and the chain's recycle of it (an epoch with no neuron state finds no root earner) is undone; the bucket is held alpha. So every positive root drain is held (under `root-basket`, a subnet with a record at the start block has it paid as described above). The forecast has no rule for a subnet that really has no eligible root earner, which the chain would recycle; the match of a recycle to a drain rests on equal amounts, not on its cause. Both are assumptions, and the no-earner rule is future work. |
 | Validator dividends | The yield counts aggregate validator alpha drained after root's share. The amount an individual validator receives depends on the epoch's payouts. |
 | Owner cut and gamma | The owner cut stays outstanding. The runtime attempts gamma conversion using the seeded arrears, limits, fees and feed. A failed conversion can leave alpha for a later epoch. |
 
@@ -132,8 +133,12 @@ the block count written as decimal text.
 Under null consensus with no staked UID, a validator drain goes to miners. With zero total
 dividends it can pay no one. With zero total incentive, validators can also receive the server
 share. Counting drained validator alpha alone misses these payee-level effects. The basket recycle
-check can also reject a correct block if the starting state contains basket entries. The seed does
-not read the basket queue, so a forecast starts with it empty.
+check can also reject a correct block if the starting state contains basket entries. The loop's seed does
+not read the basket queue, so a forecast starts with it empty. A seed that also reads the queue, the
+basket and deferred maps, and the basket hotkeys' stake and share epochs by key (as `root-basket`
+needs) lets the chain's own flush deposit the queued credits under `none` too. Part of the queue is
+then recycled, which moves the root proportion, the drains and the yields slightly.
+`DeferredBasketConversions` is not read: only claims, dissolution and hotkey swaps read it.
 
 In a 720-block run from recorded state with the feed maintained, the runtime processed 263 epochs,
 with 257 nonzero server drains and 257 nonzero root drains, and gamma converted 19 times; the run
