@@ -311,6 +311,23 @@ mod port {
     }
 }
 
+/// The share port's emission guard: the emit-set subnets whose emission from the ported final share
+/// is not get_subnet_block_emissions' entry, as "snN ours vs the hook's"; empty when all are equal.
+fn emissions_off(
+    emit: &[NetUid],
+    block_emission: U96F32,
+    fin: &BTreeMap<NetUid, substrate_fixed::types::U64F64>,
+    emissions: &BTreeMap<NetUid, U96F32>,
+) -> Vec<String> {
+    emit.iter()
+        .filter_map(|n| {
+            let mine = port::emission(block_emission, fin.get(n).copied().unwrap_or_default());
+            let hooks = emissions.get(n).copied().unwrap_or_default();
+            (mine != hooks).then(|| format!("sn{} {mine:?} vs {hooks:?}", u16::from(*n)))
+        })
+        .collect()
+}
+
 /// An amount of alpha as a signed rao count.
 fn signed(a: AlphaBalance) -> i128 {
     i128::from(u64::from(a))
@@ -402,14 +419,7 @@ pub fn compute(seed_hash: &str, b1: u32) -> Pre {
         match ported {
             Ok((logged, fin, gates)) => {
                 pre.want_shares_line = format!("{SHARES_LINE}{logged:?}");
-                let off: Vec<String> = emit
-                    .iter()
-                    .filter_map(|n| {
-                        let mine = port::emission(block_emission, fin.get(n).copied().unwrap_or_default());
-                        let hooks = emissions.get(n).copied().unwrap_or_default();
-                        (mine != hooks).then(|| format!("sn{} {mine:?} vs {hooks:?}", u16::from(*n)))
-                    })
-                    .collect();
+                let off = emissions_off(&emit, block_emission, &fin, &emissions);
                 if off.is_empty() && fin.len() == emit.len() {
                     pre.share_bits = fin.iter().map(|(n, s)| (u16::from(*n), s.to_bits())).collect();
                     pre.gate_bits = gates.iter().map(|(n, g)| (u16::from(*n), g.to_bits())).collect();
@@ -848,6 +858,25 @@ mod tests {
             // the emission of a share: the block emission times it, as U96F32
             assert_eq!(port::emission(U96F32::from_num(1000), f(0.25)), U96F32::from_num(250));
         });
+    }
+
+    #[test]
+    fn the_emissions_guard_names_a_subnet_whose_ported_share_gives_another_emission() {
+        use substrate_fixed::types::U64F64;
+        let n = |x: u16| NetUid::from(x);
+        let emit = [n(1), n(2)];
+        let fin: BTreeMap<NetUid, U64F64> = [(n(1), U64F64::from_num(0.25)), (n(2), U64F64::from_num(0.75))].into();
+        let mut hook: BTreeMap<NetUid, U96F32> = [(n(1), U96F32::from_num(250)), (n(2), U96F32::from_num(750))].into();
+        assert!(emissions_off(&emit, U96F32::from_num(1000), &fin, &hook).is_empty());
+        hook.insert(n(2), U96F32::from_num(751));
+        let off = emissions_off(&emit, U96F32::from_num(1000), &fin, &hook);
+        assert_eq!(off.len(), 1, "{off:?}");
+        assert!(off[0].starts_with("sn2 "), "{off:?}");
+        // a subnet the port gives no share: emission 0, not the hook's
+        let other: BTreeMap<NetUid, U96F32> = [(n(1), U96F32::from_num(250)), (n(3), U96F32::from_num(5))].into();
+        let off = emissions_off(&[n(1), n(3)], U96F32::from_num(1000), &fin, &other);
+        assert_eq!(off.len(), 1, "{off:?}");
+        assert!(off[0].starts_with("sn3 "), "{off:?}");
     }
 
     #[test]
