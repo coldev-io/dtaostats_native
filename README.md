@@ -134,8 +134,10 @@ reach the chain through extrinsics keep acting inside every simulated block, thr
 pallet's own call code.
 * The TAO/USD oracle feeds its last price every 25 blocks, as on finney. Without it,
   gamma emission stops converting 300 blocks in.
-* Each active validator re-sets its last weights once per epoch. Without that, every
-  validator would fall out of consensus after the activity cutoff.
+* Each active validator keeps its weights and stays active: once per epoch it commits
+  (on commit-reveal subnets, where the commit is what counts as activity) or re-sets
+  its last weights. Without that, every validator would fall out of consensus after the
+  activity cutoff.
 * New neurons register on each subnet at the rate it had in its recent past, as real
   `burned_register` calls. Their burns put TAO into the pools; on some subnets that is
   more than the coinbase does.

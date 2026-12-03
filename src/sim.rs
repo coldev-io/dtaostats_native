@@ -4,7 +4,8 @@
 //! hooks: coinbase, epochs, basket flush, moving prices, ...), the timestamp inherent,
 //! and `Executive::finalize_block` (`on_idle`, `on_finalize`). Inside each block the
 //! chain's non-trading actors keep acting ([`Actors`]): the TAO/USD oracle feeds its
-//! price and validators re-set their weights, through the pallet's own call code. On top
+//! price, validators commit or re-set their weights and new neurons register, through
+//! the pallet's own call code. On top
 //! of that, a scenario may sell alpha after each block through the pallet's swap
 //! (`swap_alpha_for_tao`, which `remove_stake` uses):
 //!
@@ -13,8 +14,8 @@
 //!   basket (the assumption of the original page's price-drop columns).
 //! * `RootAndMinersSell`: in addition, miners sell their incentive after each epoch.
 //!
-//! In every scenario the validators keep their weights and their weight-setting cadence:
-//! empty blocks carry no `set_weights`, and without [`WeightSetters`] every validator
+//! In every scenario the validators keep their weights and their cadence: empty blocks
+//! carry no `set_weights` or commits, and without [`WeightSetters`] every validator
 //! would drop out of consensus after the activity cutoff, changing who earns what.
 
 use std::{collections::BTreeMap, time::Instant};
@@ -167,10 +168,10 @@ pub struct Actors {
     pub oracle: bool,
     /// The price it feeds, in gamma units (1e9 per US dollar); `None`: its last feed.
     pub tao_usd: Option<u64>,
-    /// Validators that were active keep re-setting their last weights at their cadence,
-    /// through the pallet's own weight-setting code (what `set_weights` and weight
-    /// reveals run): otherwise every validator falls out of consensus after the activity
-    /// cutoff.
+    /// Validators that were active stay active with their last weights, at their
+    /// cadence, through the pallet's own code: a timelocked commit where commit-reveal is
+    /// on, a weight re-set where it is off. Otherwise every validator falls out of
+    /// consensus after the activity cutoff.
     pub weights: bool,
     /// New neurons keep registering on each subnet at the rate of its recent
     /// registrations (`burned_register`: the burn buys alpha that is recycled, the TAO
@@ -221,7 +222,7 @@ impl Actors {
             });
         }
         if self.weights {
-            parts.push("validators re-setting their weights".to_string());
+            parts.push("validators committing or re-setting their weights".to_string());
         }
         if self.registrations {
             parts.push("neurons registering at the recent rate".to_string());
