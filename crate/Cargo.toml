@@ -1,0 +1,26 @@
+[package]
+name = "dtaostats-native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "dtaostats-native"
+path = "src/main.rs"
+
+[dependencies]
+# The real runtime + pallet. Being a member of the subtensor workspace, this crate inherits the
+# workspace's patched polkadot-sdk fork, substrate-fixed and safe-bigmath - so it links the exact
+# chain code, and a subtensor upgrade is a dependency version bump, not a re-port.
+node-subtensor-runtime = { path = "../runtime", features = ["std"] }
+pallet-subtensor = { path = "../pallets/subtensor", features = ["std"] }
+subtensor-runtime-common = { path = "../common" }
+# Substrate primitives for the Externalities + storage.
+frame-system = { workspace = true, features = ["std"] }
+sp-core = { workspace = true, features = ["std"] }
+sp-externalities = { workspace = true, features = ["std"] }
+sp-storage = { workspace = true, features = ["std"] }
+codec = { workspace = true, features = ["std", "derive"] }
+# Minimal HTTP + JSON for the lazy remote-state fetch (no async runtime needed).
+ureq = "2"
+serde_json = "1"
