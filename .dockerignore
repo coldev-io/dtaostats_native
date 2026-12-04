@@ -1,0 +1,13 @@
+# The image is built from the Cargo files, src/ and the two tools folders it runs, so only those
+# enter the build context. Build output, git history, tests and fixtures stay out.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!tools/loop/
+!tools/verify/
+**/fixtures
+**/test_*.py
+**/__pycache__
+**/*.pyc
+tools/loop/fake_node.py

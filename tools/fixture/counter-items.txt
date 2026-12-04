@@ -1,0 +1,33 @@
+# Storage items read for the counters at block B+1, the sealed recording (subtensor v497, spec_version 497).
+# One item per line: pallet item kind hasher keytype source. '#' starts a comment.
+#   VALUE                 one key
+#   MAP <hasher> NetUid   one key per netuid in NetworksAdded, built with that hasher
+#   MAP <hasher> BlockNext  one key: the next block number (u32 LE)
+#   DMAP                  paged by prefix (state_getKeysPaged)
+# Hashers and key types are copied from the storage declarations at the pinned rev.
+AlphaAssets AlphaBurned MAP Twox64Concat NetUid pallets/alpha-assets/src/lib.rs
+AlphaAssets AlphaRecycled MAP Twox64Concat NetUid pallets/alpha-assets/src/lib.rs
+AlphaAssets TotalAlphaIssuance MAP Twox64Concat NetUid pallets/alpha-assets/src/lib.rs
+SubtensorModule EmissionGateBar VALUE - - pallets/subtensor/src/lib.rs
+SubtensorModule PendingGammaEmission MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule PendingOwnerCut MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule PendingRootAlphaDivs MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule PendingServerEmission MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule PendingValidatorEmission MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule RootProp MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule SubnetAlphaIn MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule SubnetAlphaInEmission MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule SubnetAlphaOut MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule SubnetAlphaOutEmission MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule SubnetExcessTao MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule SubnetMovingPrice MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule SubnetProtocolAlpha MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule SubnetTAO MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule SubnetTaoInEmission MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule TotalIssuance VALUE - - pallets/subtensor/src/lib.rs
+SubtensorModule LastMechansimStepBlock MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule LastEpochBlock MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule BlocksSinceLastStep MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule SubnetEpochIndex MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule PendingEpochAt MAP Identity NetUid pallets/subtensor/src/lib.rs
+SubtensorModule MinerBurned MAP Identity NetUid pallets/subtensor/src/lib.rs

@@ -1,0 +1,1224 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://coldev.local/dtaostats-native.schema.json",
+  "title": "dtaostats.json written by the native replay loop",
+  "description": "The file the native replay loop writes for each finalized block H: the key names of the published dtaostats.json, with only the keys this program writes required. Each row is a started non-root subnet: today's 15 keys first, in today's order, counted as the run's modelling choices say (meta.choices), then the group observed (the pool and the subnet at H, the chain's own numbers), drain_note (the note on a subnet whose epoch consensus is Null, else null), next (the counters of block H+1 from the replay of the runtime) and sim (the newest simulation result, when one is carried). Cross-key rules that a schema cannot state (every row carries the same sim run or none does; sim horizon keys equal meta.horizons; sim_age_blocks = block - sim_block; every null has a reason) are checked by the tests. The $id is an identifier only and is never fetched.",
+  "type": "object",
+  "required": [
+    "time",
+    "block",
+    "meta"
+  ],
+  "properties": {
+    "time": {
+      "type": "number",
+      "description": "When the file was written, in seconds since 1970 UTC."
+    },
+    "block": {
+      "type": "integer",
+      "description": "Block number H."
+    },
+    "emission_gate_bar": {
+      "type": "number",
+      "description": "SubtensorModule.EmissionGateBar at H as a number: the U64F64 bits / 2^64."
+    },
+    "emission_gate_bar_bits": {
+      "$ref": "#/$defs/bits",
+      "description": "SubtensorModule.EmissionGateBar at H, U64F64 bits."
+    },
+    "emission_bar_rank": {
+      "type": "integer",
+      "description": "SubtensorModule.EmissionBarRank at H."
+    },
+    "block_emission": {
+      "type": "number",
+      "description": "The block emission at H, in TAO: block_emission_rao / 10^9."
+    },
+    "block_emission_rao": {
+      "$ref": "#/$defs/rao",
+      "description": "The block emission at H, in rao: the runtime API SubnetInfoRuntimeApi_get_block_emission at the hash of H (read in the info post)."
+    },
+    "dereg_next": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "The subnet the chain would deregister next: the runtime API SubnetInfoRuntimeApi_get_subnet_to_prune at the hash of H (read in the info post). Null when it names none, with that reason in meta.native_null_reasons.top."
+    },
+    "totals": {
+      "$ref": "#/$defs/totals"
+    },
+    "next": {
+      "$ref": "#/$defs/topNext"
+    },
+    "meta": {
+      "$ref": "#/$defs/meta"
+    }
+  },
+  "patternProperties": {
+    "^sn[1-9][0-9]*$": {
+      "$ref": "#/$defs/subnet"
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "subnet": {
+      "type": "object",
+      "description": "One started non-root subnet, key sn<netuid>.",
+      "required": [
+        "price",
+        "trading_price",
+        "low_price",
+        "tao_in",
+        "alpha_in",
+        "alpha_out",
+        "alpha_held",
+        "alpha_burned",
+        "alpha_ratio",
+        "tao_locked",
+        "tao_dereg_excess",
+        "liq_price",
+        "root_prop",
+        "yield_4wpct",
+        "burnpct",
+        "observed",
+        "drain_note",
+        "next"
+      ],
+      "properties": {
+        "price": {
+          "type": "number",
+          "description": "TAO per alpha: tao_in / alpha_in; 0.0 when alpha_in is 0."
+        },
+        "trading_price": {
+          "type": "number",
+          "description": "TAO per alpha: the swap pool's spot price at H as the chain computes it (trading_price_bits / 2^64): 1.0 on a subnet whose mechanism is not 1, 0.0 for an empty pool."
+        },
+        "low_price": {
+          "type": "number",
+          "description": "TAO per alpha: tao_locked / (alpha_in + alpha_held - alpha_protocol); 0.0 when undefined."
+        },
+        "tao_in": {
+          "type": "number",
+          "description": "TAO in the pool (SubnetTAO)."
+        },
+        "alpha_in": {
+          "type": "number",
+          "description": "Alpha in the pool (SubnetAlphaIn)."
+        },
+        "alpha_out": {
+          "type": "number",
+          "description": "Alpha outside the pool. ALPHA_OUT=chain (the default): SubnetAlphaOut. ALPHA_OUT=site: SubnetAlphaOut plus the site's fixed patch, 17,473 alpha on netuids 1 to 64, 4,950 on 65 and 2,003 on 66 (the chain carries its own correction since runtime 446, so the patch counts it twice). observed.alpha_out_rao is the chain's value."
+        },
+        "alpha_held": {
+          "type": "number",
+          "description": "Alpha held, protocol alpha included. ALPHA_HELD=site (the default): TotalAlphaStaked + SubnetProtocolAlpha, as the site counts it. ALPHA_HELD=unburned: SubnetAlphaOut - AlphaAssets.AlphaBurned (observed.alpha_out_unburned); 0.0 when that is below zero. meta.alpha_held_source names the one used."
+        },
+        "alpha_burned": {
+          "type": "number",
+          "description": "Alpha burned. ALPHA_BURNED=site (the default): the legacy alpha_out less the site's alpha_held (TotalAlphaStaked + SubnetProtocolAlpha). ALPHA_BURNED=counter: AlphaAssets.AlphaBurned (observed.alpha_burned_counter)."
+        },
+        "alpha_ratio": {
+          "type": "number",
+          "description": "alpha_in / alpha_held; 0.0 when undefined."
+        },
+        "tao_locked": {
+          "type": "number",
+          "description": "TAO left in the pool if every holder but the protocol sold: tao_in x alpha_in / (alpha_in + alpha_held - alpha_protocol); 0.0 when undefined."
+        },
+        "tao_dereg_excess": {
+          "type": "number",
+          "description": "TAO: tao_in x (alpha_in - alpha_held)^2 / (alpha_in + alpha_held)^2 when alpha_in > alpha_held, else the integer 0."
+        },
+        "liq_price": {
+          "type": "number",
+          "description": "TAO per alpha: the liquidation price. tao_in / alpha_held for a subnet registered at or before SubtensorModule.TaoInRefundDeploymentBlock (0 when absent), tao_in / (alpha_in + alpha_held) for one registered after it; 0.0 where undefined."
+        },
+        "root_prop": {
+          "type": "number",
+          "description": "Share 0..1: root's proportion for this subnet. ROOT_PROP=site (the default): R w / (R w + alpha_in + alpha_out), R = root's SubnetTAO, w = TaoWeight / (2^64 - 1), with the legacy alpha_out, amounts in TAO and alpha, as the site computes it; 0.0 when that denominator is 0. ROOT_PROP=stored: RootProp at H, U96F32 / 2^32 (observed.root_prop_stored)."
+        },
+        "yield_4wpct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Percent: the 4-week yield after the forecast price change, as the Python program fills it. With ROOT_SELL=all and MINER_SELL=all (the defaults) it is sim.miners_sell.201600.est_yield_pct; with MINER_SELL=none, sim.miners_hold.201600.net_yield_pct. Null when the row has no such value (no forecast carried, the 201600 horizon not configured or not the last one, a null observed 4-week yield) and with ROOT_SELL=none (no scenario without a sale is run); meta.model_pending lists yield_4wpct while some row has it null."
+        },
+        "burnpct": {
+          "type": "number",
+          "description": "Share: a miner share times MinerBurned. BURN_PCT=site (the default): 0.41 x MinerBurned, as the site counts it. BURN_PCT=slot: the subnet's miner slot of SubtensorModule.SubnetEmissionWeights (the fifth weight / (2^64 - 1), as the U96F32 fraction the chain applies; the chain's default weights when the item is absent) times MinerBurned (observed.burn_share)."
+        },
+        "observed": {
+          "$ref": "#/$defs/observed"
+        },
+        "next": {
+          "$ref": "#/$defs/subnetNext"
+        },
+        "sim": {
+          "$ref": "#/$defs/sim"
+        },
+        "drain_note": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "null consensus: if no UID holds stake, this drain goes to miners, not validators"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "On every row, as the Python program writes it: this text on a subnet whose SubnetEpochConsensus at H is Null, null on the others (the reason in meta.native_null_reasons.rows)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "observed": {
+      "type": "object",
+      "description": "The pool and the subnet at H: the Python program's observed keys, in its order, the chain's own numbers whatever the modelling choices (the four ratios eq_price, low_ratio_pct, liq_ratio_pct and alpha_burned_pct use the legacy inputs, as there). A key this program does not compute is null, with its reason in meta.native_null_reasons.observed. gate and gate_bits are left out of a row where the Python program leaves them out: a subnet outside the emit set or with a zero demand share at H+1, computed from the state at H.",
+      "required": [
+        "moving_price",
+        "registered_at",
+        "alpha_protocol",
+        "balancer_weight",
+        "fee_rate",
+        "emission_enabled",
+        "alpha_emission",
+        "alpha_injected",
+        "chain_buy_tao",
+        "tao_emission",
+        "emission_share",
+        "etao",
+        "eq_price",
+        "low_ratio_pct",
+        "liq_ratio_pct",
+        "alpha_burned_pct",
+        "yield_per_day",
+        "yield_per_week",
+        "yield_per_4week",
+        "yield_per_year",
+        "alpha_out_unburned",
+        "alpha_burned_counter",
+        "root_prop_stored",
+        "burn_share",
+        "tao_in_rao",
+        "alpha_in_rao",
+        "alpha_out_rao",
+        "alpha_held_rao",
+        "alpha_burned_rao",
+        "alpha_protocol_rao",
+        "alpha_emission_rao",
+        "alpha_injected_rao",
+        "chain_buy_tao_rao",
+        "tao_emission_rao",
+        "tao_reservoir_rao",
+        "alpha_reservoir_rao",
+        "trading_price_bits",
+        "root_prop_bits",
+        "moving_price_bits",
+        "balancer_weight_bits",
+        "emission_share_bits"
+      ],
+      "properties": {
+        "moving_price": {
+          "type": "number",
+          "description": "SubnetMovingPrice at H as a number: the I96F32 bits / 2^32."
+        },
+        "registered_at": {
+          "type": "integer",
+          "description": "NetworkRegisteredAt at H: the block the subnet was registered at."
+        },
+        "alpha_protocol": {
+          "type": "number",
+          "description": "SubnetProtocolAlpha at H, in alpha."
+        },
+        "balancer_weight": {
+          "type": "number",
+          "description": "Swap.SwapBalancer at H: the pool's quote weight, parts / 10^18."
+        },
+        "fee_rate": {
+          "type": "integer",
+          "description": "Swap.FeeRate at H, the raw u16 (parts of 65535)."
+        },
+        "emission_enabled": {
+          "type": "boolean",
+          "description": "SubnetEmissionEnabled at H."
+        },
+        "alpha_emission": {
+          "type": "number",
+          "description": "SubnetAlphaOutEmission at H (the last block's participant alpha), in alpha."
+        },
+        "alpha_injected": {
+          "type": "number",
+          "description": "SubnetAlphaInEmission at H (the last block's pool alpha), in alpha."
+        },
+        "chain_buy_tao": {
+          "type": "number",
+          "description": "SubnetExcessTao at H (the last block's chain buy), in TAO."
+        },
+        "tao_emission": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The TAO emission of H+1, in TAO, from the step's emission terms (the runtime's own functions on the state at H, checked against the hook the step replays). Null when the step could not give it, with its reason in meta.native_null_reasons.observed."
+        },
+        "emission_share": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The subnet's share of the block emission of H+1, after the gate and the enable switch (emission_share_bits / 2^64), from the step's emission terms: a line-for-line port of the runtime's private share code (subnet_emissions.rs at the pinned rev), run on the state at H+1 and checked against the hook's own \"Subnet emission shares\" line and its emissions. Null when the step could not give it, with its reason in meta.native_null_reasons.observed."
+        },
+        "gate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The subnet's Hill gate factor in H+1, 1 / (1 + (theta / share)^h) (gate_bits / 2^64), from the step's emission terms: a line-for-line port of the runtime's private share code (subnet_emissions.rs at the pinned rev), run on the state at H+1 and checked against the hook's own \"Subnet emission shares\" line and its emissions. Null when the step could not give it, with its reason in meta.native_null_reasons.observed. Absent on a row the Python program writes without it (no gate factor: outside the emit set or a zero demand share)."
+        },
+        "etao": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "The split of H+1's alpha_out, from the step's emission terms (the runtime's own functions on the state at H, checked against the hook the step replays): burn, recycle, owner, validator (the whole slot, before root's part), miner and gamma in alpha, then each in rao as <part>_rao. Null when the step could not give it, with its reason in meta.native_null_reasons.observed."
+        },
+        "eq_price": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "4 tao_in alpha_in / (alpha_in + alpha_held)^2. Null on a row where it is undefined (a zero denominator, alpha_held < 0, or a ratio of an undefined value), with the rows named in meta.native_null_reasons.observed."
+        },
+        "low_ratio_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "100 low_price / price. Null on a row where it is undefined (a zero denominator, alpha_held < 0, or a ratio of an undefined value), with the rows named in meta.native_null_reasons.observed."
+        },
+        "liq_ratio_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "100 liq_price / price. Null on a row where it is undefined (a zero denominator, alpha_held < 0, or a ratio of an undefined value), with the rows named in meta.native_null_reasons.observed."
+        },
+        "alpha_burned_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "100 alpha_burned / alpha_out, with the legacy alpha_burned and alpha_out. Null on a row where it is undefined (a zero denominator, alpha_held < 0, or a ratio of an undefined value), with the rows named in meta.native_null_reasons.observed."
+        },
+        "yield_per_day": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Percent: 100 x 7200 x a / S0, the per-block validator alpha yield scaled to one day, from the step's emission terms. a: the validator alpha that the block-start hook of H+1 adds to PendingValidatorEmission (the validator slot less root's part). S0: the staked alpha base at H, SubnetAlphaOut less SubnetProtocolAlpha, AlphaAssets.AlphaBurned, the five pending amounts (owner cut, server, gamma, validator, root alpha) and the gamma allotted to other subnets and not yet converted. Null when the step could not give a or S0, or on a row whose S0 is not above 0, with its reason in meta.native_null_reasons.observed."
+        },
+        "yield_per_week": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Percent: 100 x 7200 x a x 7 / S0, seven days of yield_per_day, computed from a and S0 like it (not 7 x its float). Null when the step could not give a or S0, or on a row whose S0 is not above 0, with its reason in meta.native_null_reasons.observed."
+        },
+        "yield_per_4week": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Percent: 100 x 7200 x a x 28 / S0, 28 days of yield_per_day, computed from a and S0 like it. Null when the step could not give a or S0, or on a row whose S0 is not above 0, with its reason in meta.native_null_reasons.observed."
+        },
+        "yield_per_year": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Percent: 100 x 7200 x a x 365.25 / S0, 365.25 days of yield_per_day, computed from a and S0 like it. Null when the step could not give a or S0, or on a row whose S0 is not above 0, with its reason in meta.native_null_reasons.observed."
+        },
+        "alpha_out_unburned": {
+          "type": "number",
+          "description": "Alpha: SubnetAlphaOut - AlphaAssets.AlphaBurned at H, two counters the chain never compares, so it can be below zero. The legacy alpha_held when ALPHA_HELD=unburned."
+        },
+        "alpha_burned_counter": {
+          "type": "number",
+          "description": "Alpha: AlphaAssets.AlphaBurned at H. The legacy alpha_burned when ALPHA_BURNED=counter."
+        },
+        "root_prop_stored": {
+          "type": "number",
+          "description": "Share 0..1: RootProp at H as the block-start hook stored it (U96F32 / 2^32). The legacy root_prop when ROOT_PROP=stored."
+        },
+        "burn_share": {
+          "type": "number",
+          "description": "Share: the subnet's own miner slot of SubnetEmissionWeights (as the U96F32 fraction the chain applies) x MinerBurned. The legacy burnpct when BURN_PCT=slot."
+        },
+        "tao_in_rao": {
+          "$ref": "#/$defs/rao",
+          "description": "SubnetTAO at H."
+        },
+        "alpha_in_rao": {
+          "$ref": "#/$defs/rao",
+          "description": "SubnetAlphaIn at H."
+        },
+        "alpha_out_rao": {
+          "$ref": "#/$defs/rao",
+          "description": "SubnetAlphaOut at H."
+        },
+        "alpha_held_rao": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/rao"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The legacy alpha_held in rao (meta.alpha_held_source names its definition). Null when it is below zero, which only ALPHA_HELD=unburned can give, with the rows named in meta.native_null_reasons.observed."
+        },
+        "alpha_burned_rao": {
+          "$ref": "#/$defs/rao",
+          "description": "AlphaAssets.AlphaBurned at H."
+        },
+        "alpha_protocol_rao": {
+          "$ref": "#/$defs/rao",
+          "description": "SubnetProtocolAlpha at H."
+        },
+        "alpha_emission_rao": {
+          "$ref": "#/$defs/rao",
+          "description": "SubnetAlphaOutEmission at H."
+        },
+        "alpha_injected_rao": {
+          "$ref": "#/$defs/rao",
+          "description": "SubnetAlphaInEmission at H."
+        },
+        "chain_buy_tao_rao": {
+          "$ref": "#/$defs/rao",
+          "description": "SubnetExcessTao at H."
+        },
+        "tao_emission_rao": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/rao"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The TAO emission of H+1, in rao, from the step's emission terms (the runtime's own functions on the state at H, checked against the hook the step replays). Null when the step could not give it, with its reason in meta.native_null_reasons.observed."
+        },
+        "tao_reservoir_rao": {
+          "$ref": "#/$defs/rao",
+          "description": "Swap.BalancerTaoReservoir at H."
+        },
+        "alpha_reservoir_rao": {
+          "$ref": "#/$defs/rao",
+          "description": "Swap.BalancerAlphaReservoir at H."
+        },
+        "trading_price_bits": {
+          "$ref": "#/$defs/bits",
+          "description": "The pool spot price at H, U64F64 bits: the quote and pool quotients of the chain's swap code, each saturating as there."
+        },
+        "root_prop_bits": {
+          "$ref": "#/$defs/bits",
+          "description": "RootProp at H, U96F32 bits."
+        },
+        "moving_price_bits": {
+          "$ref": "#/$defs/signedBits",
+          "description": "SubnetMovingPrice at H, I96F32 bits."
+        },
+        "balancer_weight_bits": {
+          "$ref": "#/$defs/bits",
+          "description": "Swap.SwapBalancer at H, parts of 10^18."
+        },
+        "emission_share_bits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/bits"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "emission_share as U64F64 bits, from the step's emission terms: a line-for-line port of the runtime's private share code (subnet_emissions.rs at the pinned rev), run on the state at H+1 and checked against the hook's own \"Subnet emission shares\" line and its emissions. Null when the step could not give it, with its reason in meta.native_null_reasons.observed."
+        },
+        "gate_bits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/bits"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "gate as U64F64 bits, from the step's emission terms: a line-for-line port of the runtime's private share code (subnet_emissions.rs at the pinned rev), run on the state at H+1 and checked against the hook's own \"Subnet emission shares\" line and its emissions. Null when the step could not give it, with its reason in meta.native_null_reasons.observed. Absent exactly where gate is."
+        }
+      },
+      "additionalProperties": false
+    },
+    "subnetNext": {
+      "type": "object",
+      "description": "The 12 per-subnet counters of block H+1 from the replay of the runtime, raw decimal strings keyed by their chain storage names. This is the state of H+1 after the block start hook, after any epoch drain.",
+      "required": [
+        "SubnetTaoInEmission",
+        "SubnetExcessTao",
+        "SubnetAlphaInEmission",
+        "SubnetAlphaOutEmission",
+        "SubnetProtocolAlpha",
+        "PendingServerEmission",
+        "PendingValidatorEmission",
+        "PendingRootAlphaDivs",
+        "PendingOwnerCut",
+        "PendingGammaEmission",
+        "SubnetMovingPrice",
+        "RootProp"
+      ],
+      "properties": {
+        "SubnetTaoInEmission": {
+          "$ref": "#/$defs/rao"
+        },
+        "SubnetExcessTao": {
+          "$ref": "#/$defs/rao"
+        },
+        "SubnetAlphaInEmission": {
+          "$ref": "#/$defs/rao"
+        },
+        "SubnetAlphaOutEmission": {
+          "$ref": "#/$defs/rao"
+        },
+        "SubnetProtocolAlpha": {
+          "$ref": "#/$defs/rao"
+        },
+        "PendingServerEmission": {
+          "$ref": "#/$defs/rao"
+        },
+        "PendingValidatorEmission": {
+          "$ref": "#/$defs/rao"
+        },
+        "PendingRootAlphaDivs": {
+          "$ref": "#/$defs/rao"
+        },
+        "PendingOwnerCut": {
+          "$ref": "#/$defs/rao"
+        },
+        "PendingGammaEmission": {
+          "$ref": "#/$defs/rao"
+        },
+        "SubnetMovingPrice": {
+          "$ref": "#/$defs/signedBits"
+        },
+        "RootProp": {
+          "$ref": "#/$defs/bits"
+        }
+      },
+      "additionalProperties": false
+    },
+    "topNext": {
+      "type": "object",
+      "description": "The global counter of block H+1 from the replay.",
+      "required": [
+        "EmissionGateBar"
+      ],
+      "properties": {
+        "EmissionGateBar": {
+          "$ref": "#/$defs/bits"
+        }
+      },
+      "additionalProperties": false
+    },
+    "sim": {
+      "type": "object",
+      "minProperties": 1,
+      "description": "The carried simulation result. With SIM_CMD empty (the default) it is THE FORECAST, both sell scenarios from one run (meta.forecast): miners_hold (root sells its alpha dividends at each epoch drain, the validators keep their weights, the miners keep their alpha) and miners_sell (the same, and the miners sell their alpha at each drain); their last horizon also carries net_yield_pct / est_yield_pct. A complete result stays carried until the next complete result replaces it; the forecast is carried only once both scenarios are complete, and the first file waits for it. With another SIM_CMD (tests, checks) it is keyed by the simulate scenario it ran (none, root, root_miner, root-miner); only while no complete result is held is such a run's newest checkpoint carried, its unreached horizons null with the reason not reached yet; if that run ends without a final file, what was carried before it is put back, or, when that was nothing, every cell is null with a reason that the run's end checks did not pass.",
+      "properties": {
+        "none": {
+          "$ref": "#/$defs/horizons"
+        },
+        "root": {
+          "$ref": "#/$defs/horizons"
+        },
+        "root_miner": {
+          "$ref": "#/$defs/horizons"
+        },
+        "miners_hold": {
+          "$ref": "#/$defs/horizons"
+        },
+        "miners_sell": {
+          "$ref": "#/$defs/horizons"
+        },
+        "root-miner": {
+          "$ref": "#/$defs/horizons"
+        }
+      },
+      "additionalProperties": false
+    },
+    "horizons": {
+      "type": "object",
+      "minProperties": 1,
+      "description": "Keyed by horizon in blocks (decimal text): every horizon of meta.horizons.",
+      "patternProperties": {
+        "^[1-9][0-9]*$": {
+          "$ref": "#/$defs/horizon"
+        }
+      },
+      "additionalProperties": false
+    },
+    "horizon": {
+      "type": "object",
+      "required": [
+        "alpha_yield_pct",
+        "price_drop_pct"
+      ],
+      "description": "One scenario at one horizon. A null value comes with its reason (for example not reached yet).",
+      "properties": {
+        "alpha_yield_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Percent: the simulated alpha yield over the horizon."
+        },
+        "price_drop_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Percent: the simulated price drop over the horizon; positive = the price falls."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why a value is null."
+        },
+        "net_yield_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "miners_hold, last horizon only: percent, (100 + the row's observed.yield_per_4week) x (1 - price_drop_pct / 100) - 100: the observed 4-week yield after the forecast price change."
+        },
+        "est_yield_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "miners_sell, last horizon only: the same formula on the miners_sell price drop."
+        }
+      },
+      "additionalProperties": false
+    },
+    "meta": {
+      "type": "object",
+      "description": "How the file was made: the published key names where this program has the value, null with a reason where it has none, then keys of its own.",
+      "required": [
+        "block",
+        "hash",
+        "time",
+        "spec_version",
+        "calls",
+        "requests",
+        "bytes_up",
+        "bytes_down",
+        "http_seconds",
+        "wall_seconds",
+        "sim_s",
+        "step",
+        "sell_scenario",
+        "oracle",
+        "version",
+        "labels",
+        "not_started",
+        "model_pending",
+        "rejected_lots",
+        "alpha_held_source",
+        "selfcheck",
+        "choices",
+        "horizons",
+        "sim_block",
+        "sim_age_blocks",
+        "native_binary_sha12",
+        "native_drained",
+        "native_horizons_reached",
+        "native_meter",
+        "native_meter_total",
+        "native_null_reasons",
+        "native_seed_sha12",
+        "native_spec_mismatch",
+        "native_step_s",
+        "stale",
+        "stale_fix",
+        "stale_reason",
+        "stale_since",
+        "forecast"
+      ],
+      "properties": {
+        "block": {
+          "type": "integer",
+          "description": "Block number H, the one block hash of every read."
+        },
+        "hash": {
+          "type": "string",
+          "description": "The block hash of H."
+        },
+        "time": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time",
+          "description": "Timestamp.Now at H, ISO 8601 UTC."
+        },
+        "spec_version": {
+          "type": "integer",
+          "description": "The runtime spec version of the node at H."
+        },
+        "calls": {
+          "type": "integer",
+          "description": "HTTP posts to the node for this block."
+        },
+        "requests": {
+          "type": "integer",
+          "description": "JSON-RPC requests for this block; a batch counts its requests."
+        },
+        "bytes_up": {
+          "type": "integer",
+          "description": "Bytes sent to the node for this block."
+        },
+        "bytes_down": {
+          "type": "integer",
+          "description": "Bytes received from the node for this block."
+        },
+        "http_seconds": {
+          "type": "number",
+          "description": "Seconds spent in HTTP for this block."
+        },
+        "wall_seconds": {
+          "type": "number",
+          "description": "Seconds from finding the block to rendering this file."
+        },
+        "sim_s": {
+          "type": "number",
+          "description": "Seconds the carried simulation took; 0.0 when none is carried."
+        },
+        "step": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Blocks per forecast step: the carried forecast's step_k (1 = the exact engine). Null when no forecast result is carried, or when the carried result is not the forecast's (SIM_CMD set to another command)."
+        },
+        "sell_scenario": {
+          "type": "object",
+          "const": {
+            "yield_4wpct": "root_miner",
+            "new_default": "none"
+          },
+          "description": "The fixed object the shared schema pins (schema/dtaostats.schema.json), written in the Python program's words for that shape only. This program does not run that object: its forecast always runs both sell cases (sim.miners_hold and sim.miners_sell), and ROOT_SELL and MINER_SELL only pick the forecast that fills yield_4wpct (see yield_4wpct). meta.model_pending always lists sell_scenario, and yield_4wpct while some row has it null."
+        },
+        "oracle": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "maintained",
+            "frozen",
+            null
+          ],
+          "description": "The price oracle policy of the carried simulation."
+        },
+        "version": {
+          "type": "string",
+          "description": "The version of the loop that wrote the file."
+        },
+        "labels": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "The label of each group; null here."
+        },
+        "not_started": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer"
+          },
+          "description": "Netuids with FirstEmissionBlockNumber unset and SubtokenEnabled false: they have no row."
+        },
+        "model_pending": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "yield_4wpct",
+              "root_sell_tao_per_block",
+              "sim",
+              "sell_scenario"
+            ]
+          },
+          "description": "What this program does not model yet: root_sell_tao_per_block, which stays null; yield_4wpct while some row has it null (see yield_4wpct); sim when the rows carry no sim group; sell_scenario always (meta.sell_scenario is the shared schema's fixed object, not a scenario this program runs)."
+        },
+        "rejected_lots": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Claim slices burned per scenario; null here."
+        },
+        "alpha_held_source": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "TotalAlphaStaked + SubnetProtocolAlpha: the alpha staked on the subnet plus the protocol's alpha, as the site counts it",
+            "SubnetAlphaOut - AlphaAssets.AlphaBurned: the subnet's outstanding alpha less the burned-alpha counter",
+            null
+          ],
+          "description": "How alpha_held is computed, by ALPHA_HELD (site, then unburned), in the Python program's words; null in a file with no rows."
+        },
+        "selfcheck": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "A runtime self-check; null here."
+        },
+        "choices": {
+          "type": "object",
+          "description": "The modelling choices this run used, the Python program's eight settings, read at start (environment, or a flag that wins), as {name: value} in its order; an unset one is recorded with its default. ALPHA_OUT, ALPHA_HELD, ALPHA_BURNED, ROOT_PROP and BURN_PCT set the legacy keys; YIELD_BASE, ROOT_SELL and MINER_SELL change no key of this file (that program uses them for its CSV yields and its forecast's yield_4wpct, which is null here).",
+          "required": [
+            "ALPHA_OUT",
+            "ALPHA_HELD",
+            "ALPHA_BURNED",
+            "ROOT_PROP",
+            "BURN_PCT",
+            "YIELD_BASE",
+            "ROOT_SELL",
+            "MINER_SELL"
+          ],
+          "properties": {
+            "ALPHA_OUT": {
+              "type": "string",
+              "enum": [
+                "chain",
+                "site"
+              ]
+            },
+            "ALPHA_HELD": {
+              "type": "string",
+              "enum": [
+                "site",
+                "unburned"
+              ]
+            },
+            "ALPHA_BURNED": {
+              "type": "string",
+              "enum": [
+                "site",
+                "counter"
+              ]
+            },
+            "ROOT_PROP": {
+              "type": "string",
+              "enum": [
+                "site",
+                "stored"
+              ]
+            },
+            "BURN_PCT": {
+              "type": "string",
+              "enum": [
+                "site",
+                "slot"
+              ]
+            },
+            "YIELD_BASE": {
+              "type": "string",
+              "enum": [
+                "site",
+                "stake"
+              ]
+            },
+            "ROOT_SELL": {
+              "type": "string",
+              "enum": [
+                "all",
+                "none"
+              ]
+            },
+            "MINER_SELL": {
+              "type": "string",
+              "enum": [
+                "all",
+                "none"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "horizons": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer"
+          },
+          "description": "The simulation horizons in blocks, strictly increasing."
+        },
+        "sim_block": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "The block the carried simulation started from."
+        },
+        "sim_age_blocks": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "block - sim_block."
+        },
+        "native_horizons_reached": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer"
+          },
+          "description": "The horizons the carried simulation has reached."
+        },
+        "native_run_checks_pending": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Present only while a running simulation's checkpoint is carried and the checkpoint names them (meta.run_checks_pending of simulate): the end-of-run checks that run has not passed yet (for example drains_vs_epochs, bucket_conservation). A checkpoint is carried only while no complete result is held; if the run then fails, what was carried before it is put back."
+        },
+        "native_binary_sha12": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{12}$",
+          "description": "The first 12 hex of the sha256 of the replay binary."
+        },
+        "native_drained": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer"
+          },
+          "description": "The subnets whose epoch drained at H+1 in the replay; their next RootProp depends on epoch inputs the seed does not hold."
+        },
+        "native_meter": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/meter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "native_meter_total": {
+          "$ref": "#/$defs/meterTotal"
+        },
+        "native_null_reasons": {
+          "$ref": "#/$defs/nullReasons"
+        },
+        "native_seed_sha12": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{12}$",
+          "description": "The first 12 hex of the sha256 of the seed the replay read."
+        },
+        "native_step_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Seconds the replay step took."
+        },
+        "native_spec_mismatch": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "required": [
+            "node_spec",
+            "build_spec",
+            "since_block",
+            "fix"
+          ],
+          "properties": {
+            "node_spec": {
+              "type": "integer",
+              "description": "The runtime spec the node runs at this block."
+            },
+            "build_spec": {
+              "type": "integer",
+              "description": "The runtime spec this build's binary is compiled from; it replayed this block."
+            },
+            "since_block": {
+              "type": "integer",
+              "description": "The first block of the node's spec that this run read."
+            },
+            "fix": {
+              "type": "string",
+              "description": "What to do about it."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Null while the node runs this build's runtime spec. After a runtime upgrade of the chain, the loop keeps writing: this build's runtime replays the newer state, and native_meter shows, block by block, whether its predicted next values still equal the chain's."
+        },
+        "stale": {
+          "type": "boolean",
+          "description": "True when the loop has stopped writing new blocks, in each case the file being the last good one, marked once (in case (1) with no good file yet, a file with meta only), and the health check failing: (1) the node refused requests with HTTP 403 or 429 (reading stopped until the process is restarted); (2) the binary does not answer `version` (no block is read until it does). stale_reason and stale_fix say which. A node on another runtime spec than this build does not make the file stale: see native_spec_mismatch."
+        },
+        "stale_fix": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What to do about it."
+        },
+        "stale_reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why the file is stale, in plain words."
+        },
+        "stale_since": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "The first block the file does not show: the block after the one the file shows."
+        },
+        "forecast": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "required": [
+            "run_id",
+            "base_block",
+            "step_k",
+            "mode",
+            "seconds",
+            "scenarios",
+            "horizons"
+          ],
+          "properties": {
+            "run_id": {
+              "type": "string",
+              "pattern": "^[0-9]+-[1-9][0-9]*-[0-9a-f]{12}$",
+              "description": "<base_block>-<step_k>-<the first 12 hex digits of sha256 of the scenario names joined by commas>: the same forecast run has the same id in every row, file and CSV."
+            },
+            "base_block": {
+              "type": "integer",
+              "description": "The block the forecast started from (= sim_block)."
+            },
+            "step_k": {
+              "type": "integer",
+              "description": "FORECAST_STEP: the step in blocks, at least 1; 1 = the exact engine."
+            },
+            "mode": {
+              "enum": [
+                "fast",
+                "exact"
+              ],
+              "description": "fast: the step engine (--engine fast); exact: every block."
+            },
+            "seconds": {
+              "type": "number",
+              "description": "Wall seconds of the forecast run, both scenarios."
+            },
+            "scenarios": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "The forecast's scenarios, in order."
+            },
+            "horizons": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "description": "The horizons in blocks."
+            }
+          },
+          "additionalProperties": false,
+          "description": "The forecast carried in the rows' sim group; null when none is carried (with its reason)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "meter": {
+      "type": "object",
+      "description": "The live next-block meter: the next values predicted at block predicted_at against the chain values of this block, all 13 counters on every subnet. A subnet is equal when its 12 counters and the global gate bar all match.",
+      "required": [
+        "predicted_at",
+        "subnets",
+        "counters",
+        "equal",
+        "mismatch"
+      ],
+      "properties": {
+        "predicted_at": {
+          "type": "integer"
+        },
+        "subnets": {
+          "type": "integer"
+        },
+        "counters": {
+          "type": "integer"
+        },
+        "equal": {
+          "type": "integer"
+        },
+        "mismatch": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "object",
+            "required": [
+              "netuid",
+              "counter",
+              "ours",
+              "chain"
+            ],
+            "properties": {
+              "netuid": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "counter": {
+                "type": "string"
+              },
+              "ours": {
+                "type": "string",
+                "pattern": "^(0|-?[1-9][0-9]*)$"
+              },
+              "chain": {
+                "type": "string",
+                "pattern": "^(0|-?[1-9][0-9]*)$"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "meterTotal": {
+      "type": "object",
+      "description": "The meter since the loop started.",
+      "required": [
+        "blocks",
+        "subnet_blocks",
+        "equal"
+      ],
+      "properties": {
+        "blocks": {
+          "type": "integer"
+        },
+        "subnet_blocks": {
+          "type": "integer"
+        },
+        "equal": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    },
+    "nullReasons": {
+      "type": "object",
+      "description": "The reason for every null this file holds: meta keys, today's row keys (rows), the keys of the rows' observed groups (observed) and the top-level keys (top).",
+      "required": [
+        "meta",
+        "rows",
+        "observed",
+        "top"
+      ],
+      "properties": {
+        "meta": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "rows": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "observed": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "top": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "rao": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)$",
+      "description": "A raw base-unit amount (rao) as a decimal string with no leading zeros: it can exceed the exact integers of JavaScript."
+    },
+    "bits": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)$",
+      "description": "A raw unsigned fixed-point value as a decimal string: the stored integer of the chain number (for example U64F64 = the value times 2^64). No leading zeros."
+    },
+    "signedBits": {
+      "type": "string",
+      "pattern": "^(0|-?[1-9][0-9]*)$",
+      "description": "A raw signed fixed-point value (I96F32) as a decimal string: the stored integer, which can be negative. No leading zeros."
+    },
+    "totals": {
+      "type": "object",
+      "description": "Sums at H, as the Python program writes them.",
+      "required": [
+        "tao_in_total",
+        "root_sell_tao_observed_rao",
+        "root_sell_tao_per_block"
+      ],
+      "properties": {
+        "tao_in_total": {
+          "type": "number",
+          "description": "SubnetTAO summed over the rows, in TAO."
+        },
+        "root_sell_tao_observed_rao": {
+          "$ref": "#/$defs/rao",
+          "description": "SubnetRootSellTao at H summed over root and every added subnet."
+        },
+        "root_sell_tao_per_block": {
+          "type": "null",
+          "description": "Null until a simulation gives it (meta.model_pending names it)."
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

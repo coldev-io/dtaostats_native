@@ -1,0 +1,86 @@
+# The project name starts with coldev- so its containers, volume and image are easy to find on a shared host.
+name: coldev-p3
+
+services:
+  native:
+    # No image name is set, so compose names the built image <project>-native (coldev-p3-native
+    # here) and never asks a registry for it. An image already built under that name is used
+    # as it is, with no second build.
+    build:
+      context: .
+      args:
+        # Parallel compile jobs, passed in only when set in the shell. Unset, cargo uses every CPU core.
+        CARGO_JOBS:
+    # The node runs on the same machine; with host networking the loop reaches it on 127.0.0.1.
+    # Nothing listens here, so no port is published.
+    network_mode: host
+    environment:
+      # THE NODE: change the port here. host:port, or an http, https, ws or wss address. The default,
+      # 127.0.0.1:9944, is the node on this machine (host networking, above); 0:9944 means the same.
+      NODE_URL: ${NODE_URL:-127.0.0.1:9944}
+      # Every other setting of tools/loop/config.py, then its eight modelling choices, in its order
+      # there, each passed in only when set in the shell or an .env file; otherwise the loop's own
+      # default applies. A name set to nothing (NAME= in the shell or an .env file) reaches the loop
+      # as an empty value, which config.py also treats as unset. OUT_DIR and BIN are paths inside the
+      # image (the Dockerfile sets them). tests/test_compose.py checks this block, and that the
+      # service has no other way to pass a variable in (env_file:, extends: or any key the test does
+      # not know).
+      REQUEST_SPACING:
+      RETENTION_BLOCKS:
+      HORIZONS:
+      # OUT_DIR and BIN keep the image's own paths unless the shell sets them to a value (":-" also
+      # takes the path for an empty one): a name listed with no value that the shell does not set is
+      # removed from the container, the Dockerfile's value with it.
+      OUT_DIR: ${OUT_DIR:-/data}
+      BIN: ${BIN:-/app/bin/dtaostats-native-s3}
+      SIM_CMD:
+      # The forecast's step in blocks (default 360; 1 = the exact engine, the verify mode).
+      FORECAST_STEP:
+      SIM_MAX_SECONDS:
+      POLL_SECONDS:
+      MAX_CALLS_PER_BLOCK:
+      CATCHUP_MAX_BLOCKS:
+      BATCH_REQUESTS:
+      LOG_LEVEL:
+      MAX_BLOCKS:
+      MAX_CALLS:
+      # The Python program's eight modelling choices (config.CHOICES): their values and defaults are
+      # in config.py, and meta.choices records the ones in force.
+      ALPHA_OUT:
+      ALPHA_HELD:
+      ALPHA_BURNED:
+      ROOT_PROP:
+      BURN_PCT:
+      YIELD_BASE:
+      ROOT_SELL:
+      MINER_SELL:
+    volumes:
+      - data:/data
+    read_only: true  # the loop writes only to the /data volume, and to /tmp in memory
+    tmpfs:
+      # In memory: what /tmp holds counts against the 2 GB memory limit below.
+      - /tmp:size=256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      # Fails when /data/dtaostats.json is missing, older than 300 s, or marked stale (the node refused
+      # with HTTP 403 or 429, or the binary gives no version answer). A runtime version change on the
+      # chain is not stale. The start period leaves time for the first file, which waits for the
+      # first forecast.
+      test: ["CMD", "python3", "/app/tools/loop/health.py"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10m
+      retries: 3
+    mem_limit: 2g
+    # In a stale case the loop keeps running and only the health check fails, and on a runtime
+    # version change it keeps writing files, so neither causes a restart loop. A bad setting does: the loop stops at start with one
+    # "ERROR STOP BAD_SETTING: <the setting> ..." line and exit code 2, and docker starts it again
+    # after a wait that doubles from 0.1 s up to one minute, so `docker compose ps` shows it
+    # restarting and the same line repeats in the log until the setting is fixed.
+    restart: unless-stopped
+
+volumes:
+  data:
