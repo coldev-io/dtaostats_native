@@ -169,10 +169,10 @@ fn aura_slot(header: &Header) -> u64 {
 }
 
 /// Run the forecast from the state the externalities hold (the block `start`), for the
-/// longest of `days`. `progress` gets the forecast each time a horizon is reached.
-/// Must run inside `Ext::execute`.
-pub fn run(start: &Header, days: &[u32], scenario: Scenario, mut progress: impl FnMut(&Forecast)) -> Forecast {
-    let started = Instant::now();
+/// longest of `days`. `progress` gets the forecast each time a horizon is reached; its
+/// times count from `started` (when reading the start state began). Must run inside
+/// `Ext::execute`.
+pub fn run(start: &Header, days: &[u32], scenario: Scenario, started: Instant, mut progress: impl FnMut(&Forecast)) -> Forecast {
     let first = start.number as u64;
     let netuids = followed();
     let staked: HashMap<u16, f64> =

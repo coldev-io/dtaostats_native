@@ -145,17 +145,31 @@ fn publish(settings: &Settings, net: &Network, forecasts: &Forecasts, read_secon
 }
 
 /// One scenario's forecast from the state `store` holds (the block of `header`), to the
-/// longest of `days`.
-fn forecast_on(store: &mut Store, header: &Header, scenario: Scenario, days: &[u32], progress: impl FnMut(&Forecast)) -> Result<Forecast, RpcError> {
+/// longest of `days`, timed from `started`.
+fn forecast_on(
+    store: &mut Store,
+    header: &Header,
+    scenario: Scenario,
+    days: &[u32],
+    started: Instant,
+    progress: impl FnMut(&Forecast),
+) -> Result<Forecast, RpcError> {
     let mut ext = Ext::new(store);
-    guarded(|| ext.execute(|| forecast::run(header, days, scenario, progress)))
+    guarded(|| ext.execute(|| forecast::run(header, days, scenario, started, progress)))
 }
 
 /// Both scenarios from the state `store` holds, side by side. The second one runs on a copy
 /// of everything `store` has read, so the start state comes from the node once for both.
 /// Each horizon reached goes to `shared`. Afterwards `store` also holds what the second
 /// scenario read, for the next run's prefetch.
-fn forecast_both(settings: &Settings, store: &mut Store, header: &Header, days: &[u32], shared: &Mutex<Forecasts>) -> Result<(), RpcError> {
+fn forecast_both(
+    settings: &Settings,
+    store: &mut Store,
+    header: &Header,
+    days: &[u32],
+    started: Instant,
+    shared: &Mutex<Forecasts>,
+) -> Result<(), RpcError> {
     let [first, second] = settings.scenarios();
     let mut copy = store.fork()?;
     let offer = |f: &Forecast| {
@@ -167,8 +181,8 @@ fn forecast_both(settings: &Settings, store: &mut Store, header: &Header, days: 
     let (a, b) = std::thread::scope(|scope| {
         let other = std::thread::Builder::new()
             .name(format!("forecast-{horizon}d-est"))
-            .spawn_scoped(scope, || forecast_on(&mut copy, header, second, days, offer));
-        let a = forecast_on(store, header, first, days, offer);
+            .spawn_scoped(scope, || forecast_on(&mut copy, header, second, days, started, offer));
+        let a = forecast_on(store, header, first, days, started, offer);
         let b = match other {
             Ok(handle) => handle.join().unwrap_or_else(|_| Err(RpcError("forecast thread panicked".into()))),
             Err(e) => Err(RpcError(format!("starting a forecast thread: {e}"))),
@@ -198,7 +212,7 @@ pub fn once(settings: &Settings, block: Option<u64>) -> Result<(), RpcError> {
     let usage = store.node.usage;
     let shared = Mutex::new(Forecasts::default());
     if settings.forecasts {
-        forecast_both(settings, &mut store, &header, &settings.days, &shared)?;
+        forecast_both(settings, &mut store, &header, &settings.days, Instant::now(), &shared)?;
     }
     let forecasts = shared.into_inner().unwrap_or_default();
     publish(settings, &net, &forecasts, read_seconds, &usage)
@@ -214,8 +228,10 @@ fn forecast_worker(settings: Arc<Settings>, horizon: u32, shared: Arc<Mutex<Fore
     loop {
         let outcome = settings.node().and_then(|mut node| {
             let (hash, header) = head(&mut node, None)?;
+            // a run's times include reading its start state
+            let started = Instant::now();
             let mut state = store_at(&settings, store.take(), &hash)?;
-            forecast_both(&settings, &mut state, &header, &days, &shared)?;
+            forecast_both(&settings, &mut state, &header, &days, started, &shared)?;
             store = Some(state);
             Ok(())
         });
@@ -335,7 +351,7 @@ pub fn measure(settings: &Settings, block: Option<u64>) -> Result<(), RpcError> 
     let scenario = settings.scenarios()[0];
     let started = Instant::now();
     let mut store = Store::new(node, hash.clone(), settings.whole_item_limit);
-    let f = forecast_on(&mut store, &header, scenario, &settings.days, |_| {})?;
+    let f = forecast_on(&mut store, &header, scenario, &settings.days, started, |_| {})?;
     log::info!(
         target: "dtaostats",
         "forecast from block {}: {:.1}s in all, {} values read ({}), horizons {:?}",
