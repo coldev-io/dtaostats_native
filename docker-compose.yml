@@ -4,9 +4,9 @@
 services:
   native:
     build: .
-    # Must be able to write to ./data (uid 1000 by default).
-    user: "${DTAOSTATS_UID:-1000}:${DTAOSTATS_GID:-1000}"
     environment:
+      # Runs as this uid when it can write ./data, otherwise as root.
+      DTAOSTATS_UID: "${DTAOSTATS_UID:-1000}"
       # Your own node is best: ws://host.docker.internal:9944 for a node on
       # this host (see extra_hosts below).
       DTAOSTATS_NODE: "${DTAOSTATS_NODE:-wss://entrypoint-finney.opentensor.ai:443}"

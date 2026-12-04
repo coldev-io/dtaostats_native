@@ -53,8 +53,8 @@ crates.io). For a node on the same host use
 the public endpoint `wss://entrypoint-finney.opentensor.ai:443` is used.
 
 `./data/dtaostats.json` is rewritten (atomically) for every new finalized
-block. The container runs as uid 1000; if `./data` belongs to another user,
-`chown 1000 data` or set `DTAOSTATS_UID=$(id -u)`.
+block. The tool runs as uid 1000 (`DTAOSTATS_UID`) when it can write
+`./data`, otherwise as root, so `./data` needs no setup.
 
 To serve it with the frontend, point it at the frontend's data directory:
 

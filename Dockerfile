@@ -28,12 +28,14 @@ RUN cargo build --release -p dtaostats-native \
  && cp target/release/dtaostats-native /usr/local/bin/
 
 FROM debian:bookworm-slim
+# The tool runs as this unprivileged user when it can write /data, else as
+# root (docker/entrypoint.sh), so a bind-mounted ./data works as it is.
 RUN useradd --uid 1000 --create-home dtaostats && mkdir /data && chown dtaostats /data
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY --from=build /usr/local/bin/dtaostats-native /usr/local/bin/
-USER dtaostats
 
 # Healthy while dtaostats.json keeps being refreshed (loop mode).
 HEALTHCHECK --interval=60s --timeout=5s --start-period=15m \
     CMD ["sh", "-c", "find /data/dtaostats.json -mmin -15 | grep -q ."]
 
-ENTRYPOINT ["dtaostats-native", "--out", "/data", "--plan", "/data/state-plan.json"]
+ENTRYPOINT ["entrypoint.sh", "dtaostats-native", "--out", "/data", "--plan", "/data/state-plan.json"]
