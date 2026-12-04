@@ -32,8 +32,9 @@
 #      does a `version` subcommand that fails or prints no spec_version. A binary whose usage
 #      names no `version` subcommand (an older one) is noted and the check skipped.
 #   f  Run the unit tests (cargo test) and tests/run.sh with the new binary, which also runs
-#      tests/golden.sh. When the runtime's spec_version is not the one the golden pairs were
-#      recorded at, the golden suite is skipped: the replay refuses such a seed.
+#      tests/golden.sh. When the runtime's spec_version is not the newest one a golden pair was
+#      recorded at, the golden suite is skipped. A pair of an older spec beside a pair of the new
+#      spec still runs: tests/golden.sh replays it with NATIVE_NODE_SPEC=<its spec>.
 #   g  When spec_version changed, print the one command that records and pins a new golden pair
 #      on your own node (tools/bump/record-golden.sh). It is printed, never run.
 #   h  Print a summary: old and new commit, what changed, and what is left for a person to do.
@@ -276,6 +277,10 @@ NEW_SPEC=$(sed -n 's/^[[:space:]]*spec_version:[[:space:]]*\([0-9_]*\),.*/\1/p' 
 [ -n "$NEW_SPEC" ] || stop "no spec_version in runtime/src/lib.rs at $SHA"
 PAIR_SPEC=$(for f in tests/fixtures/*/seed-*.json; do
   grep -o '"spec_version": *[0-9]*' "$f" | head -n 1 | grep -o '[0-9]*$'; done | sort -u | tr '\n' ' ' | sed 's/ $//')
+# The newest of them decides whether the spec changed: a pair of an older spec beside it is replayed
+# with NATIVE_NODE_SPEC by tests/golden.sh.
+# shellcheck disable=SC2086
+PAIR_TOP=$(printf '%s\n' $PAIR_SPEC | sort -n | tail -n 1)
 done_step "subtensor ${SHA:0:12}: Cargo.toml $(sha12 "$WD/subtensor-Cargo.toml"), Cargo.lock $(sha12 "$WD/subtensor-Cargo.lock"), spec_version $NEW_SPEC (golden pairs at ${PAIR_SPEC:-none})"
 
 # ---- b: storage decls, before any file of ours changes -------------------------------------------
@@ -369,12 +374,12 @@ container test . cargo test --release --locked "${OFF[@]}" > "$WD/unit.log" 2>&1
 WAITS="$WAITS f=$(waited "$WD/unit.log")"
 UNIT=$(grep 'test result' "$WD/unit.log" | head -n 1 | sed 's/^ *//')
 echo "UNIT $UNIT"
-if [ "$PAIR_SPEC" = "$NEW_SPEC" ]; then
+if [ "$PAIR_TOP" = "$NEW_SPEC" ]; then
   sh tests/run.sh "$BIN" > "$WD/run.log" 2>&1; rc=$?
   GOLDEN="run with the new binary"
 else
   sh tests/run.sh > "$WD/run.log" 2>&1; rc=$?
-  GOLDEN="skipped: the pairs were recorded at spec ${PAIR_SPEC:-none}, the new runtime is spec $NEW_SPEC"
+  GOLDEN="skipped: the newest pair was recorded at spec ${PAIR_TOP:-none}, the new runtime is spec $NEW_SPEC"
 fi
 cat "$WD/run.log"
 [ "$rc" = 0 ] || stop "tests/run.sh failed (lines above; log in $WD/run.log)"
@@ -384,8 +389,8 @@ done_step "unit tests ($(waited "$WD/unit.log")) and tests/run.sh pass; golden $
 # ---- g: a new golden pair ------------------------------------------------------------------------
 STEP=g
 LEFT=""
-if [ "$PAIR_SPEC" != "$NEW_SPEC" ]; then
-  echo "SPEC_CHANGED spec_version ${PAIR_SPEC:-none} -> $NEW_SPEC: the golden pairs no longer apply."
+if [ "$PAIR_TOP" != "$NEW_SPEC" ]; then
+  echo "SPEC_CHANGED spec_version ${PAIR_TOP:-none} -> $NEW_SPEC: the golden pairs no longer apply."
   echo "These lines name the old spec and must be reviewed first (the replay's runtime-version check,"
   echo "and verify.py's emit and drain rules, which were written for that spec):"
   for s in $PAIR_SPEC; do
@@ -403,7 +408,7 @@ fi
 # ---- h: summary ----------------------------------------------------------------------------------
 STEP=h
 done_step "summary"
-echo "BUMP_SUMMARY subtensor ${OLD:0:12} -> ${SHA:0:12}, spec_version ${PAIR_SPEC:-none} -> $NEW_SPEC"
+echo "BUMP_SUMMARY subtensor ${OLD:0:12} -> ${SHA:0:12}, spec_version ${PAIR_TOP:-none} -> $NEW_SPEC"
 # The bump has finished. A reader that quits after the line above saw a finished bump, so a later
 # write with no reader must not undo it: no SIGPIPE from here on, and say puts such a line on
 # standard error instead.

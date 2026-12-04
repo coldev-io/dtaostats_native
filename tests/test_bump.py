@@ -685,6 +685,21 @@ class BumpRun(unittest.TestCase):
         for f, h in self.before.items():
             self.assertEqual(sha(os.path.join(self.wd, "before", f)), h, f"before/{f}")
 
+    def test_pairs_of_an_older_and_of_the_new_spec_run_golden_with_the_new_binary(self):
+        """The newest pair's spec decides: a pair at 497 beside one at 498 is no spec change for a
+        runtime of spec 498, so tests/run.sh gets the new binary (tests/golden.sh replays the 497
+        pair with NATIVE_NODE_SPEC) and no record command is printed."""
+        self.make()
+        write(os.path.join(self.repo, "tests/fixtures/g2/seed-2.json"), json.dumps({"spec_version": 498}))
+        r, out = self.bump()
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("spec_version 498 (golden pairs at 497 498)", out)
+        self.assertNotIn("SPEC_CHANGED", out)
+        self.assertNotIn("RECORD ", out)
+        self.assertIn("skipped: spec_version unchanged (498), the golden pairs still apply", out)
+        self.assertIn("golden run with the new binary", out)
+        self.assertIn("spec_version 498 -> 498", out)
+
     def test_a_failure_after_the_rewrite_restores_both_files(self):
         self.make()
         for env, step, why in (
