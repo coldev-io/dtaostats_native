@@ -12,6 +12,13 @@ fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/golden2").join(name)
 }
 
+/// The golden-2 fixture's runtime spec, accepted by the binary through NATIVE_NODE_SPEC, so a
+/// build of a newer runtime (whose own spec the fixture is not) runs these tests on it too.
+fn fixture_spec() -> String {
+    let seed: serde_json::Value = serde_json::from_slice(&fs::read(fixture("seed-9631888.json")).unwrap()).unwrap();
+    seed["spec_version"].as_u64().expect("the fixture's spec_version").to_string()
+}
+
 /// A fresh case directory with an empty in/ and out/.
 fn fresh(case: &str) -> PathBuf {
     let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("simulate-refusals-{case}"));
@@ -28,18 +35,27 @@ fn names(dir: &Path) -> Vec<String> {
 }
 
 /// simulate on `seed` with out/ as the output directory and label r: exit 2, a REFUSE line
-/// that holds `want`, nothing in out/ and nothing new beside in/ and out/.
+/// that holds `want`, nothing in out/ and nothing new beside in/ and out/. NATIVE_NODE_SPEC is the
+/// fixture's spec, so on a build of a newer runtime each case still reaches its own check.
 fn refused(d: &Path, seed: &Path, extra: &[String], want: &str) {
+    refused_as(d, seed, extra, want, Some(fixture_spec()))
+}
+
+/// As `refused`, with NATIVE_NODE_SPEC set to `node_spec`, or not set at all for None.
+fn refused_as(d: &Path, seed: &Path, extra: &[String], want: &str, node_spec: Option<String>) {
     let ins = names(&d.join("in"));
-    let o = Command::new(BIN)
-        .arg("simulate")
+    let mut cmd = Command::new(BIN);
+    cmd.arg("simulate")
         .arg(seed)
         .arg(fixture("decls.txt"))
         .arg(d.join("out"))
         .args(["--label", "r", "--blocks", "2", "--horizons", "1,2"])
-        .args(extra)
-        .output()
-        .expect("run the binary");
+        .args(extra);
+    match node_spec {
+        Some(v) => cmd.env("NATIVE_NODE_SPEC", v),
+        None => cmd.env_remove("NATIVE_NODE_SPEC"),
+    };
+    let o = cmd.output().expect("run the binary");
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(2), "stderr: {err}");
     assert!(err.contains("REFUSE") && err.contains(want), "want {want:?} in stderr: {err}");
@@ -67,6 +83,7 @@ fn a_seed_that_fails_the_spec_check_is_refused_with_nothing_created() {
     let mut seed: serde_json::Value = serde_json::from_slice(&fs::read(fixture("seed-9631888.json")).unwrap()).unwrap();
     seed["spec_version"] = serde_json::json!(1);
     fs::write(d.join("in/spec1.json"), serde_json::to_vec(&seed).unwrap()).unwrap();
+    refused_as(&d, &d.join("in/spec1.json"), &[], "SA09 check failed", None);
     refused(&d, &d.join("in/spec1.json"), &[], "SA09 check failed");
 }
 
@@ -132,6 +149,7 @@ fn a_good_seed_runs_and_writes_its_six_outputs() {
         .arg(fixture("decls.txt"))
         .arg(&out)
         .args(["--label", "r", "--blocks", "2", "--horizons", "1,2"])
+        .env("NATIVE_NODE_SPEC", fixture_spec())
         .output()
         .expect("run the binary");
     assert_eq!(o.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&o.stderr));
@@ -151,4 +169,48 @@ fn a_good_seed_runs_and_writes_its_six_outputs() {
     let log = fs::read_to_string(out.join("sim-r.log")).unwrap();
     let first = log.lines().next().unwrap_or("");
     assert!(first.starts_with("DEBUG harness SEED file="), "first log line: {first}");
+}
+
+/// A seed of another runtime spec (spec_version and LastRuntimeUpgrade both the compiled spec + 1):
+/// refused by the spec check, with nothing created, unless NATIVE_NODE_SPEC names that spec; then it
+/// runs on the compiled runtime and says so in its log. Another value, or one that is not a number,
+/// is refused as before.
+#[test]
+fn a_seed_of_another_spec_runs_only_when_named() {
+    use codec::{Compact, Encode};
+    let v = Command::new(BIN).arg("version").output().expect("run the binary");
+    let line: serde_json::Value = serde_json::from_slice(&v.stdout).expect("the version line");
+    let next = line["spec_version"].as_u64().expect("spec_version") as u32 + 1;
+    let d = fresh("other-spec");
+    let mut seed: serde_json::Value = serde_json::from_slice(&fs::read(fixture("seed-9631888.json")).unwrap()).unwrap();
+    // System.LastRuntimeUpgrade: twox128("System") ++ twox128("LastRuntimeUpgrade").
+    let lru_key = "0x26aa394eea5630e07c48ae0c9558cef7f9cce9c888469bb1a0dceaa129672ef8";
+    let lru = [Compact(next).encode(), String::from("node-subtensor").encode()].concat();
+    let lru_hex: String = lru.iter().map(|b| format!("{b:02x}")).collect();
+    assert!(seed["kv"].get(lru_key).is_some(), "the fixture holds LastRuntimeUpgrade");
+    seed["kv"][lru_key] = serde_json::json!(format!("0x{lru_hex}"));
+    seed["spec_version"] = serde_json::json!(next);
+    let p = d.join("in/next.json");
+    fs::write(&p, serde_json::to_vec(&seed).unwrap()).unwrap();
+    refused_as(&d, &p, &[], "SA09 check failed", None);
+    let run = |value: &str| {
+        Command::new(BIN)
+            .arg("simulate")
+            .arg(&p)
+            .arg(fixture("decls.txt"))
+            .arg(d.join("out"))
+            .args(["--label", "n", "--blocks", "1", "--horizons", "1"])
+            .env("NATIVE_NODE_SPEC", value)
+            .output()
+            .expect("run the binary")
+    };
+    for bad in [(next + 1).to_string(), "x".to_string()] {
+        let o = run(&bad);
+        assert_eq!(o.status.code(), Some(2), "NATIVE_NODE_SPEC={bad}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(names(&d.join("out")), Vec::<String>::new(), "files left in out/");
+    }
+    let o = run(&next.to_string());
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let log = fs::read_to_string(d.join("out/sim-n.log")).unwrap();
+    assert!(log.contains(&format!("ACCEPTED: NATIVE_NODE_SPEC={next}")), "no ACCEPTED line in the log");
 }

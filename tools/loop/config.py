@@ -6,6 +6,11 @@ applies. (docker compose passes a name set to nothing in the shell or in an .env
 empty value.)
 
   NODE_URL             the node to follow. Default: the local node on loopback, port 9944.
+                       Forms: host:port (0:9944, 127.0.0.1:9944, node:9944), read as http; or a
+                       full http, https, ws or wss address. A node answers JSON-RPC over HTTP and
+                       websockets on the same port, so ws is read as http and wss as https on
+                       that port. The host 0 or 0.0.0.0 (a listen address) means this machine,
+                       127.0.0.1.
   REQUEST_SPACING      seconds between two HTTP posts to the node. Default 0. A known public
                        endpoint (PUBLIC_HOSTS, matched by exact host name) gets at least
                        PUBLIC_SPACING_FLOOR seconds whatever this says; a lower value is raised and
@@ -143,9 +148,51 @@ def redact(url):
     host = u.hostname or ""
     if ":" in host:
         host = f"[{host}]"
-    if u.port:
-        host += f":{u.port}"
+    try:
+        port = u.port
+    except ValueError:  # not a number: shown as given
+        port = u.netloc.rpartition("@")[2].rpartition("]")[2].rpartition(":")[2]
+    if port:
+        host += f":{port}"
     return urllib.parse.urlunsplit((u.scheme, host, u.path, "", ""))
+
+
+# NODE_URL forms (node_url below): the scheme a websocket address stands for on the same port, and
+# the listen-all hosts that mean this machine.
+WS_SCHEMES = {"ws": "http", "wss": "https"}
+ANY_HOSTS = ("0", "0.0.0.0")
+LOOPBACK = "127.0.0.1"
+
+
+def node_url(raw):
+    """The URL the loop posts to, from a NODE_URL in any accepted form (see the top of this file);
+    raises ConfigError naming the forms."""
+    text = raw.strip()
+    forms = "give host:port (for example 0:9944 or 127.0.0.1:9944) or an http, https, ws or wss address"
+    if not text or any(c.isspace() for c in text):
+        raise ConfigError(f"NODE_URL={text!r} is not a node address: {forms}")
+    bare = "://" not in text
+    if bare:
+        # host:port with no scheme: http. urlsplit would take "node:9944" as scheme "node".
+        netloc, slash, path = text.partition("/")
+        text = urllib.parse.urlunsplit(("http", netloc, slash + path, "", ""))
+    parts = urllib.parse.urlsplit(text)
+    scheme = parts.scheme.lower()
+    scheme = WS_SCHEMES.get(scheme, scheme)
+    try:
+        port = parts.port
+    except ValueError:
+        raise ConfigError(f"NODE_URL={redact(text)!r} has a port that is not a number from 0 to 65535: {forms}")
+    if bare and port is None:
+        raise ConfigError(f"NODE_URL={redact(text).split('//', 1)[1]!r} has no scheme and no port: {forms}")
+    if scheme not in ("http", "https") or not parts.hostname:
+        raise ConfigError(f"NODE_URL={redact(text)!r} is not a node address: {forms}")
+    host = LOOPBACK if parts.hostname in ANY_HOSTS else parts.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    user = parts.netloc.rpartition("@")[0]
+    netloc = (user + "@" if user else "") + host + ("" if port is None else f":{port}")
+    return urllib.parse.urlunsplit((scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
 def spacing_for(url, requested):
@@ -182,10 +229,7 @@ def _number(env, name, kind, low, low_inclusive=True):
 
 def load(env):
     """The settings from a mapping such as os.environ; a missing or empty name takes its default."""
-    url = _get(env, "NODE_URL")
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise ConfigError(f"NODE_URL={redact(url)!r} is not an http or https URL with a host")
+    url = node_url(_get(env, "NODE_URL"))
     spacing, warning = spacing_for(url, _number(env, "REQUEST_SPACING", float, 0.0))
 
     raw = _get(env, "HORIZONS")

@@ -4,7 +4,7 @@ dtaostats publishes statistics for the Bittensor subnets. This backend computes 
 subtensor node. A Python loop follows the node's finalized blocks and writes one JSON file per
 block, with one row for every started subnet (root and subnets that have not started have no row;
 `meta.not_started` lists the latter). For each block, a Rust binary that links subtensor's own
-runtime (spec 497) replays the next block, and in the background it forecasts 1 day, 1 week and
+runtime (spec 498) replays the next block, and in the background it forecasts 1 day, 1 week and
 4 weeks ahead. The file keeps the Python program's keys, in its order, so a page that reads one can
 read the other; it adds replay and forecast fields, and leaves null, with a reason, the original
 values it does not compute yet, such as `yield_4wpct`.
@@ -568,31 +568,30 @@ tools/drill/version-change.sh
 
 It starts a stand-in node on 127.0.0.1 that serves the golden-2 fixture as a chain, one block every
 12 s, and the compose service against it with no build and no pull. It waits for the first file and
-a healthy service, then makes the node report runtime spec 498: it checks that `dtaostats.json` is
-marked stale with a reason and a fix, that no new block file is written, that the service turns
-unhealthy and that it is not restarted. Then the node reports 497 again, and it checks that output
-resumes and the service is healthy again, still with no restart. It removes the service and its
-volume at the end, and exits 0 when every check passed.
+a healthy service, then makes the node report the next runtime spec (this build's + 1), as after an
+upgrade: it checks that new block files keep coming, each flagged with `meta.native_spec_mismatch`,
+that the service stays healthy and that it is not restarted. Then the node reports this build's
+spec again, and it checks that the flag clears, still with no restart. It removes the service and
+its volume at the end, and exits 0 when every check passed.
 
 ## Logs, and when something goes wrong
 
 `docker compose logs -f native` shows the loop's lines (the per-block line is under "For the
 owners" above).
 
-In three cases the loop marks the latest file stale (`meta.stale`, with `stale_reason`,
+In two cases the loop marks the latest file stale (`meta.stale`, with `stale_reason`,
 `stale_since` and `stale_fix`); the health check then fails, the process stays up, and no new block
 file is written. With no readable latest file there is nothing to mark: the loop logs one `WARN`,
-and the health check fails on the missing file.
+and the health check fails on the missing file. A runtime upgrade of the chain is not one of them:
+see the last row.
 
 | Cause | What the loop does |
 |---|---|
 | The node refuses with HTTP 403 or 429 | One `ERROR`; it sends no more requests. Fix the node's rate limit, then `docker compose restart native`. |
-| The node runs another runtime spec | One `ERROR` naming `tools/bump.sh`; no replay, no new block file and no new forecast. It checks again at each new finalized head and resumes by itself, with one `INFO` line, once the node runs spec 497 again. |
 | The binary gives no usable `version` answer | One `ERROR`; it asks again at every poll and logs one `INFO` line when the binary answers. |
+| The node runs another runtime spec (the chain upgraded) | Not stale: the files keep coming. One `WARN` naming `tools/bump.sh`; every block file carries `meta.native_spec_mismatch` (the node's spec, this build's, the block since when) and the flag `spec_mismatch` in the log line. This build's runtime replays the newer state, and `meta.native_meter` shows, block by block, whether its next values still equal the chain's. The health check stays healthy and names both specs. One `INFO` line when the node runs this build's spec again. If the new runtime dropped a runtime API the loop reads, those blocks are skipped with a `WARN` each, and the health check fails on the file's age. |
 
-In the drill, the file was marked stale 11 s after the node switched to spec 498 and the service
-turned unhealthy at 84 s; after the switch back, output resumed in 12 s and the service was healthy
-in 30 s, with no restart. Blocks finalized while the file is stale are never filled in afterwards.
+Blocks finalized while the file is stale are never filled in afterwards.
 
 A node that does not answer gives `WARN` lines and retries, waiting up to 60 s; a block that fails
 3 times is skipped. Requests go straight to `NODE_URL`: no proxy from the environment, no redirect.

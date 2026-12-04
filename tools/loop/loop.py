@@ -13,13 +13,15 @@ reading starts with one INFO line once it answers. Then, again and again:
      head is at most CATCHUP_MAX_BLOCKS past it, read and write every missed block first, in
      order, each at its own hash (the hash of the next one comes in each info post); further
      behind, jump to the head: one WARN line names the missed blocks, which are never read later;
-  c. if the node's spec version at that hash is not the binary's, freeze: no replay, no new block
-     file; one ERROR line names the fix (tools/bump.sh); dtaostats.json is rewritten once, the last
-     good content with meta.stale true and the reason, the fix and the block since when. The spec
-     is decided first: a new runtime that lacks or changed a runtime API the info post asks for
-     still freezes here. The loop stays up, reads the head every poll and
-     the runtime version at each new finalized head (one more call), and resumes with one INFO
-     line when the node runs the compiled spec at its finalized head;
+  c. if the node's spec version at that hash is not the binary's (the chain upgraded its runtime
+     and this build is older, or newer), the loop keeps going: one WARN line per new node spec names
+     the fix (tools/bump.sh), every block file carries meta.native_spec_mismatch (the node's spec,
+     this build's, and the block since when) and the flag spec_mismatch, and the step and the
+     simulation run with NATIVE_NODE_SPEC set to the node's spec, so that this build's runtime
+     replays the newer chain state. The live next-block check (i) then shows, block by block,
+     whether the predicted values still equal the chain's. One INFO line when the node runs the
+     compiled spec again. A newer runtime that lacks a runtime API the info post asks for gives
+     blocks that are skipped with a WARN line each (the file before them stays, and goes stale);
   d. read the seed at that hash and run `BIN step` on it in a fresh temp dir, inside a new network
      namespace (unshare -rn) when the kernel allows it; the binary has no network code either way;
   e. decode the 13 counters of H+1 from the step's candidate into the `next` groups;
@@ -78,7 +80,7 @@ BLOCK_ATTEMPTS = 3  # tries of one block on a node error, at the same hash
 BACKOFF_CAP = 60.0  # seconds, the longest wait between tries while the node does not answer
 EXIT_STOPPED, EXIT_SETUP, EXIT_RUN_CAP = 0, 2, 4
 SAVED_SIM_MAX_AGE = 7_200  # blocks: at start, a saved simulation result older than this is not carried
-STALE_FIX = "rebuild for the node's release: tools/bump.sh <that release's subtensor commit>"
+SPEC_FIX = "rebuild for the node's release: tools/bump.sh <that release's subtensor commit>"
 REFUSED_FIX = "check the node's rate limit, then restart this process"
 BIN_FIX = ("point BIN at this build's native binary, one that answers `version` with one JSON line "
            "holding spec_version; the loop asks it again every poll")
@@ -158,7 +160,7 @@ class Loop:
         self.last_block = self.last_hash = None
         self.prev = None  # the last processed block and its predicted next values, for the meter
         self.meter_total = {"blocks": 0, "subnet_blocks": 0, "equal": 0}
-        self.stale = None  # set while the node runs another runtime spec: the output is frozen
+        self.mismatch = None  # set while the node runs another runtime spec: {"spec": theirs, "since": block}
         self.refused = None  # set once the node refused us (HTTP 403 / 429): no node call until a restart
         self.bin_error = None  # set while BIN does not answer `version`: no node call until it does
         self.deferred_refusal = None  # a refusal of the add-on post, raised once the block file is written
@@ -296,13 +298,6 @@ class Loop:
         counters = self.rpc.new_block()
         try:
             head = seeder.read_head(self.rpc)
-            if self.stale is not None and head != self.last_hash:
-                # Frozen: one more call at a new finalized head, its runtime version. Output resumes
-                # only once the node runs the compiled spec at its finalized head.
-                if seeder.read_spec(self.rpc, head) != self.spec:
-                    self.last_hash = head
-                    self._node_ok()
-                    return None, self.cfg.poll_seconds
         except seeder.NodeRefused:
             raise
         except seeder.NodeError as e:
@@ -360,7 +355,7 @@ class Loop:
         # post of a simulation start is not counted here: when it alone would pass the cap, the block
         # file is still written, with no simulation (_sim_seed), and the run stops at the next read.
         self.rpc.ensure(2)
-        want = self.last_block + 1 if self.last_block is not None and self.stale is None else None
+        want = None if self.last_block is None else self.last_block + 1
         info = self._tries(f"the block info at head {head[:12]}",
                            lambda: seeder.read_info(self.rpc, head, self.decls, hash_of=want, spec=self.spec))
         if info is None:
@@ -411,8 +406,6 @@ class Loop:
                 self.prev = None
                 break
             written = self._block(info["hash"], info, counters, t0, ["catch_up"]) or written
-            if self.stale is not None:
-                break
         return written
 
     def _block(self, block_hash, info, counters, t0, flags):
@@ -421,9 +414,7 @@ class Loop:
         prev = self.prev
         contiguous = prev is not None and H == prev["block"] + 1 and info["parent"] == prev["hash"]
         self.last_block, self.last_hash, self.prev = H, block_hash, None
-        if info["spec_version"] != self.spec:
-            self._freeze(info, counters, t0, flags)
-            return None
+        self._check_spec(info, flags)
         seed = self._tries(f"the seed of block {H}", lambda: seeder.read_seed(self.rpc, info, self.decls, self.endpoint))
         if seed is None:
             return None
@@ -493,7 +484,7 @@ class Loop:
             drained=drained, meter_now=meter_now, meter_total=self.meter_total,
             observed_nulls={**document.observed_null_reasons(parts, undefined), **terms_nulls},
             top_nulls=document.top_null_reasons(top_keys), row_nulls=document.row_null_reasons(parts),
-            choices=self.cfg.chosen)
+            choices=self.cfg.chosen, spec_mismatch=self._mismatch_meta())
         t_render = self.clock()
         data = document.render(document.build_doc(self.wall(), H, rows, top, meta, top_keys))
         t_write = self.clock()
@@ -502,11 +493,7 @@ class Loop:
         log.debug("block %d written: %d bytes, render %.3f s, block file and latest file %.3f s", H, len(data),
                   t_write - t_render, self.clock() - t_write)
         self.prev = {"block": H, "hash": info["hash"], "next": nxt, "top": top}
-        if self.stale is not None:
-            log.info("the node is back on runtime spec %d at block %d: output resumes (frozen since block %d)",
-                     self.spec, H, self.stale["since"])
-            self.stale = None
-        if sim_seed is not None and self.sims.start(sim_seed, H):
+        if sim_seed is not None and self.sims.start(sim_seed, H, node_spec=self._node_spec()):
             flags.append("sim_started")
         total = self.clock() - t0
         if not self.first_written:
@@ -532,7 +519,8 @@ class Loop:
         t = self.clock()
         try:
             p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, cwd=tmpdir,
-                               env={**os.environ, "TMPDIR": self.tmp}, timeout=STEP_TIMEOUT)
+                               env=node_spec_env({**os.environ, "TMPDIR": self.tmp}, self._node_spec()),
+                               timeout=STEP_TIMEOUT)
         except (OSError, subprocess.TimeoutExpired) as e:
             log.warning("the step of block %d did not finish: %s; the block is skipped", H, e)
             return None, None, None
@@ -605,54 +593,46 @@ class Loop:
                      sim["sim_block"], age, SAVED_SIM_MAX_AGE)
             self.sims.current = None
 
-    def _freeze(self, info, counters, t0, flags):
-        """The node runs another runtime spec: no step, no new block file; one ERROR line naming the
-        fix, and dtaostats.json rewritten once, the last good content marked stale (the line says
-        when that rewrite failed). After a restart while frozen for the same reason, the file is not
-        rewritten and the same ERROR line says it has been stale since block N. The loop stays up and
-        checks the runtime version again at each new finalized head."""
+    def _check_spec(self, info, flags):
+        """The node's runtime spec at this block against this build's. Another one: one WARN line per
+        new node spec, the flag spec_mismatch on every such block, and the step and the simulation
+        told to accept it (NATIVE_NODE_SPEC). The compiled spec again: one INFO line."""
         H, theirs = info["block"], info["spec_version"]
-        reason = f"the node runs runtime spec {theirs}; this build is spec {self.spec}"
-        if self.stale is not None and self.stale["reason"] == reason:
-            log.debug("block %d: the node still runs runtime spec %d", H, theirs)
+        if theirs == self.spec:
+            if self.mismatch is not None:
+                log.info("the node runs runtime spec %d again, this build's, at block %d (it ran spec %d from "
+                         "block %d)", theirs, H, self.mismatch["spec"], self.mismatch["since"])
+                self.mismatch = None
             return
-        previous = None
-        try:
-            with open(self.latest, "rb") as f:
-                previous = f.read()
-        except OSError:
-            pass
-        since = H
-        old = {}
-        try:
-            old = json.loads(previous).get("meta") or {} if previous else {}
-        except (ValueError, AttributeError):
-            old = {}
-        if old.get("stale") is True and old.get("stale_reason") == reason and isinstance(old.get("stale_since"), int):
-            since = old["stale_since"]  # a restart while frozen: the file already says so; not rewritten
-            done = f"dtaostats.json already marked stale since block {since}"
-        else:
-            data = document.stale_bytes(previous, reason=reason, fix=STALE_FIX, since=H, info=info, version=VERSION,
-                                        horizons=self.cfg.horizons, binary_sha12=self.bin_sha12,
-                                        meter_total=self.meter_total, counters=counters, now=self.wall(),
-                                        choices=self.cfg.chosen)
-            try:
-                document.replace_file(self.latest, data)
-                done = "dtaostats.json marked stale"
-            except OSError as e:
-                log.warning("%s could not be marked stale: %s", self.latest, e)
-                done = "dtaostats.json not rewritten (see the WARN line)"
-            flags.append("stale")
-        api = info.get("api_errors")
-        log.error("%s (block %d): output frozen, %s%s; fix: %s; checking again at each new finalized head",
-                  reason, H, done, "" if not api else "; that runtime's API answers: " +
-                  "; ".join(f"{k}: {v}" for k, v in sorted(api.items())), STALE_FIX)
-        self.stale = {"reason": reason, "since": since}
-        total = self.clock() - t0
-        log.info("block=%d rows=0 calls=%d MB=%.3f s=%.3f read_s=%.3f compute_s=0.000 sim_age=- meter=- flags=%s",
-                 H, counters.calls, (counters.bytes_up + counters.bytes_down) / 1e6, total, total,
-                 ",".join(flags) or "-")
+        if self.mismatch is None or self.mismatch["spec"] != theirs:
+            self.mismatch = {"spec": theirs, "since": H}
+            api = info.get("api_errors")
+            log.warning("the node runs runtime spec %d from block %d; this build is spec %d. Blocks are still "
+                        "written, replayed with this build's runtime and marked meta.native_spec_mismatch; "
+                        "native_meter shows block by block whether the next values still match the chain's%s; "
+                        "fix: %s", theirs, H, self.spec, "" if not api else "; that runtime's API answers: " +
+                        "; ".join(f"{k}: {v}" for k, v in sorted(api.items())), SPEC_FIX)
+        flags.append("spec_mismatch")
 
+    def _node_spec(self):
+        """The node's spec while it is not this build's (for NATIVE_NODE_SPEC), else None."""
+        return None if self.mismatch is None else self.mismatch["spec"]
+
+    def _mismatch_meta(self):
+        """meta.native_spec_mismatch: None while the node runs this build's spec."""
+        if self.mismatch is None:
+            return None
+        return {"node_spec": self.mismatch["spec"], "build_spec": self.spec, "since_block": self.mismatch["since"],
+                "fix": SPEC_FIX}
+
+
+def node_spec_env(env, node_spec):
+    """The environment of a step or a simulation: NATIVE_NODE_SPEC is the node's spec when it is not this
+    build's, and is never passed on from the loop's own environment otherwise."""
+    env = {k: v for k, v in env.items() if k != "NATIVE_NODE_SPEC"}
+    if node_spec is not None:
+        env["NATIVE_NODE_SPEC"] = str(node_spec)
+    return env
 
 def settings(argv=None, env=None):
     """The settings: the environment, then the command line options over it. Raises ConfigError."""

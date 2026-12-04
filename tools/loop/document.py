@@ -87,6 +87,7 @@ META_NULL_REASONS = {
     "native_step_s": NO_REPLAY, "native_seed_sha12": NO_REPLAY, "native_drained": NO_REPLAY,
     "not_started": NO_REPLAY, "alpha_held_source": NO_REPLAY,
     "stale_reason": "not stale", "stale_fix": "not stale", "stale_since": "not stale",
+    "native_spec_mismatch": "the node runs this build's runtime spec",
 }
 
 
@@ -441,14 +442,15 @@ def iso_ms(ms):
 
 def build_meta(*, info, counters, wall_seconds, version, horizons, sim, carried, has_rows, not_started_list,
                step_s, binary_sha12, seed_sha12, drained, meter_now, meter_total, observed_nulls=None,
-               top_nulls=None, row_nulls=None, choices=None):
+               top_nulls=None, row_nulls=None, choices=None, spec_mismatch=None):
     """meta: the Python program's key names, with this program's value where it has one and null
     where it has none; then keys of its own (the stale keys and the native_ keys). Every null is
     named in native_null_reasons with its reason (or, for yield_4wpct and sim, in model_pending).
     choices = the run's modelling choices ({setting: value}; the defaults when None), recorded in
     meta.choices in the Python program's order; meta.alpha_held_source names ALPHA_HELD's definition.
     meta.sell_scenario is the shared schema's fixed object, which this program does not model:
-    model_pending always lists sell_scenario."""
+    model_pending always lists sell_scenario. spec_mismatch = meta.native_spec_mismatch: None, or the
+    node's runtime spec, this build's, the block since when and the fix, while they differ."""
     chosen = {**legacy.DEFAULT_CHOICES, **(choices or {})}
     sim_block = sim["sim_block"] if carried else None
     pending = {"sell_scenario"}
@@ -485,6 +487,7 @@ def build_meta(*, info, counters, wall_seconds, version, horizons, sim, carried,
         "native_meter_total": dict(meter_total),
         "native_seed_sha12": seed_sha12,
         "native_step_s": None if step_s is None else round(step_s, 6),
+        "native_spec_mismatch": None if spec_mismatch is None else dict(spec_mismatch),
         "stale": False,
         "stale_fix": None,
         "stale_reason": None,

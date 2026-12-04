@@ -238,9 +238,10 @@ class SimRunner:
         self.current = sim
         return sim
 
-    def start(self, seed_path, block):
+    def start(self, seed_path, block, node_spec=None):
         """Start a simulation on a copy of this seed, unless one is running or a failure's wait is on;
-        True when started."""
+        True when started. node_spec: the node's runtime spec when it is not this build's; the run is
+        then told to accept it (NATIVE_NODE_SPEC), as the step is."""
         if not self.ready:
             return False
         label = f"b{block}"
@@ -258,7 +259,10 @@ class SimRunner:
                 "--scenario", "none", "--oracle", "maintained", "--corrections", "on"]
         out = open(os.path.join(run_dir, "stdout.log"), "wb")
         err = open(os.path.join(run_dir, "stderr.log"), "wb")
-        env = {**os.environ, "TMPDIR": self.tmp}
+        env = {k: v for k, v in os.environ.items() if k != "NATIVE_NODE_SPEC"}
+        env["TMPDIR"] = self.tmp
+        if node_spec is not None:
+            env["NATIVE_NODE_SPEC"] = str(node_spec)
         try:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env,
                                     cwd=run_dir, start_new_session=True)

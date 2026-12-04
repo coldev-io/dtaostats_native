@@ -15,14 +15,16 @@ services:
     # Nothing listens here, so no port is published.
     network_mode: host
     environment:
-      # Every setting of tools/loop/config.py, then its eight modelling choices, in its order there,
-      # each passed in only when set in the shell or an .env file; otherwise the loop's own default
-      # applies. A name set to nothing (NAME= in the shell or an .env file) reaches the loop as an
-      # empty value, which config.py also treats as unset. config.py holds every default in one
-      # place, the node address included. OUT_DIR and BIN are paths inside the image (the Dockerfile
-      # sets them). tests/test_compose.py checks this block, and that the service has no other way to
-      # pass a variable in (env_file:, extends: or any key the test does not know).
-      NODE_URL:
+      # THE NODE: change the port here. host:port, or an http, https, ws or wss address. The default,
+      # 127.0.0.1:9944, is the node on this machine (host networking, above); 0:9944 means the same.
+      NODE_URL: ${NODE_URL:-127.0.0.1:9944}
+      # Every other setting of tools/loop/config.py, then its eight modelling choices, in its order
+      # there, each passed in only when set in the shell or an .env file; otherwise the loop's own
+      # default applies. A name set to nothing (NAME= in the shell or an .env file) reaches the loop
+      # as an empty value, which config.py also treats as unset. OUT_DIR and BIN are paths inside the
+      # image (the Dockerfile sets them). tests/test_compose.py checks this block, and that the
+      # service has no other way to pass a variable in (env_file:, extends: or any key the test does
+      # not know).
       REQUEST_SPACING:
       RETENTION_BLOCKS:
       HORIZONS:
@@ -68,7 +70,6 @@ services:
       timeout: 5s
       start_period: 10m
       retries: 3
-    cpus: 4  # the loop plus its one forecast run at a time
     mem_limit: 2g
     # On a runtime version change the loop keeps running and only the health check fails,
     # so this policy causes no restart loop. A bad setting does: the loop stops at start with one

@@ -2042,7 +2042,9 @@ mod tests {
     fn root_sell_moves_only_the_sale() {
         use pallet_subtensor::{SubnetAlphaIn, SubnetAlphaOut, SubnetMechanism, SubnetTAO, TotalStake};
         let seed = crate::load_seed(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/golden2/seed-9631888.json"));
-        let (mut ext, _) = crate::build_ext(&seed);
+        // The fixture's own spec is accepted, so a build of a newer runtime runs this test too.
+        let (storage, _) = crate::try_seed_storage_as(&seed, u32::try_from(seed.spec).ok()).expect("the golden-2 seed");
+        let mut ext = sp_io::TestExternalities::new(storage);
         ext.execute_with(|| {
             let free = |n: NetUid| u64::from(frame_system::Account::<Runtime>::get(SubtensorModule::get_subnet_account_id(n).unwrap()).data.free);
             let d = (1u16..=128)
@@ -2168,7 +2170,10 @@ mod tests {
             sha12: "000000000000".into(),
             dir: PathBuf::from("."),
         };
-        let check = |pairs: &[(&str, Value)], spec: u32| crate::try_seed_storage(&seed(pairs, spec)).map(|(s, st)| (s.top.len(), st.lru_spec));
+        let check_as = |pairs: &[(&str, Value)], spec: u32, node: Option<u32>| {
+            crate::try_seed_storage_as(&seed(pairs, spec), node).map(|(s, st)| (s.top.len(), st.lru_spec))
+        };
+        let check = |pairs: &[(&str, Value)], spec: u32| check_as(pairs, spec, None);
         // A good seed: its keys plus the harness's Aura write.
         assert_eq!(check(&[(lru_key, json!(lru(want))), ("0xab", Value::Null)], want), Ok((2, want)));
         let err = |pairs: &[(&str, Value)], spec: u32| check(pairs, spec).expect_err("a seed problem");
@@ -2176,6 +2181,21 @@ mod tests {
         assert!(err(&[(lru_key, json!(lru(want - 1)))], want).contains("SA09 check failed"));
         assert!(err(&[(lru_key, json!(lru(want)))], want - 1).contains("SA09 check failed"));
         assert!(err(&[(lru_key, json!(format!("{}00", lru(want))))], want).contains("SA09 check failed"));
+        // The node's newer spec, named by the caller (NATIVE_NODE_SPEC): accepted, that spec only, with
+        // the seed's spec and its LastRuntimeUpgrade both that spec.
+        let newer = [(lru_key, json!(lru(want + 1)))];
+        assert_eq!(check_as(&newer, want + 1, Some(want + 1)), Ok((2, want + 1)));
+        assert_eq!(check_as(&[(lru_key, json!(lru(want)))], want, Some(want + 1)), Ok((2, want)));
+        for (pairs, spec, node) in [
+            (&newer[..], want + 1, None),
+            (&newer[..], want + 1, Some(want + 2)),
+            (&newer[..], want, Some(want + 1)),
+            (&[(lru_key, json!(lru(want)))][..], want + 1, Some(want + 1)),
+            (&[(lru_key, json!(format!("{}00", lru(want + 1))))][..], want + 1, Some(want + 1)),
+        ] {
+            let e = check_as(pairs, spec, node).expect_err("refused");
+            assert!(e.contains("SA09 check failed"), "{e}");
+        }
         assert!(err(&[(lru_key, json!(lru(want))), ("0xzz", Value::Null)], want).contains("seed kv key 0xzz is not hex"));
         assert!(err(&[(lru_key, json!(lru(want))), ("0xab", json!("0xq1"))], want).contains("seed kv value of key 0xab is not hex"));
         assert!(err(&[(lru_key, json!(lru(want))), ("0xab", json!(7))], want).contains("kv value not hex or null"));

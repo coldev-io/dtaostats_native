@@ -1,8 +1,10 @@
 """Health check of the block loop, for a container healthcheck. Standard library only, no network.
 
 Exit 1 when OUT_DIR/dtaostats.json is missing, is older than MAX_AGE_SECONDS (by its mtime), cannot be
-read as JSON, or has meta.stale true (the node runs another runtime spec than this build); else 0.
-OUT_DIR comes from the environment, with the default of config.py. Prints one line.
+read as JSON, or has meta.stale true (the node refused requests, or the binary does not answer); else
+0. A node on another runtime spec than this build is healthy while the files keep coming: the line
+names both specs (meta.native_spec_mismatch). OUT_DIR comes from the environment, with the default of
+config.py. Prints one line.
 Run: python3 tools/loop/health.py
 """
 import json
@@ -35,7 +37,12 @@ def check(out_dir, now=None):
         return 1, f"UNHEALTHY {path} is not a JSON object"
     if meta.get("stale") is True:
         return 1, f"UNHEALTHY stale since block {meta.get('stale_since')}: {meta.get('stale_reason')}"
-    return 0, f"HEALTHY block {meta.get('block')}, file {age:.0f} s old"
+    line = f"HEALTHY block {meta.get('block')}, file {age:.0f} s old"
+    mismatch = meta.get("native_spec_mismatch")
+    if isinstance(mismatch, dict):
+        line += (f"; the node runs runtime spec {mismatch.get('node_spec')} since block {mismatch.get('since_block')}, "
+                 f"this build spec {mismatch.get('build_spec')}: see meta.native_meter")
+    return 0, line
 
 
 def main():

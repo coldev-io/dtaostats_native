@@ -218,6 +218,24 @@ fn upgrade_marker_spec() -> u32 {
     node_subtensor_runtime::VERSION.spec_version
 }
 
+/// The environment variable that lets a seed of another runtime spec through the upgrade-marker
+/// check: NATIVE_NODE_SPEC=<n> accepts a seed whose spec_version and LastRuntimeUpgrade are both n.
+/// The block loop sets it, for one step or one forecast, only when the node already runs spec n
+/// and this build does not: the replay then runs this build's runtime on the newer chain state, and
+/// the loop's live next-block check shows whether its values still match the chain's. Unset or
+/// empty: only the compiled spec is accepted.
+const NODE_SPEC_VAR: &str = "NATIVE_NODE_SPEC";
+
+/// The node spec NODE_SPEC_VAR accepts besides the compiled one; an error when it is set but is
+/// not a spec version number.
+fn accepted_node_spec() -> Result<Option<u32>, String> {
+    match std::env::var(NODE_SPEC_VAR) {
+        Err(_) => Ok(None),
+        Ok(v) if v.trim().is_empty() => Ok(None),
+        Ok(v) => v.trim().parse::<u32>().map(Some).map_err(|e| format!("SA09: {NODE_SPEC_VAR}={v:?} is not a spec version number: {e}")),
+    }
+}
+
 /// The `version` line: the compiled runtime's version, one JSON object.
 fn version_line() -> String {
     let v = &node_subtensor_runtime::VERSION;
@@ -389,8 +407,13 @@ fn seed_storage(seed: &Seed) -> (Storage, SeedStats) {
 }
 
 /// seed_storage with every seed check (each kv key and value, SA09, no Aura authorities in the
-/// seed) as an error naming it instead of a panic.
+/// seed) as an error naming it instead of a panic. SA09 also accepts the spec NODE_SPEC_VAR names.
 fn try_seed_storage(seed: &Seed) -> Result<(Storage, SeedStats), String> {
+    try_seed_storage_as(seed, accepted_node_spec()?)
+}
+
+/// try_seed_storage with the other spec SA09 accepts given here (None: the compiled spec only).
+fn try_seed_storage_as(seed: &Seed, node_spec: Option<u32>) -> Result<(Storage, SeedStats), String> {
     let mut storage = Storage::default();
     let (mut present, mut absent) = (0usize, 0usize);
     for (k, v) in &seed.kv {
@@ -420,14 +443,23 @@ fn try_seed_storage(seed: &Seed) -> Result<(Storage, SeedStats), String> {
     let lru_name = String::decode(&mut r).map_err(|e| format!("SA09: LastRuntimeUpgrade spec_name does not decode: {e}"))?;
     let runtime_spec = node_subtensor_runtime::VERSION.spec_version;
     let want = upgrade_marker_spec();
-    let sa09 = u64::from(lru_spec) == u64::from(want) && seed.spec == u64::from(want) && r.is_empty();
+    let marker_is = |spec: u32| u64::from(lru_spec) == u64::from(spec) && seed.spec == u64::from(spec) && r.is_empty();
+    let sa09 = marker_is(want);
+    // Another spec only when the caller names it (NODE_SPEC_VAR), and only that one.
+    let accepted = !sa09 && node_spec.is_some_and(|n| n != want && marker_is(n));
     say(format!(
         "SA09 LastRuntimeUpgrade spec_version={lru_spec} spec_name={lru_name} raw={} seed.spec_version={} compiled_runtime_spec={runtime_spec} -> {}",
         tohex(&lru_raw),
         seed.spec,
-        if sa09 { "OK" } else { "FAIL" }
+        if sa09 {
+            "OK".to_string()
+        } else if accepted {
+            format!("ACCEPTED: {NODE_SPEC_VAR}={lru_spec}, the node's spec; replayed with the compiled spec {want}")
+        } else {
+            "FAIL".to_string()
+        }
     ));
-    if !sa09 {
+    if !sa09 && !accepted {
         return Err(format!(
             "SA09 check failed: the seed's LastRuntimeUpgrade spec_version {lru_spec} and spec_version {} must both be the compiled runtime's {want}, with no bytes left over ({} left)",
             seed.spec,

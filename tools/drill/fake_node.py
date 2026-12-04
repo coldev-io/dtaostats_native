@@ -5,8 +5,9 @@
                    every --block-seconds (the plain node serves one block per seed file);
   --addon FILE     merge the kv of FILE (a recorded add-on read, such as the gamma add-on of the
                    same block) into the served storage;
-  --spec-file F    while F holds a number, every block reports that runtime spec version; without
-                   the file, each block reports its seed's own. A drill writes or removes F while the
+  --spec-file F    while F holds a number, every block reports that runtime spec version, and its
+                   System.LastRuntimeUpgrade holds that spec, as after a real upgrade; without the
+                   file, each block reports its seed's own. A drill writes or removes F while the
                    node runs, to make the node change runtime version and change back.
 
 The rest of this text is the plain node's.
@@ -48,6 +49,14 @@ TIMESTAMP_BASE_MS = 1_796_183_253_104  # Timestamp.Now given to a fixture block 
 # The two runtime API answers a served block gives unless told otherwise: a block emission of
 # FAKE_BLOCK_EMISSION rao (SCALE u64) and no subnet to prune (SCALE Option::None).
 FAKE_BLOCK_EMISSION = 1_000_000_000
+# System.LastRuntimeUpgrade, which an overridden spec rewrites (SCALE: compact(spec) ++ the spec name).
+LRU_KEY = "0x" + seeder.prefix("System", "LastRuntimeUpgrade").hex()
+
+
+def lru_value(spec):
+    """The LastRuntimeUpgrade value after an upgrade to `spec` (64 <= spec < 16384)."""
+    name = b"node-subtensor"
+    return "0x" + (((spec << 2) | 1).to_bytes(2, "little") + bytes([len(name) << 2]) + name).hex()
 
 
 def api_answers(block_emission=FAKE_BLOCK_EMISSION, subnet_to_prune=None):
@@ -143,6 +152,13 @@ class FakeNode:
             raise _RpcError(-32000, "Unknown block")
         return self.by_hash[h]
 
+    def stored(self, b, key):
+        """A block's value of one storage key; LastRuntimeUpgrade follows an overridden spec."""
+        spec = self.spec_override() if self.spec_override else None
+        if spec is not None and key.lower() == LRU_KEY:
+            return lru_value(spec)
+        return b["store"].get(key.lower())
+
     def call(self, method, params):
         if method == "chain_getFinalizedHead":
             return self.head_block()["hash"]
@@ -157,7 +173,7 @@ class FakeNode:
                     "specVersion": b["spec_version"] if spec is None else spec, "implVersion": 1, "apis": [],
                     "transactionVersion": 1, "stateVersion": 1}
         if method == "state_getStorage":
-            return self.block_at(params, 1)["store"].get(params[0].lower())
+            return self.stored(self.block_at(params, 1), params[0])
         if method == "state_getKeysPaged":
             pfx, count, start = params[0].lower(), int(params[1]), params[2]
             if count > 1000:
@@ -175,7 +191,7 @@ class FakeNode:
             return b["api"][params[0]]
         if method == "state_queryStorageAt":
             b = self.block_at(params, 1)
-            return [{"block": b["hash"], "changes": [[k, b["store"].get(k.lower())] for k in params[0]]}]
+            return [{"block": b["hash"], "changes": [[k, self.stored(b, k)] for k in params[0]]}]
         raise _RpcError(-32601, "Method not found")
 
 

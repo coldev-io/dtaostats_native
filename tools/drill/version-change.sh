@@ -7,11 +7,12 @@
 #   - starts the compose service against it, with no build and no pull (the image must exist),
 #     attached in the background: its output goes to a file that the drill reads (never docker logs);
 #   - waits for the first dtaostats.json and for the container to be healthy;
-#   - makes the fake node report runtime spec DRILL_SPEC (498; this build is 497) and checks that
-#     dtaostats.json is marked stale with a reason and a fix, that no new block file is written,
-#     that the container turns unhealthy, and that it is not restarted;
-#   - makes the fake node report its own spec again and checks that the output resumes and that
-#     the container is healthy again, still with no restart;
+#   - makes the fake node report runtime spec DRILL_SPEC (this build's spec + 1 by default), with
+#     that spec in System.LastRuntimeUpgrade too, as after a real upgrade, and checks that new block
+#     files keep coming, each with meta.native_spec_mismatch naming both specs, that the container
+#     stays healthy, and that it is not restarted;
+#   - makes the fake node report its own spec again and checks that the flag clears, that the
+#     container is still healthy, and still with no restart;
 #   - stops the service, removes its volume and stops the fake node, whatever happened before.
 # It prints one line per event with the UTC time and the seconds since the start.
 # Exit 0 when every check passes, 1 when one fails, 2 when the drill cannot start.
@@ -21,7 +22,7 @@
 # Settings (environment):
 #   DRILL_PROJECT        the compose project; must start with coldev- (default coldev-p3-drill)
 #   DRILL_BLOCK_SECONDS  seconds between two blocks of the fake node (default 12, as on the chain)
-#   DRILL_SPEC           the runtime spec the node switches to (default 498)
+#   DRILL_SPEC           the runtime spec the node switches to (default: this build's spec + 1)
 #   DRILL_HORIZONS       the loop's HORIZONS, short so that a forecast run ends in seconds (default 2,4)
 #   DRILL_SERVICE_LOG    the file that takes the service's output (default: one in the drill's temp
 #                        folder, removed at the end)
@@ -31,7 +32,7 @@ export TZ=UTC
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 P=${DRILL_PROJECT:-coldev-p3-drill}
 BS=${DRILL_BLOCK_SECONDS:-12}
-NEW_SPEC=${DRILL_SPEC:-498}
+NEW_SPEC=${DRILL_SPEC:-}
 HZ=${DRILL_HORIZONS:-2,4}
 IMAGE=$P-native
 T0=$(date -u +%s)
@@ -99,17 +100,19 @@ for key, row in doc.items():
             for c in per.values():
                 cells += 1
                 filled += isinstance(c, dict) and any(v is not None for k, v in c.items() if k != "reason")
-print("latest_block=%s stale=%s block_files=%d newest=%s sim_cells=%d/%d" % (
+mm = (meta or {}).get("native_spec_mismatch")
+print("latest_block=%s stale=%s mismatch=%s block_files=%d newest=%s sim_cells=%d/%d" % (
     meta.get("block") if meta else "none", "yes" if meta and meta.get("stale") is True else "no",
+    "%s/%s" % (mm.get("node_spec"), mm.get("build_spec")) if isinstance(mm, dict) else "none",
     len(names), names[-1] if names else "none", filled, cells))
 ' 2> /dev/null
 }
-stale_fields() {
+meta_fields() {
   "${COMPOSE[@]}" exec -T native python3 -I -c '
 import json
 meta = json.load(open("/data/dtaostats.json"))["meta"]
-for k in ("stale", "stale_since", "stale_reason", "stale_fix"):
-    print("%s=%s" % (k, meta.get(k)))
+for k in ("spec_version", "native_spec_mismatch", "native_meter", "stale"):
+    print("%s=%s" % (k, json.dumps(meta.get(k))[:200]))
 ' 2> /dev/null
 }
 health() { docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CID" 2> /dev/null; }
@@ -117,13 +120,13 @@ restarts() { docker inspect --format '{{.RestartCount}}' "$CID" 2> /dev/null; }
 field() { sed -n "s/.*$1=\([^ ]*\).*/\1/p"; }
 has_output() { volume | grep -q 'latest_block=[0-9]'; }
 is_health() { [ "$(health)" = "$1" ]; }
-is_stale() { volume | grep -q 'stale=yes'; }
 files_at_least() { [ "$(volume | field block_files)" -ge "$1" ] 2> /dev/null; }
-newest() { volume | field newest; }
-resumed() {
-  local s
+# The latest file is past block $1 and carries the mismatch flag $2 (node/build, or none).
+flagged_after() {
+  local s b
   s=$(volume)
-  echo "$s" | grep -q 'stale=no' && [ "$(echo "$s" | field newest)" != "$FROZEN_NEWEST" ]
+  b=$(echo "$s" | field latest_block)
+  [ "$b" -gt "$1" ] 2> /dev/null && [ "$(echo "$s" | field mismatch)" = "$2" ]
 }
 # The fake node's head block number (two posts to the fake node on 127.0.0.1).
 rpc() { curl -s --max-time 5 -H 'Content-Type: application/json' -d "$1" "$NODE_URL"; }
@@ -139,10 +142,12 @@ node_head() {
 # The binary must answer `version` with its runtime spec. A build that does not do so yet runs
 # behind tests/loop_bin.sh, which answers spec 497 for it and passes every other call through;
 # the simulation is then off, since such a build has no `simulate` either.
-if docker run --rm --pull never --network none --name "$P-version-check" \
-     --entrypoint /app/bin/dtaostats-native-s3 "$IMAGE" version 2> /dev/null | grep -q '"spec_version"'; then
-  say "image $IMAGE: the binary answers version itself"
+BUILD_SPEC=$(docker run --rm --pull never --network none --name "$P-version-check" \
+  --entrypoint /app/bin/dtaostats-native-s3 "$IMAGE" version 2> /dev/null | sed -n 's/.*"spec_version": *\([0-9][0-9]*\).*/\1/p')
+if [ -n "$BUILD_SPEC" ]; then
+  say "image $IMAGE: the binary answers version itself: runtime spec $BUILD_SPEC"
 else
+  BUILD_SPEC=497
   {
     echo "services:"
     echo "  native:"
@@ -156,6 +161,7 @@ else
   COMPOSE+=(-f "$WORK/stand-in.yml")
   say "image $IMAGE: the binary does not answer version; the loop runs behind tests/loop_bin.sh (spec 497), simulation off"
 fi
+NEW_SPEC=${NEW_SPEC:-$(( BUILD_SPEC + 1 ))}
 
 # The fake node, on 127.0.0.1 only, on a free port.
 SPEC_FILE=$WORK/spec
@@ -186,37 +192,39 @@ say "first dtaostats.json $(( $(date -u +%s) - T_UP )) s after up: $(volume)"
 wait_until 120 is_health healthy || fail "not healthy within 120 s of the first output (health: $(health))"
 say "health: healthy; restarts: $(restarts)"
 say "meta before the switch:"
-stale_fields | while IFS= read -r l; do say "    $l"; done
+meta_fields | while IFS= read -r l; do say "    $l"; done
 wait_until $(( 3 * BS + 60 )) files_at_least 2 || fail "no second block file"
 say "blocks flow: $(volume)"
 
-# The switch: the node now runs another runtime spec.
+# The switch: the node now runs another runtime spec, its upgrade marker too.
 echo "$NEW_SPEC" > "$SPEC_FILE"
 T_SWITCH=$(date -u +%s)
 HEAD_SWITCH=$(node_head)
-say "the fake node now reports runtime spec $NEW_SPEC (its head: block $HEAD_SWITCH)"
-wait_until 60 is_stale || fail "dtaostats.json not marked stale within 60 s"
-FROZEN_NEWEST=$(newest)
-say "dtaostats.json marked stale $(( $(date -u +%s) - T_SWITCH )) s after the switch: $(volume)"
-stale_fields | while IFS= read -r l; do say "    $l"; done
-wait_until 240 is_health unhealthy || fail "not unhealthy within 240 s of the switch (health: $(health))"
-say "health: unhealthy $(( $(date -u +%s) - T_SWITCH )) s after the switch; restarts: $(restarts)"
+say "the fake node now reports runtime spec $NEW_SPEC (this build: $BUILD_SPEC; its head: block $HEAD_SWITCH)"
+wait_until $(( 2 * BS + 60 )) flagged_after "$HEAD_SWITCH" "$NEW_SPEC/$BUILD_SPEC" ||
+  fail "no new block file flagged with native_spec_mismatch $NEW_SPEC/$BUILD_SPEC within $(( 2 * BS + 60 )) s: $(volume)"
+FIRST_FLAGGED=$(volume | field latest_block)
+say "a new block file, flagged, $(( $(date -u +%s) - T_SWITCH )) s after the switch: $(volume)"
+meta_fields | while IFS= read -r l; do say "    $l"; done
+wait_until $(( 3 * BS + 60 )) flagged_after "$FIRST_FLAGGED" "$NEW_SPEC/$BUILD_SPEC" || fail "the files stopped after the switch: $(volume)"
+say "the files keep coming on the other spec: $(volume)"
+is_health healthy || fail "not healthy on the other spec (health: $(health))"
 [ "$(restarts)" = 0 ] || fail "the container was restarted"
-[ "$(newest)" = "$FROZEN_NEWEST" ] || fail "a new block file was written while frozen: $(newest)"
-say "no new block file while frozen: the newest is still $FROZEN_NEWEST; the node moved from block $HEAD_SWITCH to $(node_head)"
+say "health: healthy on the other spec; restarts: $(restarts)"
 
 # Back: the node runs this build's spec again.
 rm -f "$SPEC_FILE"
 T_BACK=$(date -u +%s)
-say "the fake node reports its own runtime spec again (497)"
-wait_until $(( 2 * BS + 60 )) resumed || fail "the output did not resume"
-say "output resumed $(( $(date -u +%s) - T_BACK )) s after the switch back: $(volume)"
-wait_until 120 is_health healthy || fail "not healthy again within 120 s (health: $(health))"
-say "health: healthy again $(( $(date -u +%s) - T_BACK )) s after the switch back; restarts: $(restarts)"
+HEAD_BACK=$(node_head)
+say "the fake node reports its own runtime spec again ($BUILD_SPEC)"
+wait_until $(( 2 * BS + 60 )) flagged_after "$HEAD_BACK" none || fail "the flag did not clear: $(volume)"
+say "flag cleared $(( $(date -u +%s) - T_BACK )) s after the switch back: $(volume)"
+is_health healthy || fail "not healthy after the switch back (health: $(health))"
 [ "$(restarts)" = 0 ] || fail "the container was restarted"
+say "health: healthy; restarts: $(restarts)"
 say "meta after the switch back:"
-stale_fields | while IFS= read -r l; do say "    $l"; done
+meta_fields | while IFS= read -r l; do say "    $l"; done
 
 say "the loop's WARN and ERROR lines, and its line on the way back (from the service's output):"
-grep -E '^[0-9TZ:-]+ (WARN|ERROR) |back on runtime spec' "$SERVICE_LOG" | sed 's/^/    /'
+grep -E '^[0-9TZ:-]+ (WARN|ERROR) |again, this build' "$SERVICE_LOG" | sed 's/^/    /'
 RESULT=PASS

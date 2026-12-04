@@ -650,6 +650,7 @@
         "native_meter_total",
         "native_null_reasons",
         "native_seed_sha12",
+        "native_spec_mismatch",
         "native_step_s",
         "stale",
         "stale_fix",
@@ -950,9 +951,41 @@
           ],
           "description": "Seconds the replay step took."
         },
+        "native_spec_mismatch": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "required": [
+            "node_spec",
+            "build_spec",
+            "since_block",
+            "fix"
+          ],
+          "properties": {
+            "node_spec": {
+              "type": "integer",
+              "description": "The runtime spec the node runs at this block."
+            },
+            "build_spec": {
+              "type": "integer",
+              "description": "The runtime spec this build's binary is compiled from; it replayed this block."
+            },
+            "since_block": {
+              "type": "integer",
+              "description": "The first block of the node's spec that this run read."
+            },
+            "fix": {
+              "type": "string",
+              "description": "What to do about it."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Null while the node runs this build's runtime spec. After a runtime upgrade of the chain, the loop keeps writing: this build's runtime replays the newer state, and native_meter shows, block by block, whether its predicted next values still equal the chain's."
+        },
         "stale": {
           "type": "boolean",
-          "description": "True when the loop has stopped writing new blocks, in each case the file being the last good one, marked once (in case (1) with no good file yet, a file with meta only), and the health check failing: (1) the node runs another runtime spec than this build (frozen; it resumes by itself once the node runs this build's spec again); (2) the node refused requests with HTTP 403 or 429 (reading stopped until the process is restarted); (3) the binary does not answer `version` (no block is read until it does). stale_reason and stale_fix say which."
+          "description": "True when the loop has stopped writing new blocks, in each case the file being the last good one, marked once (in case (1) with no good file yet, a file with meta only), and the health check failing: (1) the node refused requests with HTTP 403 or 429 (reading stopped until the process is restarted); (2) the binary does not answer `version` (no block is read until it does). stale_reason and stale_fix say which. A node on another runtime spec than this build does not make the file stale: see native_spec_mismatch."
         },
         "stale_fix": {
           "type": [
@@ -973,7 +1006,7 @@
             "integer",
             "null"
           ],
-          "description": "The first block the file does not show: in case (1) of stale, the first block of the other runtime spec; in cases (2) and (3), the block after the one the file shows."
+          "description": "The first block the file does not show: the block after the one the file shows."
         }
       },
       "additionalProperties": false

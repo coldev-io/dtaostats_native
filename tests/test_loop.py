@@ -241,6 +241,33 @@ class Settings(unittest.TestCase):
             with self.subTest(name=name, value=value), self.assertRaises(config.ConfigError):
                 config.load({name: value})
 
+    def test_the_node_address_forms(self):
+        # host:port with no scheme is http; a ws or wss address is http or https on the same port (a node
+        # answers both on one port); the listen-all hosts 0 and 0.0.0.0 mean this machine's loopback.
+        # The URLs are built from the one default, so this file holds no node address.
+        loopback = urllib.parse.urlsplit(config.DEFAULT_NODE_URL).hostname
+        sep = ":" + "//"
+        want = local_url(9955)
+        for given in ("0:9955", "0.0.0.0:9955", f"{loopback}:9955", f"  {loopback}:9955  ", want,
+                      "ws" + sep + f"{loopback}:9955", "ws" + sep + "0:9955", "WS" + sep + f"{loopback}:9955"):
+            with self.subTest(given=given):
+                self.assertEqual(config.load({"NODE_URL": given}).node_url, want)
+        for given, url in (("wss" + sep + "node.example:443/rpc", "https" + sep + "node.example:443/rpc"),
+                           ("node.example:9944", "http" + sep + "node.example:9944"),
+                           ("http" + sep + "u:p@0:9955", "http" + sep + f"u:p@{loopback}:9955"),
+                           ("https" + sep + "[::1]:9944", "https" + sep + "[::1]:9944")):
+            with self.subTest(given=given):
+                self.assertEqual(config.load({"NODE_URL": given}).node_url, url)
+        self.assertEqual(config.load({"NODE_URL": "0:9944"}).node_url, config.DEFAULT_NODE_URL)
+        for bad, words in (("node.example", "no scheme and no port"), ("0:99999", "not a number"),
+                           ("ws" + sep + "h:x", "not a number"), ("ftp" + sep + "h:1", "is not a node address"),
+                           ("http" + sep + ":9944", "is not a node address"), ("a b:1", "is not a node address")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(config.ConfigError, words):
+                config.load({"NODE_URL": bad})
+        with self.assertRaises(config.ConfigError) as caught:  # the password is never shown
+            config.load({"NODE_URL": "http" + sep + "u:secret@h:x"})
+        self.assertNotIn("secret", str(caught.exception))
+
     def test_an_empty_value_counts_as_unset(self):
         # docker compose passes a name set to nothing in the shell or an .env file (NAME=) as "".
         # The modelling choices too: a blank ALPHA_OUT= takes its default, as a blank setting does.
@@ -1143,9 +1170,26 @@ class CatchUp(unittest.TestCase):
         self.assertEqual(h.bin_calls().count("step"), 2)
 
 
+LRU_KEY = "0x" + seeder.prefix("System", "LastRuntimeUpgrade").hex()
+
+
+def lru_value(spec):
+    """System.LastRuntimeUpgrade after an upgrade to `spec`: SCALE compact(spec) ++ the spec name."""
+    assert 64 <= spec < 1 << 14  # the two-byte compact mode
+    name = b"node-subtensor"
+    return "0x" + (((spec << 2) | 1).to_bytes(2, "little") + bytes([len(name) << 2]) + name).hex()
+
+
 def spec_chain(seed, specs):
-    """Consecutive blocks that hold the seed's storage, with the given runtime spec versions."""
-    return [dict(b, spec_version=s) for b, s in zip(fake_node.chain_from_seed(seed, len(specs)), specs)]
+    """Consecutive blocks that hold the seed's storage, with the given runtime spec versions. A block of
+    another spec than the seed's also holds that spec in System.LastRuntimeUpgrade, as after an upgrade."""
+    blocks = []
+    for b, s in zip(fake_node.chain_from_seed(seed, len(specs)), specs):
+        b = dict(b, spec_version=s)
+        if s != seed["spec_version"]:
+            b["store"] = {**b["store"], LRU_KEY: lru_value(s)}
+        blocks.append(b)
+    return blocks
 
 
 def capture_log():
@@ -1156,94 +1200,89 @@ def capture_log():
     return capture
 
 
-STALE_FIX = "rebuild for the node's release: tools/bump.sh <that release's subtensor commit>"
+SPEC_FIX = "rebuild for the node's release: tools/bump.sh <that release's subtensor commit>"
 
 
 @needs_bin
 class SpecChange(unittest.TestCase):
-    def test_another_spec_freezes_the_output_and_the_same_spec_again_resumes_it(self):
+    """The node moves to another runtime spec than this build's: the loop keeps writing, flags it, and
+    runs the step and the simulation with NATIVE_NODE_SPEC set to the node's spec."""
+
+    def mismatch(self, node, build, since):
+        return {"node_spec": node, "build_spec": build, "since_block": since, "fix": SPEC_FIX}
+
+    def test_the_test_chain_holds_the_new_spec_in_the_upgrade_marker(self):
+        seed = golden_seed("golden2")
+        ours = seed["spec_version"]
+        self.assertEqual(seed["kv"][LRU_KEY], lru_value(ours))  # the encoding above is the chain's
+        chain = spec_chain(seed, [ours, ours + 1])
+        self.assertEqual((chain[0]["store"][LRU_KEY], chain[1]["store"][LRU_KEY]), (lru_value(ours), lru_value(ours + 1)))
+
+    def test_another_spec_keeps_the_files_coming_flagged_and_the_same_spec_again_clears_the_flag(self):
         seed = golden_seed("golden2")
         B, ours = seed["block"], seed["spec_version"]
         other = ours + 1
-        chain = spec_chain(seed, [ours, ours, other, other, ours, ours])
+        chain = spec_chain(seed, [ours, ours, other, other, ours])
         h = Harness(self, chain).start()
-        latest = os.path.join(h.out, "dtaostats.json")
         h.at(0)
         h.at(1)
-        good = h.latest()
-        self.assertEqual(health.check(h.out)[0], 0)
-        self.assertNotIn("native_stale", good["meta"])
-        # the node moves to another spec: no step, no new block file, the latest file rewritten once
-        self.assertIsNone(h.at(2))
-        stale = h.latest()
-        check_file(self, latest)
-        reason = f"the node runs runtime spec {other}; this build is spec {ours}"
-        expect = json.loads(json.dumps(good))
-        expect["meta"].update(stale=True, stale_reason=reason, stale_fix=STALE_FIX, stale_since=B + 2)
-        for k in ("stale_fix", "stale_reason", "stale_since"):
-            expect["meta"]["native_null_reasons"]["meta"].pop(k, None)
-        self.assertEqual(stale, expect)
-        self.assertEqual(h.block_files(), [f"dtaostats-{B}.json", f"dtaostats-{B + 1}.json"])
+        self.assertIsNone(h.latest()["meta"]["native_spec_mismatch"])
+        self.assertEqual(h.latest()["meta"]["native_null_reasons"]["meta"]["native_spec_mismatch"],
+                         "the node runs this build's runtime spec")
         code, line = health.check(h.out)
-        self.assertEqual(code, 1)
-        self.assertIn(f"stale since block {B + 2}", line)
-        self.assertEqual(h.capture.lines("ERROR", "output frozen"), [
-            f"{reason} (block {B + 2}): output frozen, dtaostats.json marked stale; fix: {STALE_FIX}; "
-            "checking again at each new finalized head"])
-        self.assertEqual(h.capture.lines("WARN", "output frozen"), [])
-        with open(latest, "rb") as f:
-            frozen = f.read()
-        # while frozen: the head every poll, and at a new finalized head its runtime version (at that
-        # hash, not the best block's); nothing written, the process stays up
-        head = [("chain_getFinalizedHead", [])]
-        for i, expect in ((2, [head]), (3, [head, [("state_getRuntimeVersion", [chain[3]["hash"]])]]), (3, [head])):
-            n = len(h.node.posts)
-            self.assertIsNone(h.at(i))
-            self.assertEqual(h.node.posts[n:], expect)
-            with open(latest, "rb") as f:
-                self.assertEqual(f.read(), frozen)
-        self.assertEqual(len(h.capture.lines("ERROR", "output frozen")), 1)
-        # the node is back on our spec at its finalized head: output resumes with one line, no gap warning
-        n = len(h.node.posts)
-        path = h.at(4)
-        self.assertEqual(h.node.posts[n + 1], [("state_getRuntimeVersion", [chain[4]["hash"]])])
-        self.assertEqual(len(h.node.posts) - n, 4)  # the head, its runtime version, the info, the storage
-        self.assertEqual(os.path.basename(path), f"dtaostats-{B + 4}.json")
-        resumed = h.capture.lines("INFO", "output resumes")
-        self.assertEqual(len(resumed), 1)
-        self.assertIn(f"runtime spec {ours} at block {B + 4}", resumed[0])
-        self.assertEqual(h.capture.lines("WARN", "gap"), [])
+        self.assertEqual(code, 0)
+        self.assertNotIn("runtime spec", line)
+        # the node moves to another spec: the block is still read, replayed and written, flagged
+        path = h.at(2)
+        self.assertEqual(os.path.basename(path), f"dtaostats-{B + 2}.json")
         meta = h.latest()["meta"]
-        self.assertEqual((meta["stale"], meta["stale_reason"], meta["stale_fix"], meta["stale_since"]),
-                         (False, None, None, None))
-        self.assertEqual(health.check(h.out)[0], 0)
-        self.assertIsNone(h.loop.stale)  # resumed for good: the next block reads as any block does
-        n = len(h.node.posts)
-        h.at(5)
-        self.assertEqual([[m for m, _ in post][:1] for post in h.node.posts[n:]],
-                         [["chain_getFinalizedHead"], ["chain_getHeader"], ["state_queryStorageAt"]])
-        self.assertEqual(len(h.capture.lines("INFO", "output resumes")), 1)
-        self.assertEqual(h.latest()["meta"]["native_meter"]["predicted_at"], B + 4)
-        self.assertEqual(h.block_files(), [f"dtaostats-{b}.json" for b in (B, B + 1, B + 4, B + 5)])
-        self.assertEqual(h.bin_calls().count("step"), 4)
+        self.assertEqual(meta["native_spec_mismatch"], self.mismatch(other, ours, B + 2))
+        self.assertEqual((meta["spec_version"], meta["stale"]), (other, False))
+        self.assertNotIn("native_spec_mismatch", meta["native_null_reasons"]["meta"])
+        self.assertEqual(meta["native_meter"]["predicted_at"], B + 1)  # the live check goes on across it
+        self.assertGreater(len([k for k in h.latest() if k.startswith("sn")]), 0)  # rows, as on any block
+        warns = h.capture.lines("WARN")
+        self.assertEqual(len(warns), 1, warns)
+        self.assertIn(f"the node runs runtime spec {other} from block {B + 2}; this build is spec {ours}. "
+                      "Blocks are still written", warns[0])
+        self.assertIn(f"fix: {SPEC_FIX}", warns[0])
+        self.assertEqual(h.capture.lines("ERROR"), [])
+        self.assertEqual(len(h.capture.lines("INFO", "flags=spec_mismatch")), 1)
+        code, line = health.check(h.out)
+        self.assertEqual(code, 0)
+        self.assertIn(f"the node runs runtime spec {other} since block {B + 2}, this build spec {ours}", line)
+        # the same spec on: no second warning, the flag stays, since the first block
+        h.at(3)
+        self.assertEqual(h.latest()["meta"]["native_spec_mismatch"], self.mismatch(other, ours, B + 2))
+        self.assertEqual(len(h.capture.lines("WARN")), 1)
+        self.assertEqual(len(h.capture.lines("INFO", "flags=spec_mismatch")), 2)
+        # the node runs this build's spec again: one INFO line, the flag cleared
+        h.at(4)
+        self.assertIsNone(h.latest()["meta"]["native_spec_mismatch"])
+        again = h.capture.lines("INFO", "again, this build's")
+        self.assertEqual(again, [f"the node runs runtime spec {ours} again, this build's, at block {B + 4} "
+                                 f"(it ran spec {other} from block {B + 2})"])
+        self.assertEqual(h.block_files(), [f"dtaostats-{B + i}.json" for i in range(5)])
+        self.assertEqual(h.bin_calls().count("step"), 5)
         self.assertEqual(h.bin_calls().count("version"), 1)
+        self.assertIsNone(h.loop.mismatch)
 
-    def test_another_spec_before_any_file_writes_a_stale_file_with_meta_only(self):
+    def test_another_spec_at_the_first_block_writes_a_flagged_file(self):
         seed = golden_seed("golden2")
-        other = seed["spec_version"] + 1
+        B, other = seed["block"], seed["spec_version"] + 1
         h = Harness(self, spec_chain(seed, [other])).start()
-        h.loop.wall = lambda: 1_800_000_000.5  # the file's time comes from the loop's clock
-        self.assertIsNone(h.at(0))
-        doc, _ = check_file(self, os.path.join(h.out, "dtaostats.json"))
-        self.assertEqual(doc["time"], 1_800_000_000.5)
-        self.assertEqual([k for k in doc if k.startswith("sn")], [])
-        self.assertEqual((doc["meta"]["stale"], doc["meta"]["stale_since"]), (True, seed["block"]))
-        self.assertEqual(doc["meta"]["stale_fix"], STALE_FIX)
-        self.assertEqual(h.block_files(), [])
-        self.assertEqual(health.check(h.out)[0], 1)
-        self.assertEqual(h.bin_calls().count("step"), 0)
+        path = h.at(0)
+        self.assertEqual(os.path.basename(path), f"dtaostats-{B}.json")
+        self.assertEqual(h.latest()["meta"]["native_spec_mismatch"], self.mismatch(other, other - 1, B))
+        self.assertEqual(health.check(h.out)[0], 0)
+        self.assertEqual(h.bin_calls().count("step"), 1)
 
-    def test_a_new_runtime_that_lacks_or_changed_a_runtime_api_still_freezes(self):
+    def test_the_step_is_told_the_nodes_spec_only_while_they_differ(self):
+        self.assertEqual(loop.node_spec_env({"A": "1", "NATIVE_NODE_SPEC": "7"}, None), {"A": "1"})
+        self.assertEqual(loop.node_spec_env({"A": "1"}, 499), {"A": "1", "NATIVE_NODE_SPEC": "499"})
+        self.assertEqual(loop.node_spec_env({"NATIVE_NODE_SPEC": "7"}, 499), {"NATIVE_NODE_SPEC": "499"})
+
+    def test_a_new_runtime_that_lacks_or_changed_a_runtime_api_skips_its_blocks_with_a_warning(self):
         seed = golden_seed("golden2")
         B, ours = seed["block"], seed["spec_version"]
         good = fake_node.api_answers()
@@ -1259,24 +1298,25 @@ class SpecChange(unittest.TestCase):
                     b["api"] = api
                 h = Harness(self, chain).start()
                 h.at(0)
+                latest = os.path.join(h.out, "dtaostats.json")
+                with open(latest, "rb") as f:
+                    before = f.read()
                 n = len(h.node.posts)
                 self.assertIsNone(h.at(1))
-                self.assertEqual(len(h.node.posts) - n, 2)  # the head and one info post: no retry
-                self.assertIsNotNone(h.loop.stale)
-                meta = h.latest()["meta"]
-                self.assertEqual((meta["stale"], meta["stale_since"], meta["stale_fix"]), (True, B + 1, STALE_FIX))
-                self.assertEqual(health.check(h.out)[0], 1)
-                errors = h.capture.lines("ERROR")
-                self.assertEqual(len(errors), 1)
-                self.assertIn(f"runtime spec {ours + 1}; this build is spec {ours} (block {B + 1}): output frozen, "
-                              "dtaostats.json marked stale", errors[0])
-                self.assertIn(f"; fix: {STALE_FIX}; ", errors[0])
-                self.assertEqual([x for x in (emission, prune) if x in errors[0]], named)
-                self.assertEqual(h.capture.lines("WARN"), [])
-                n = len(h.node.posts)
-                self.assertIsNone(h.at(2))  # frozen: the head and its runtime version only
-                self.assertEqual([[m for m, _ in p] for p in h.node.posts[n:]],
-                                 [["chain_getFinalizedHead"], ["state_getRuntimeVersion"]])
+                # the head, one info post (no retry: the other spec explains the API errors), the storage
+                self.assertEqual([[m for m, _ in p][0] for p in h.node.posts[n:]],
+                                 ["chain_getFinalizedHead", "chain_getHeader", "state_queryStorageAt"])
+                self.assertEqual(h.loop.mismatch, {"spec": ours + 1, "since": B + 1})
+                warns = h.capture.lines("WARN")
+                self.assertEqual(len(warns), 2, warns)
+                self.assertIn(f"the node runs runtime spec {ours + 1} from block {B + 1}", warns[0])
+                self.assertEqual([x for x in (emission, prune) if x in warns[0]], named)
+                self.assertIn(f"block {B + 1} is skipped: ", warns[1])
+                with open(latest, "rb") as f:
+                    self.assertEqual(f.read(), before)  # kept as it was; the health check sees its age
+                self.assertEqual(h.capture.lines("ERROR"), [])
+                self.assertIsNone(h.at(2))
+                self.assertEqual(len(h.capture.lines("WARN")), 3)  # one more skipped block, no second spec line
 
     def test_a_runtime_api_error_at_this_builds_spec_is_a_node_error_tried_again(self):
         seed = golden_seed("golden2")
@@ -1292,54 +1332,40 @@ class SpecChange(unittest.TestCase):
         self.assertEqual(len(warns), 1)
         self.assertIn(f"the runtime API {seeder.BLOCK_EMISSION_API} at a block of runtime spec {seed['spec_version']}",
                       warns[0])
-        self.assertIsNone(h.loop.stale)
+        self.assertIsNone(h.loop.mismatch)
         self.assertEqual(h.block_files(), [f"dtaostats-{B}.json"])
 
-    def test_a_failed_stale_rewrite_gives_one_warning_and_the_output_stays_frozen(self):
-        seed = golden_seed("golden2")
-        ours = seed["spec_version"]
-        h = Harness(self, spec_chain(seed, [ours, ours + 1])).start()
-        h.at(0)
-        latest = os.path.join(h.out, "dtaostats.json")
-        with open(latest, "rb") as f:
-            before = f.read()
-        with mock.patch.object(document, "replace_file", side_effect=OSError(28, "No space left on device")):
-            self.assertIsNone(h.at(1))
-        self.assertIsNotNone(h.loop.stale)
-        self.assertEqual(len(h.capture.lines("WARN", "could not be marked stale")), 1)
-        errors = h.capture.lines("ERROR", "output frozen")
-        self.assertEqual(len(errors), 1)
-        self.assertNotIn("marked stale", errors[0])
-        self.assertIn("dtaostats.json not rewritten", errors[0])
-        with open(latest, "rb") as f:
-            self.assertEqual(f.read(), before)
-
-    def test_a_restart_while_frozen_logs_the_freeze_line_again_and_keeps_the_file(self):
+    def test_a_restart_during_another_spec_warns_once_more_and_keeps_writing(self):
         seed = golden_seed("golden2")
         B, ours = seed["block"], seed["spec_version"]
         other = ours + 1
         chain = spec_chain(seed, [ours, other, other])
         h = Harness(self, chain).start()
         h.at(0)
-        self.assertIsNone(h.at(1))  # frozen at B + 1
-        latest = os.path.join(h.out, "dtaostats.json")
-        with open(latest, "rb") as f:
-            frozen = f.read()
+        h.at(1)
         h2 = Harness(self, chain, out=h.out).start()  # a new process on the same output folder
-        self.assertIsNone(h2.at(2))  # the node still runs the other spec
-        reason = f"the node runs runtime spec {other}; this build is spec {ours}"
-        self.assertEqual(h2.capture.lines("ERROR"), [
-            f"{reason} (block {B + 2}): output frozen, dtaostats.json already marked stale since block {B + 1}; "
-            f"fix: {STALE_FIX}; checking again at each new finalized head"])
-        self.assertEqual(h2.capture.lines("WARN"), [])
-        with open(latest, "rb") as f:
-            self.assertEqual(f.read(), frozen)  # not rewritten: still stale since B + 1
-        self.assertEqual(h2.loop.stale, {"reason": reason, "since": B + 1})
-        self.assertEqual(health.check(h2.out)[0], 1)
-        self.assertIsNone(h2.at(2))  # the same head again: no second line
-        self.assertEqual(len(h2.capture.lines("ERROR")), 1)
+        path = h2.at(2)
+        self.assertEqual(os.path.basename(path), f"dtaostats-{B + 2}.json")
+        self.assertEqual(len(h2.capture.lines("WARN")), 1)
+        self.assertEqual(h2.latest()["meta"]["native_spec_mismatch"], self.mismatch(other, ours, B + 2))
+        self.assertEqual(health.check(h2.out)[0], 0)
 
-    def test_a_catch_up_stops_at_a_new_spec_that_lacks_the_runtime_apis(self):
+    def test_a_catch_up_goes_on_through_a_spec_change(self):
+        seed = golden_seed("golden2")
+        B, ours = seed["block"], seed["spec_version"]
+        chain = spec_chain(seed, [ours, ours, ours + 1, ours + 1, ours + 1])
+        h = Harness(self, chain).start()
+        h.at(0)
+        h.node.head = 4
+        path, _ = h.loop.iterate()
+        self.assertEqual(os.path.basename(path), f"dtaostats-{B + 4}.json")
+        self.assertEqual(h.block_files(), [f"dtaostats-{B + i}.json" for i in range(5)])
+        self.assertEqual(len(h.capture.lines("WARN")), 1)
+        for i, want in ((1, None), (2, self.mismatch(ours + 1, ours, B + 2)), (4, self.mismatch(ours + 1, ours, B + 2))):
+            with open(os.path.join(h.out, "blocks", f"dtaostats-{B + i}.json")) as f:
+                self.assertEqual(json.load(f)["meta"]["native_spec_mismatch"], want, i)
+
+    def test_a_catch_up_goes_on_past_new_spec_blocks_that_lack_the_runtime_apis(self):
         seed = golden_seed("golden2")
         B, ours = seed["block"], seed["spec_version"]
         chain = spec_chain(seed, [ours, ours, ours + 1, ours + 1, ours + 1])
@@ -1347,46 +1373,15 @@ class SpecChange(unittest.TestCase):
             b["api"] = {}  # the new runtime answers neither runtime API
         h = Harness(self, chain).start()
         h.at(0)
-        n = len(h.node.posts)
-        h.node.head = 4
-        path, _ = h.loop.iterate()
-        self.assertEqual(os.path.basename(path), f"dtaostats-{B + 1}.json")
-        posts = h.node.posts[n:]
-        # as with the APIs: B+2's info, at the new spec, freezes the output at once (no retry of the post)
-        self.assertEqual([[m for m, _ in p][0] for p in posts],
-                         ["chain_getFinalizedHead", "chain_getHeader", "chain_getHeader", "state_queryStorageAt",
-                          "chain_getHeader"])
-        errors = h.capture.lines("ERROR", "output frozen")
-        self.assertEqual(len(errors), 1)
-        self.assertIn(f"this build is spec {ours} (block {B + 2})", errors[0])
-        for api in (seeder.BLOCK_EMISSION_API, seeder.SUBNET_TO_PRUNE_API):
-            self.assertIn(api, errors[0])
-        self.assertEqual(h.capture.lines("WARN"), [])
-        self.assertEqual((h.latest()["meta"]["stale"], h.latest()["meta"]["stale_since"]), (True, B + 2))
-
-    def test_a_catch_up_stops_at_a_spec_change_with_no_further_post(self):
-        seed = golden_seed("golden2")
-        B, ours = seed["block"], seed["spec_version"]
-        chain = spec_chain(seed, [ours, ours, ours + 1, ours + 1, ours + 1])
-        h = Harness(self, chain).start()
-        h.at(0)
-        n = len(h.node.posts)
         h.node.head = 4
         path, _ = h.loop.iterate()
         self.assertEqual(os.path.basename(path), f"dtaostats-{B + 1}.json")  # the last file written
-        posts = h.node.posts[n:]
-        # the head; its info; the info and storage of B+1; the info of B+2, at the new spec: frozen there,
-        # and nothing more (not B+3, nor the head's storage)
-        self.assertEqual([[m for m, _ in p][0] for p in posts],
-                         ["chain_getFinalizedHead", "chain_getHeader", "chain_getHeader", "state_queryStorageAt",
-                          "chain_getHeader"])
-        self.assertEqual(asked(posts, "chain_getHeader"), [chain[4]["hash"], chain[1]["hash"], chain[2]["hash"]])
         self.assertEqual(h.block_files(), [f"dtaostats-{B}.json", f"dtaostats-{B + 1}.json"])
-        self.assertEqual((h.latest()["meta"]["stale"], h.latest()["meta"]["stale_since"]), (True, B + 2))
-        self.assertEqual(len(h.capture.lines("ERROR", "output frozen")), 1)
-        n = len(h.node.posts)
-        self.assertIsNone(h.at(4))  # the same head: one post
-        self.assertEqual(len(h.node.posts) - n, 1)
+        warns = h.capture.lines("WARN")
+        self.assertEqual(len(warns), 4, warns)  # the spec line, then blocks B+2, B+3 and the head skipped
+        for api in (seeder.BLOCK_EMISSION_API, seeder.SUBNET_TO_PRUNE_API):
+            self.assertIn(api, warns[0])
+        self.assertEqual(h.capture.lines("ERROR"), [])
 
 
 class Health(unittest.TestCase):

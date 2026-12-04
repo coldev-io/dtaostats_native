@@ -15,6 +15,13 @@ fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/golden2").join(name)
 }
 
+/// The golden-2 fixture's runtime spec, accepted by the binary through NATIVE_NODE_SPEC, so a
+/// build of a newer runtime (whose own spec the fixture is not) runs these tests on it too.
+fn fixture_spec() -> String {
+    let seed: serde_json::Value = serde_json::from_slice(&fs::read(fixture("seed-9631888.json")).unwrap()).unwrap();
+    seed["spec_version"].as_u64().expect("the fixture's spec_version").to_string()
+}
+
 fn run(d: &Path, scenario: &str) -> serde_json::Value {
     let out = d.join(scenario);
     fs::create_dir_all(&out).unwrap();
@@ -24,6 +31,7 @@ fn run(d: &Path, scenario: &str) -> serde_json::Value {
         .arg(fixture("decls.txt"))
         .arg(&out)
         .args(["--label", scenario, "--blocks", "8", "--horizons", "8", "--scenario", scenario])
+        .env("NATIVE_NODE_SPEC", fixture_spec())
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(0), "{scenario} stderr: {}", String::from_utf8_lossy(&o.stderr));

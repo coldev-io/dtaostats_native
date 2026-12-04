@@ -4,7 +4,8 @@
     modelling choices (CHOICES), to the loop, in config.py's order, and nothing else;
   - every name there is a bare name (passed only when the shell sets it, so config.py's default
     applies otherwise) except OUT_DIR and BIN, which are ${NAME:-<the Dockerfile's ENV value>}: the
-    image's own path when the shell leaves them unset or empty;
+    image's own path when the shell leaves them unset or empty; and NODE_URL, the one line a reader
+    changes for the node's port, ${NODE_URL:-host:port}, which config.py reads as its own default;
   - the file has only the top-level keys and the one service's keys this test knows, so env_file:,
     extends:, a merge key or any other key that could pass more variables is refused; and no other
     compose file sits next to it for docker compose to read instead or merge in;
@@ -40,11 +41,13 @@ COMPOSE = os.path.join(REPO, "docker-compose.yml")
 DOCKERFILE = os.path.join(REPO, "Dockerfile")
 SERVICE = "native"
 IMAGE_PATHS = ("OUT_DIR", "BIN")  # the settings whose default comes from the image, not config.py
+NODE = "NODE_URL"  # written out with config.py's default, so the port is in one place a reader sees
 TOP_KEYS = ("name", "services", "volumes")
 # The service's keys. Any other key is refused: env_file:, extends: or a merge key (<<:) would let
 # docker pass variables, or another service's settings, that the environment block does not list.
+# No cpus: key: docker refuses to start a container that asks for more CPUs than the host has.
 SERVICE_KEYS = ("build", "network_mode", "environment", "volumes", "read_only", "tmpfs", "cap_drop",
-                "security_opt", "healthcheck", "cpus", "mem_limit", "restart")
+                "security_opt", "healthcheck", "mem_limit", "restart")
 # Files docker compose would read instead of docker-compose.yml (compose.yaml first) or merge into it.
 OTHER_COMPOSE_FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "compose.override.yaml",
                        "compose.override.yml", "docker-compose.override.yaml", "docker-compose.override.yml")
@@ -195,9 +198,17 @@ class ComposeEnvironment(unittest.TestCase):
         self.assertEqual(len(config.CHOICES), 8)
         self.assertEqual(list(self.env), list(config.DEFAULTS) + list(config.CHOICES))
 
-    def test_every_setting_but_the_image_paths_is_a_bare_name(self):
+    def test_the_node_line_is_config_py_default_as_host_port(self):
+        value = self.env[NODE]
+        m = re.fullmatch(r"\$\{%s:-([^}\s]+)\}" % NODE, value or "")
+        self.assertTrue(m, f"{NODE}: {value!r} is not ${{{NODE}:-host:port}}")
+        self.assertNotIn(":" + "//", m.group(1), "host:port only: the one node URL is in config.py")
+        self.assertEqual(config.node_url(m.group(1)), config.DEFAULT_NODE_URL)
+        self.assertEqual(list(self.env)[0], NODE)
+
+    def test_every_setting_but_the_image_paths_and_the_node_is_a_bare_name(self):
         for name, value in self.env.items():
-            if name not in IMAGE_PATHS:
+            if name not in IMAGE_PATHS and name != NODE:
                 with self.subTest(name=name):
                     self.assertIsNone(value, f"{name} has a value in docker-compose.yml; config.py holds the defaults")
 
