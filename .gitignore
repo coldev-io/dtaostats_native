@@ -1,0 +1,7 @@
+.subtensor/
+target/
+bin/
+data/*
+!data/.gitkeep
+cache/
+*.snap

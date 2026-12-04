@@ -1,0 +1,39 @@
+[package]
+name = "dtaostats-native"
+version = "0.1.0"
+description = "dtaostats.json computed by the subtensor runtime itself"
+edition.workspace = true
+license = "MIT-0"
+publish = false
+
+[dependencies]
+node-subtensor-runtime = { workspace = true, features = ["std"] }
+pallet-subtensor = { workspace = true, features = ["std"] }
+pallet-subtensor-swap = { workspace = true, features = ["std"] }
+subtensor-runtime-common = { workspace = true, features = ["std"] }
+subtensor-swap-interface = { workspace = true, features = ["std"] }
+substrate-fixed = { workspace = true, features = ["std"] }
+frame-support = { workspace = true, features = ["std"] }
+frame-system = { workspace = true, features = ["std"] }
+sp-core = { workspace = true, features = ["std"] }
+sp-io = { workspace = true, features = ["std"] }
+sp-runtime = { workspace = true, features = ["std"] }
+codec = { workspace = true, features = ["std"] }
+sp-externalities = { workspace = true, features = ["std"] }
+sp-state-machine = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+jsonrpsee = { workspace = true, features = ["http-client"] }
+substrate-rpc-client = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+frame-remote-externalities = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+clap = { workspace = true, features = ["derive", "env"] }
+log = { workspace = true, features = ["std"] }
+env_logger = "0.11"
+ahash = { workspace = true, features = ["std"] }
+safe-bigmath = { workspace = true, features = ["std"] }
+blake2b_simd = "1"
+
+[features]
+# Set by scripts/build.sh when vendor/safe-bigmath is patched in.
+fast-math = []

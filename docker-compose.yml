@@ -1,0 +1,23 @@
+# docker compose up -d --build
+# Writes ./data/dtaostats.json and ./data/dtaostats.csv every finalized block.
+services:
+  dtaostats-native:
+    build:
+      context: .
+      args:
+        SUBTENSOR_TAG: ${SUBTENSOR_TAG:-v497}
+    image: dtaostats-native:${SUBTENSOR_TAG:-v497}
+    # Run as you, so ./data and ./cache stay yours.
+    user: "${DTAOSTATS_UID:-1000}:${DTAOSTATS_GID:-1000}"
+    environment:
+      # Your subtensor node (lite or archive). host.docker.internal is this machine.
+      DTAOSTATS_NODE: ${DTAOSTATS_NODE:-ws://host.docker.internal:9944}
+      DTAOSTATS_HORIZONS: ${DTAOSTATS_HORIZONS:-1,7,28}
+      DTAOSTATS_FORECAST_EVERY: ${DTAOSTATS_FORECAST_EVERY:-30}
+      RUST_LOG: ${RUST_LOG:-info}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ${DTAOSTATS_OUT:-./data}:/data
+      - ./cache:/cache
+    restart: unless-stopped
