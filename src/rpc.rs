@@ -147,6 +147,9 @@ impl Rpc {
                 Ok(resp) => bail!("{}: HTTP {}", self.url, resp.status()),
                 Err(err) => {
                     log::warn!("rpc attempt {attempt}/{ATTEMPTS}: {err}, retrying in {delay:?}");
+                    if attempt == 1 && self.stats.requests == 0 {
+                        log::warn!("{}", crate::node_hint(&self.url));
+                    }
                     delay
                 }
             };

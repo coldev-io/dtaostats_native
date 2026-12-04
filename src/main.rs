@@ -216,12 +216,21 @@ fn write_report(args: &Args, horizons: &[(String, u64)], now: &Current, shared: 
 /// With `--exact`, scenario workers also run the runtime's own block_step
 /// through every horizon and the report is rewritten when one lands.
 /// Without `--loop`, one report (and, with `--exact`, until those are done).
+/// What to do when the node cannot be used: the node is all the tool talks to.
+fn node_hint(url: &str) -> String {
+    format!(
+        "cannot use the node at {url}: point DTAOSTATS_NODE (or --node) at your subtensor node, for \
+         example ws://host.docker.internal:9944 for a node on this host; the node is the only thing \
+         contacted at runtime"
+    )
+}
+
 fn run(rpc: &mut Rpc, args: &Args, plan: &mut Plan) -> Result<()> {
     let horizons = project::horizons(&args.horizons);
     anyhow::ensure!(!horizons.is_empty(), "--horizons needs at least one horizon of a day or more");
     let shared = Arc::new(Shared::new(projection_plan_path(args))?);
     let exact = args.exact.then_some(&*shared);
-    let mut now = current(rpc, args, plan, &horizons, args.block)?;
+    let mut now = current(rpc, args, plan, &horizons, args.block).with_context(|| node_hint(rpc.url()))?;
     let first_block = now.snap.block;
     write_report(args, &horizons, &now, exact)?;
     log::info!("wrote {}", args.out.join("dtaostats.json").display());
@@ -293,7 +302,7 @@ fn run(rpc: &mut Rpc, args: &Args, plan: &mut Plan) -> Result<()> {
 /// match the chain's runtime.
 fn verify(rpc: &mut Rpc, args: &Args, plan: &mut Plan, count: u64) -> Result<bool> {
     const ITEMS: [&str; 5] = ["TAO injected", "alpha injected", "chain buy TAO", "alpha emitted", "moving price"];
-    let finalized = rpc.finalized_head()?;
+    let finalized = rpc.finalized_head().with_context(|| node_hint(rpc.url()))?;
     let head = rpc.block_number(&finalized)?;
     let start = args.block.unwrap_or(head - count);
     let mut all_ok = true;

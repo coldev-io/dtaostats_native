@@ -41,9 +41,16 @@ How it works, and why: [docs/design.md](docs/design.md).
 ## Quick start
 
 ```sh
-docker compose up -d --build      # first build: 30-60 min (see Building)
+DTAOSTATS_NODE=ws://your-node:9944 docker compose up -d --build   # first build: 30-60 min (see Building)
 docker compose logs -f
 ```
+
+The node is the only thing the container contacts at runtime; it needs no
+other network access (building the image needs the public `rust` and
+`debian` base images, the subtensor source from GitHub and crates from
+crates.io). For a node on the same host use
+`DTAOSTATS_NODE=ws://host.docker.internal:9944`; without `DTAOSTATS_NODE`
+the public endpoint `wss://entrypoint-finney.opentensor.ai:443` is used.
 
 `./data/dtaostats.json` is rewritten (atomically) for every new finalized
 block. The container runs as uid 1000; if `./data` belongs to another user,
@@ -55,8 +62,8 @@ To serve it with the frontend, point it at the frontend's data directory:
 DTAOSTATS_DATA_DIR=../dtaostats_frontend/data docker compose up -d
 ```
 
-Use a node of your own (`DTAOSTATS_NODE=ws://host.docker.internal:9944` for a
-node on the same host). The public endpoint works, but rate-limits, and for
+A node of your own is best (an archive node for `--exact` and `--block`).
+The public endpoint works, but rate-limits, and for
 `--exact` it keeps a block's state for less than an hour, less than a
 simulated day can take (the tool then starts over from a newer block).
 
