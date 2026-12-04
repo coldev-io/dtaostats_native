@@ -707,7 +707,7 @@
             "integer",
             "null"
           ],
-          "description": "Blocks per simulation step; null here."
+          "description": "Blocks per forecast step: the carried forecast's step_k (1 = the exact engine). Null when no forecast result is carried, or when the carried result is not the forecast's (SIM_CMD set to another command)."
         },
         "sell_scenario": {
           "type": "object",

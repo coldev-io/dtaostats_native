@@ -197,7 +197,10 @@ def node_url(raw):
         # host:port with no scheme: http. urlsplit would take "node:9944" as scheme "node".
         netloc, slash, path = text.partition("/")
         text = urllib.parse.urlunsplit(("http", netloc, slash + path, "", ""))
-    parts = urllib.parse.urlsplit(text)
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError as e:  # not shown: a URL that does not parse cannot be redacted
+        raise ConfigError(f"NODE_URL does not parse as a URL ({e}): {forms}") from None
     scheme = parts.scheme.lower()
     scheme = WS_SCHEMES.get(scheme, scheme)
     try:

@@ -16,7 +16,7 @@
 //!    the chain's own inject_and_maybe_swap with a credit minted for exactly that TAO, then the
 //!    alpha-out split of emit_to_subnets (run_coinbase.rs:289-410) into burn, recycle, owner,
 //!    validator, miner, root and gamma, as the chain writes it each block.
-//! 3. The epoch, one per step per subnet (rule M): a subnet whose epoch blocks fall in (t, t+n]
+//! 3. The epoch, one per step per subnet: a subnet whose epoch blocks fall in (t, t+n]
 //!    is drained once, at the LAST of them (e), on all that is pending up to e: the blocks up to e
 //!    accrue first, the drain runs at e, then the rest of the step accrues. The drain is the exact
 //!    engine's drain with its corrections: the validator pending is drained into nobody (it stays
@@ -167,7 +167,7 @@ impl FastRun<'_> {
         }
     }
 
-    /// The drain of subnet d at its epoch block e (rule M): the exact engine's drain with its
+    /// The drain of subnet d at its epoch block e: the exact engine's drain with its
     /// corrections, on everything pending up to e.
     fn drain(&mut self, d: NetUid, e: u64) {
         use pallet_subtensor::{
@@ -393,7 +393,7 @@ impl FastRun<'_> {
         let subnets = self.non_root.clone();
         for d in subnets {
             let du = u16::from(d);
-            // The epoch blocks of d in (t, t+n]: rule M drains once, at the last of them.
+            // The epoch blocks of d in (t, t+n]: drained once, at the last of them.
             let mut e_last = None;
             if let Some(&first) = self.next_epoch.get(&du) {
                 if first <= end {

@@ -602,12 +602,23 @@ class Loop:
         return path
 
     def _check_saved_sim(self, H):
-        """At the first block: carry a saved simulation result only if it is within SAVED_SIM_MAX_AGE."""
+        """At the first block: carry a saved simulation result only if it was made the way this run
+        makes one (the forecast at the same FORECAST_STEP, or a SIM_CMD run when SIM_CMD is not the
+        forecast), so a verify run (FORECAST_STEP=1) never publishes a saved fast result, and only if
+        it is within SAVED_SIM_MAX_AGE."""
         if self.saved_sim_checked:
             return
         self.saved_sim_checked = True
         sim = self.sims.current
         if sim is None:
+            return
+        fc = sim.get("forecast")
+        made = f"FORECAST_STEP={fc['step_k']}" if fc is not None else "a SIM_CMD that is not the forecast"
+        runs = f"FORECAST_STEP={self.cfg.forecast_step}" if self.cfg.forecast else "a SIM_CMD that is not the forecast"
+        if made != runs:
+            log.info("the saved simulation from block %d was made with %s and this run uses %s: not carried",
+                     sim["sim_block"], made, runs)
+            self.sims.current = None
             return
         age = H - sim["sim_block"]
         if 0 <= age <= SAVED_SIM_MAX_AGE:

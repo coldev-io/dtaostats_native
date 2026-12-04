@@ -56,7 +56,7 @@ ALPHA_HELD_SOURCE = {
 SELL_SCENARIO = {"yield_4wpct": "root_miner", "new_default": "none"}
 NOT_REACHED = "not reached yet"
 # The forecast (SIM_CMD empty, forecast.py): the simulate scenario -> the forecast name, in the forecast's
-# order, and the yield after the price change that each one's last horizon gains (FF-SPEC section 7).
+# order, and the yield after the price change that each one's last horizon gains (the shared format).
 FORECAST_NAMES = {"root": "miners_hold", "root-miner": "miners_sell"}
 FORECAST_ORDER = ("miners_hold", "miners_sell")
 FORECAST_YIELD = {"miners_hold": "net_yield_pct", "miners_sell": "est_yield_pct"}
@@ -90,7 +90,7 @@ NO_SIM = "no simulation result is carried (meta.model_pending lists sim)"
 NO_REPLAY = "no replay ran for this file"
 META_NULL_REASONS = {
     "time": "Timestamp.Now is absent at H",
-    "step": "the native simulation has no step setting",
+    "step": "no forecast result is carried (meta.forecast is null)",
     "labels": "the group labels do not fit: next here is the state of H+1 after any epoch drain",
     "rejected_lots": "the native simulation reports no rejected claim slices",
     "selfcheck": "no runtime self-check; the live next-block meter (native_meter) checks the replay instead",
@@ -402,7 +402,7 @@ def meter(predicted, predicted_top, predicted_at, chain_seed):
 # ---- the simulation groups ------------------------------------------------------------------------
 
 def forecast_yield(cell, key, observed_4w):
-    """The cell with its 4-week yield after the price change (FF-SPEC section 7): key = net_yield_pct
+    """The cell with its 4-week yield after the price change (the shared format): key = net_yield_pct
     (miners_hold) or est_yield_pct (miners_sell) = (100 + the row's observed 4-week yield) x p_H / p_0
     - 100, with p_H / p_0 = 1 - price_drop_pct / 100. Null, with a reason, when either input is."""
     out = dict(cell)
@@ -471,7 +471,7 @@ def sim_groups(sim, netuids, horizons, block, observed_4w=None):
 
 
 def forecast_meta(sim, horizons):
-    """meta.forecast (FF-SPEC section 7) of a carried forecast result, else None: run_id =
+    """meta.forecast (the shared format) of a carried forecast result, else None: run_id =
     "<base block>-<step>-<the first 12 hex of sha256 of the scenario names joined by commas>"."""
     fc = (sim or {}).get("forecast")
     if not fc:
@@ -489,7 +489,7 @@ def scenario_set_hash12(names):
 # ---- the CSV beside the JSON -----------------------------------------------------------------------
 
 def sim_columns(horizons):
-    """The shared sim columns (FF-SPEC section 7), by their JSON path: scenario (miners_hold, miners_sell)
+    """The shared sim columns (the shared format), by their JSON path: scenario (miners_hold, miners_sell)
     x horizon ascending x (price_drop_pct, alpha_yield_pct), then the last horizon's net_yield_pct and
     est_yield_pct. 14 for three horizons."""
     cols = [f"sim.{name}.{h}.{col}" for name in FORECAST_ORDER for h in horizons
@@ -597,7 +597,7 @@ def build_meta(*, info, counters, wall_seconds, version, horizons, sim, carried,
         **counters.as_meta(),
         "wall_seconds": round(wall_seconds, 6),
         "sim_s": float(sim["sim_s"]) if carried else 0.0,
-        "step": None,
+        "step": (sim.get("forecast") or {}).get("step_k") if carried else None,
         "sell_scenario": dict(SELL_SCENARIO),
         "oracle": "maintained" if carried else None,
         "version": version,

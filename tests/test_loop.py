@@ -242,9 +242,12 @@ class Settings(unittest.TestCase):
                             ("RETENTION_BLOCKS", "0"), ("REQUEST_SPACING", "-1"), ("POLL_SECONDS", "0"),
                             ("NODE_URL", "no scheme"), ("LOG_LEVEL", "loud"), ("MAX_CALLS", "-2"),
                             ("CATCHUP_MAX_BLOCKS", "-1"), ("CATCHUP_MAX_BLOCKS", "x"), ("SIM_MAX_SECONDS", "0"),
-                            ("FORECAST_STEP", "0"), ("FORECAST_STEP", "x")):
+                            ("FORECAST_STEP", "0"), ("FORECAST_STEP", "x"), ("NODE_URL", "[::1")):
             with self.subTest(name=name, value=value), self.assertRaises(config.ConfigError):
                 config.load({name: value})
+        with self.assertRaises(config.ConfigError) as refused:  # a URL that does not parse is not echoed
+            config.load({"NODE_URL": "user:secret@[::1"})  # host:port form: http with this netloc
+        self.assertNotIn("secret", str(refused.exception))
 
     def test_the_node_address_forms(self):
         # host:port with no scheme is http; a ws or wss address is http or https on the same port (a node
@@ -2487,6 +2490,38 @@ class Simulation(unittest.TestCase):
                     self.assertEqual(len(h.capture.lines("INFO", "not carried")), 1)
                     self.assertIsNone(doc["meta"]["sim_block"])
 
+    @needs_bin
+    def test_a_saved_forecast_is_carried_only_at_the_same_step_and_a_verify_run_waits_for_its_own(self):
+        B = GOLDEN["golden2"]
+        for step, carried in (("360", True), ("720", False)):
+            with self.subTest(step=step):
+                out = os.path.join(tempfile.mkdtemp(prefix="loop-test-"), "out")
+                self.addCleanup(shutil.rmtree, os.path.dirname(out), True)
+                os.makedirs(os.path.join(out, "sim"))
+                cells = {str(x): {"alpha_yield_pct": 2.0, "price_drop_pct": 0.5} for x in (360, 720)}
+                saved = {"complete": True, "sim_block": B, "sim_s": 1.5, "label": f"b{B}",
+                         "horizons": [360, 720], "horizons_reached": [360, 720],
+                         "forecast": {"step_k": 360, "mode": "fast", "scenarios": ["miners_hold", "miners_sell"]},
+                         "subnets": {"1": {"root": cells, "root-miner": cells}}}  # the simulator's names
+                with open(os.path.join(out, "sim", "latest.json"), "w") as f:
+                    json.dump(saved, f)
+                h = Harness(self, fake_node.chain_from_seed(golden_seed("golden2"), 2), out=out,
+                            env={"SIM_CMD": "", "HORIZONS": "360,720", "FORECAST_STEP": step}).start()
+                h.at(0)
+                doc = h.latest()
+                self.assertEqual(h.capture.lines("WARN", "is not used"), [])  # the saved file itself loads
+                waited = h.capture.lines("INFO", "computing the forecast before the file")
+                self.assertEqual((doc["meta"]["forecast"]["step_k"], doc["meta"]["step"]), (int(step), int(step)))
+                if carried:
+                    self.assertEqual(len(h.capture.lines("INFO", "carrying the saved simulation")), 1)
+                    self.assertEqual(len(waited), 0)
+                    self.assertEqual(doc["sn1"]["sim"]["miners_hold"]["360"]["alpha_yield_pct"], 2.0)
+                else:
+                    self.assertEqual(len(h.capture.lines(
+                        "INFO", "was made with FORECAST_STEP=360 and this run uses FORECAST_STEP=720: not carried")), 1)
+                    self.assertEqual(len(waited), 1)
+                    self.assertNotEqual(doc["sn1"]["sim"]["miners_hold"]["360"]["alpha_yield_pct"], 2.0)
+
     def test_the_gamma_add_on_is_merged_into_the_simulation_copy_only(self):
         seed = golden_seed("golden2")
         arch = read_json(os.path.join(FIX, "gamma", "golden2-gamma-9631888-arch.json"))
@@ -2720,6 +2755,8 @@ class Forecast(unittest.TestCase):
         self.assertEqual(fc["run_id"], f"{B}-360-90bd7616a33e")
         self.assertEqual((fc["base_block"], fc["step_k"], fc["mode"], fc["scenarios"], fc["horizons"]),
                          (B, 360, "fast", ["miners_hold", "miners_sell"], [360, 720]))
+        self.assertEqual(meta["step"], 360)
+        self.assertNotIn("step", meta["native_null_reasons"]["meta"])
         self.assertEqual((meta["sim_block"], meta["sim_age_blocks"]), (B, 0))
         self.assertEqual(len(h.capture.lines("INFO", "computing the forecast before the file")), 1)
         rows = {k: v for k, v in doc.items() if k.startswith("sn")}

@@ -65,16 +65,18 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      # Fails when /data/dtaostats.json is missing, older than 300 s, or marked stale because the node
-      # moved to another runtime version. The start period leaves time for the first block.
+      # Fails when /data/dtaostats.json is missing, older than 300 s, or marked stale (the node refused
+      # with HTTP 403 or 429, or the binary gives no version answer). A runtime version change on the
+      # chain is not stale. The start period leaves time for the first file, which waits for the
+      # first forecast.
       test: ["CMD", "python3", "/app/tools/loop/health.py"]
       interval: 30s
       timeout: 5s
       start_period: 10m
       retries: 3
     mem_limit: 2g
-    # On a runtime version change the loop keeps running and only the health check fails,
-    # so this policy causes no restart loop. A bad setting does: the loop stops at start with one
+    # In a stale case the loop keeps running and only the health check fails, and on a runtime
+    # version change it keeps writing files, so neither causes a restart loop. A bad setting does: the loop stops at start with one
     # "ERROR STOP BAD_SETTING: <the setting> ..." line and exit code 2, and docker starts it again
     # after a wait that doubles from 0.1 s up to one minute, so `docker compose ps` shows it
     # restarting and the same line repeats in the log until the setting is fixed.

@@ -53,7 +53,7 @@
 //!      the root subnet account (transfer_tao_from_subnet), the protocol outflow is recorded
 //!      (record_protocol_outflow), SubnetRootSellTao grows, and the root reserves are credited
 //!      (SubnetTAO, SubnetAlphaOut and TotalStake of root, as credit_root_reserves). The whole
-//!      bucket is sold, with no validator take and no per-hotkey root stake, as our P2's root
+//!      bucket is sold, with no validator take and no per-hotkey root stake, as the Python program's root
 //!      mode does. A terminal-liquidity failure (ReservesTooLow) writes the lot off with
 //!      burn_subnet_alpha; any other failure rolls the sale back and carries the lot to the
 //!      subnet's next drain.
