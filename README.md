@@ -12,10 +12,13 @@ way `try-runtime` does, and then:
   that state after every block (latency: one block, about 5 s after finalization).
 * **measures** every subnet with the runtime's own storage items, getters and swap code
   (sales and purchases are executed in a storage transaction and rolled back).
-* **forecasts** by letting the runtime produce empty blocks for 28 days ahead: all
+* **forecasts** by letting the runtime produce blocks for 28 days ahead: all
   `on_initialize` / `on_finalize` hooks run (coinbase, emission gate, epochs, basket flush,
-  moving prices, ...), in three scenarios (nobody sells / root dividends are sold / root
-  and miners sell).
+  moving prices, ...), in three scenarios (root dividends are sold: the main columns /
+  nobody sells: `*_no_root_sell` / root and miners sell: `est_yield_*`). By default one
+  simulated block stands for 30 chain blocks (every epoch and every basket flush still
+  runs; DESIGN.md "Time steps", with its measured error); `DTAOSTATS_FORECAST_STEPS=1`
+  produces every block, exactly as the chain would, at about 2-3× the time.
 
 The output follows the shared schema of this project (SCHEMA.md of the Python backend,
 dtaostats_python): the 15 keys of the original dtaostats.io JSON first, then the additions,
@@ -76,8 +79,9 @@ no node disk, and its CPU load stays within the cores it is given (`DTAOSTATS_CP
   1.89), so `static.rust-lang.org` is not needed. To build where even these are closed:
   `cargo fetch --locked` on a machine with access fills `~/.cargo/registry` and
   `~/.cargo/git` (about 1.5 GB, every source the lock file names); `cargo vendor` turns
-  them into a directory that `cargo build --offline` uses. The repository does not carry
-  that tree (it is the whole Substrate source).
+  them into a directory that `cargo build --offline` uses; run `scripts/vendor_patched.sh`
+  there as well and bring `vendor/` along (the patched release and safe-bigmath, from
+  `github.com`). The repository does not carry that tree (it is the whole Substrate source).
 * `docker compose run --rm test` compiles the tests in a container at run time, so it
   needs the build domains too.
 
