@@ -98,35 +98,52 @@ docker compose logs -f dtaostats
 
 ### Resources
 
-Measured on a 32-core box, `serve` with 4 forecast runs in flight (the default on 14+
-cores), DESIGN.md "Resources":
+Measured on a 32-core box, `docker compose up -d` with the defaults (4 forecast runs in
+flight on 14+ cores, 30-block steps), DESIGN.md "Resources":
 
 | | CPU | memory (resident) |
 | --- | --- | --- |
 | following the chain, no forecast | < 1 core (one block import every 12 s, ~0.2 s each) | 2.5-3 GiB |
 | start-up (full state fetch, one time) | 1-2 cores for ~3 min | peak 5.8 GiB |
-| each forecast run (28 days, 3-3.3 h) | 3 cores | +1.2 GiB by its end |
-| default: 4 runs at a time | 12.3 cores while all run (11.7 on average) | 5.6 GiB rising to a 7.5 GiB peak |
+| each forecast run (28 days, 72-74 min) | 3 cores | ~+1.2 GiB by its end |
+| default: 4 runs at a time | 11-12 cores | 7.3-7.5 GiB, 8.6 GiB peak |
 
 The compose file limits the container to `DTAOSTATS_MEM_LIMIT` (default 10g) and, if
 `DTAOSTATS_CPUS` is set, to that many cores; the number of forecast runs then follows
-(`(cores - 2) / 3`, 1 to 4), so `DTAOSTATS_CPUS=8` gives 2 runs, 4-week columns
-refreshed every ~1.5 h instead of hourly, in ~5.5 GiB. Next to an archive node on the
-same machine, budget these on top of the node, or give dtaostats fewer cores.
+(`(cores - 2) / 3`, 1 to 4), so `DTAOSTATS_CPUS=8` gives 2 runs, a complete forecast
+every ~37 minutes instead of ~20, in ~5.5 GiB. Next to an archive node on the same
+machine, budget these on top of the node, or give dtaostats fewer cores.
 
+**Timings** (measured, locked-down run with the host's node, DESIGN.md "Timings"):
+
+| after `docker compose up -d` (image built) | |
+| --- | --- |
+| first `./out/dtaostats.json` / `.csv`: current metrics, forecast columns `null` | 3 min (full state fetch, 3.5 M keys) |
+| 1-day forecast columns | 6 min |
+| 1-week columns | 22 min |
+| all columns (`meta.forecast_complete: true`) | 75 min |
+| current metrics | rewritten after every block (12 s) |
+| complete forecast | replaced every 17-21 min by a newer one (4 runs staggered) |
+
+Why it takes this long: the forecast runs the real runtime, so 28 days are ~200,000
+blocks' worth of its hooks (coinbase, ~2,650 epochs a day, basket flushes, swaps) in
+three scenarios. With the default 30-block steps one simulated block stands for 30
+(every epoch and basket flush still runs), 3× faster than block by block; set
+`DTAOSTATS_FORECAST_STEPS=1` for the exact per-block forecast (1 day ~6 min, all columns
+~3.6 h).
+
+* Until the first run is complete, the document is marked: `meta.forecast_complete` is
+  `false`, `meta.forecast_status` gives each horizon as `done` / `running` (with
+  `eta_seconds`) / `waiting`, and its columns are `null` until `done`. From then on every
+  document holds one complete forecast, all horizons from the run that started at
+  `meta.forecast_block` (`forecast_steps`, `forecast_age_blocks` alongside); it is
+  replaced only by the next complete one, so no column goes back to `null`.
+  `meta.forecast_next` and the log give the run in flight and its ETA
+  (`forecast from #N: 3.00 of 28 days simulated after 9.1 min, done in ~52 min`).
 * The bundled node (official subtensor image, see below) warp-syncs in about 3-5
-  minutes; dtaostats waits for it (with your own node it starts at once), fetches the full state once (3.5 M keys, ~2.5 min), then
-  imports block after block and rewrites `./out/dtaostats.json` and
-  `./out/dtaostats.csv` after each one. Measured: first output 9 minutes after `up`, then
-  one update per block.
-* Forecast columns fill in as the simulation reaches each horizon: 1 day after about
-  8 minutes, 1 week after about 50 minutes, 4 weeks after about 3 hours (DESIGN.md,
-  Timings). Until then they are `null`, and `meta.forecast_from_block` shows the horizon
-  as `null` (pending); afterwards it gives the block each horizon was simulated from.
-  A new forecast run starts every hour (`DTAOSTATS_FORECAST_EVERY`), overlapping the
-  previous ones, so every horizon is refreshed hourly.
-* Restarts: the forecast is saved in the `cache` volume and reloaded if less than a day
-  old; the cached state is caught up by importing the missed blocks if it is less than
+  minutes first; with your own node dtaostats starts at once.
+* Restarts: the last complete forecast is saved in the `cache` volume and shown again
+  at once if it started at most 1800 blocks (6 h) before the loaded state; the cached state is caught up by importing the missed blocks if it is less than
   1500 blocks old (else fetched again), and current metrics are written right after it
   is loaded (measured: 14 s after the restart, with the saved forecast). Node errors are
   retried with backoff and never stop the service or the forecast runs in progress

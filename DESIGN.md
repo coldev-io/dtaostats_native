@@ -482,6 +482,9 @@ Measured on a 32 vCPU AMD EPYC (Milan) machine with 125 GB RAM, finney block ~9.
 | simulated block, flat backend | 52.6 ms (init 51.4, finalize 0.2, commit 1.0) |
 | forecast, 1 day, 3 scenarios in parallel | 464 s (hold 370 s, root sells 422 s, root+miners 464 s) |
 | forecast, 28 days, 3 scenarios in parallel | 3 h 03 min (hold 10,660 s, root sells 10,978 s, root+miners 9,331 s); 1 week after 51 min |
+| same, with the swap power-function cache (patched safe-bigmath) | 1 day 354 s |
+| **default since then: 30-block steps**, 1 day | 173-183 s |
+| 30-block steps, 7 days / 28 days | 1,159-1,203 s / 4,318-4,434 s (in `serve`, with 1-4 runs side by side) |
 
 ### Speed-up of the forecast
 
@@ -517,23 +520,38 @@ hooks or blocks between epochs was not done: every block moves pool prices, movi
 averages and the basket queue, so a skipped block would no longer be the chain's
 result.
 
-So a 28-day run stays a matter of hours, and freshness comes from publishing each
-horizon as soon as it is reached and from overlapping runs (Forecasting, above): with
-the defaults (a run every 60 minutes, at most 4 at a time) every horizon, the 4-week one
-included, is replaced every hour. That needs 12 cores for the forecasts (Resources,
-below).
+Even so the runtime's own per-block work stays: 28 days are ~200,000 blocks' worth of
+hooks, 3 h 37 min per block on this machine. The default 30-block steps (Time steps,
+under Forecasting; accuracy under Accuracy) bring that to 1 h 12-14 min, since epochs and
+basket flushes, ~90 % of the time, still run as often as on the chain.
 
-Update frequency is therefore: current metrics every block (one block of latency); the
-1-day columns ~8 minutes after a run starts, 1-week after ~51 minutes, 4-week after
-~3 hours; a new run every hour, so each horizon is at most about an hour older than
-that.
+Timeline of the locked-down run below (`docker compose up -d`, image built, host node
+on 9944, empty cache, default settings), seconds after `up`:
+
+| what | after `up` |
+| --- | --- |
+| first document (current metrics, forecast columns `null`, `forecast_complete: false`, status with ETA) | 183 s (full state fetch from the local node) |
+| 1-day columns | 362 s (6 min) |
+| 1-week columns | 1,327 s (22 min) |
+| all columns, `forecast_complete: true` | 4,507 s (75 min) |
+| then a new complete forecast every | 17-21 min (4 runs staggered), each 365-375 blocks (~74 min) old when shown |
+
+Current metrics are rewritten after every block throughout (one block of latency).
 
 ### Resources
 
-One set of figures, used by README.md and the compose limits. Measured 2026-12-02 on the
+One set of figures, used by README.md and the compose limits.
+
+**With the default 30-block steps** (2026-12-04, the locked-down run below: `docker
+compose up -d`, 4 runs staggered back to back, `docker stats` every minute over 3 h):
+3.5 GiB and 3 cores with the first run alone; 7.3-7.5 GiB and 11 cores once 4 runs
+overlap; **8.6 GiB peak** (8.5 GiB for the last hour, runs at different stages), 11-12
+cores (per block, below: 7.5 GiB peak). The compose limit of 10 GiB covers it.
+
+**Per block** (the earlier default; `DTAOSTATS_FORECAST_STEPS=1`). Measured 2026-12-02 on the
 32 vCPU box above, `serve --forecast-every 1 --forecast-jobs 4` against a local lite
 node, so that 4 runs of 28 days started within 5 minutes and ran side by side to the
-end (the worst case: with the default hourly starts the runs are at different stages).
+end (the worst case: with the then default hourly starts the runs are at different stages).
 Resident memory and CPU time sampled every minute (`ps`):
 
 | time (runs started 07:27-07:30) | resident memory | CPU, cores |
@@ -560,13 +578,46 @@ Other points:
   the fetch peaks at 5.8 GiB while the fetched pairs become a trie (container memory,
   `docker stats`). It then drops to about 3 GiB.
 * **One 28-day `report`** peaks at 3.0 GB.
-* **Compose limit.** The default `mem_limit: 10g` covers the 4-run peak (7.5 GiB) and the
+* **Compose limit.** The default `mem_limit: 10g` covers the 4-run peak (8.6 GiB) and the
   fetch peak, which never meets runs in flight. State is loaded only when the process
   starts (or resumes after a runtime upgrade); on RPC errors it reconnects and keeps the
   state it has. CPU follows
 the runs: each scenario is one thread, so a run uses 3 cores and following the chain
 less than one; `DTAOSTATS_FORECAST_JOBS=0` sizes the runs to the cores the container
 gets (`available_parallelism`, which honours a `cpus` limit).
+
+### Locked-down run
+
+The owner's test setup, reproduced on the 32 vCPU box (2026-12-04, HEAD code): a
+subtensor v498 lite node on the host's port 9944, `docker compose build --no-cache
+--pull`, then `docker compose up -d` with the defaults, and the compose network locked
+down with iptables before the container started:
+
+```sh
+# DOCKER-USER (traffic the host forwards): only the DNATed connection to host port 9944
+iptables -I DOCKER-USER 1 -s $SUBNET -p tcp --dport 9944 -m conntrack --ctstate DNAT --ctorigdstport 9944 -j ACCEPT
+iptables -I DOCKER-USER 2 -s $SUBNET -j LOG --log-prefix "DTAO-FWD-DROP "
+iptables -I DOCKER-USER 3 -s $SUBNET -j DROP
+# INPUT (traffic to the host itself): only tcp 9944
+iptables -I INPUT 1 -s $SUBNET -p tcp --dport 9944 -j ACCEPT
+iptables -I INPUT 2 -s $SUBNET -j LOG --log-prefix "DTAO-IN-DROP "
+iptables -I INPUT 3 -s $SUBNET -j DROP
+tcpdump -i br-<compose network> -w bridge.pcap
+```
+
+Over 3 h 04 min (20:38-23:42 UTC): 100,977 packets on the compose bridge, every IPv4
+packet to or from port 9944 of the host (0 other; the rest ARP and the kernel's IPv6
+multicast reports when the interface came up), no DNS query (`host.docker.internal`
+comes from `/etc/hosts`), 0 packets logged or dropped by either rule set; 918 finalized
+blocks imported, every state root matching; the container `healthy`. Timeline and
+resources: Timings and Resources, above.
+
+The build, with a DNS capture on the host: 6 min 47 s from scratch (image 181 MB),
+lookups of `registry-1.docker.io`, `deb.debian.org` (CDN `debian.map.fastlydns.net`),
+`index.crates.io`, `static.crates.io` and `github.com` only. (The first attempt also
+asked `static.rust-lang.org`: rustup re-installing the `1.89` channel of
+`rust-toolchain.toml` over the image's 1.89.0. The Dockerfile now sets
+`RUSTUP_TOOLCHAIN=$RUST_VERSION`, the image's own toolchain.)
 
 ## Changes in chain logic
 
@@ -729,14 +780,23 @@ differences in percentage points (`scripts/forecast_diff.py REF CAND --markdown`
 | `price_drop_one_day_no_root_sell` | 132 | 0.0000 | 0.0001 | 0.0015 | sn76 0.888/0.890, sn97 0.131/0.132, sn80 -1.147/-1.146 |
 | `net_yield_per_day_no_root_sell` | 132 | 0.0003 | 0.0013 | 0.0036 | sn57 0.903/0.907, sn131 0.703/0.706, sn133 1.055/1.058 |
 
-7 days, against the previous commit's per-block run (its root sellers count credits
-slightly differently, below; the per-block run of this code for 7 and 28 days and all
-columns follows in the next table):
+28 days (one run of each, all horizons; per block 13,018 s = 3 h 37 min, steps 4,577 s
+= 1 h 16 min, side by side on the same machine). The longer horizons agree more closely
+than the first day: what the steps shift on the root-sold subnets is mostly *when* in
+the first day the dividends are sold, not how much over weeks.
 
 | key | subnets | median | p95 | max | largest (per block / steps) |
 | --- | --- | --- | --- | --- | --- |
-| `yield_per_week` | 132 | 0.0003 | 0.0060 | 0.0553 | sn133 8.742/8.798, sn57 7.072/7.103, sn131 5.573/5.590 |
-| `price_drop_one_week` | 132 | 0.0040 | 0.2834 | 0.5603 | sn113 43.024/43.584, sn26 30.758/31.192, sn132 68.753/69.124 |
+| `yield_per_week` | 132 | 0.0003 | 0.0020 | 0.0367 | sn133 8.761/8.798, sn132 4.387/4.395, sn57 7.098/7.103 |
+| `price_drop_one_week` | 132 | 0.0005 | 0.0741 | 0.2464 | sn132 68.878/69.124, sn133 66.954/67.199, sn35 53.124/52.974 |
+| `yield_per_4week` | 132 | 0.0003 | 0.0054 | 0.4209 | sn133 34.193/34.614, sn132 20.822/20.994, sn129 20.421/20.464 |
+| `price_drop_four_weeks` | 132 | 0.0010 | 0.0518 | 0.4886 | sn116 29.112/29.601, sn113 69.914/70.142, sn132 90.206/90.404 |
+| `net_yield_per_4week` | 132 | 0.0012 | 0.0607 | 0.5249 | sn116 -23.094/-23.619, sn113 -65.060/-65.312, sn132 -88.166/-88.389 |
+| `est_yield_per_4week` (= `yield_4wpct`) | 132 | 0.0008 | 0.0244 | 0.2008 | sn133 -74.536/-74.737, sn116 0.543/0.436, sn84 -90.281/-90.353 |
+| `price_drop_four_weeks_no_root_sell` | 132 | 0.0000 | 0.0006 | 0.0013 | sn116 -2.668/-2.667, sn76 21.012/21.013, sn83 -7.384/-7.385 |
+| `net_yield_per_4week_no_root_sell` | 132 | 0.0003 | 0.0021 | 0.0044 | sn131 14.072/14.077, sn57 16.749/16.753, sn133 16.599/16.602 |
+
+`locked_increase_per_block` (root sells scenario, first day): −0.029326 per block vs −0.029273 (0.2 %).
 
 **Where the steps differ, and why.** The hold scenario (`*_no_root_sell`) and the
 yields agree to hundredths of a point. The differences concentrate on the root-sells
@@ -1006,9 +1066,14 @@ missing storage the flush reads cannot hide again.
 
 ## Known gaps
 
-* One 28-day run takes ~3 hours of the runtime's own per-block work (Timings). Hourly
-  freshness comes from overlapping runs, which costs 12 cores; on a smaller machine set
-  `DTAOSTATS_FORECAST_JOBS` lower and the 4-week columns refresh less often.
+* The forecast is ~200,000 blocks' worth of the runtime's hooks: 75 minutes for a
+  complete forecast with the default 30-block steps (Timings), 3.6 hours per block. A
+  complete forecast every ~20 minutes comes from 4 overlapping runs, which costs 12
+  cores; on a smaller machine set `DTAOSTATS_FORECAST_JOBS` lower and forecasts refresh
+  less often.
+* The 30-block steps move the root-sells columns of the few subnets whose price falls
+  ~20 % a day by up to 3 points on the first day (Accuracy, "Time steps against
+  per-block"); `DTAOSTATS_FORECAST_STEPS=1` is exact, at 2.8× the time.
 * `est_yield_per_4week` differs most from the Python backend (Accuracy): the two model
   miners' sales differently.
 * The takeover-simulation columns `TH` .. `underwater` use the Python backend's
