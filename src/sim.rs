@@ -2,7 +2,7 @@
 //! default; or `root-basket` or `root`, below).
 //!
 //! `simulate <seed.json> <decls.txt> <out_dir> --label L --blocks N [--horizons h1,h2,...]
-//! [--scenario none|root-basket|root] [--oracle maintained|frozen] [--corrections on|off] [--state-dump <file>]
+//! [--scenario none|root-basket|root|root-miner] [--oracle maintained|frozen] [--corrections on|off] [--state-dump <file>]
 //! [--unseeded-log <file>]`
 //!
 //! It runs blocks B+1 .. B+N with the per-block path of `run` in its default store (the flat
@@ -130,13 +130,15 @@ pub struct SimArgs {
 }
 
 /// `--scenario`: none (the default: root dividends held), root-basket (root dividends paid into
-/// the validators' baskets by the runtime, with one assumed split) or root (root dividends sold into
-/// the subnet's pool at each drain, as the root claim sells).
+/// the validators' baskets by the runtime, with one assumed split), root (root dividends sold into
+/// the subnet's pool at each drain, as the root claim sells; the miners keep their alpha) or
+/// root-miner (root sells as in root, and the miners sell their server alpha at each drain).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
     None,
     RootBasket,
     Root,
+    RootMiner,
 }
 
 impl Scenario {
@@ -145,7 +147,13 @@ impl Scenario {
             Scenario::None => "none",
             Scenario::RootBasket => "root-basket",
             Scenario::Root => "root",
+            Scenario::RootMiner => "root-miner",
         }
+    }
+
+    /// Root sells its alpha at each drain: root and root-miner.
+    fn root_sells(self) -> bool {
+        matches!(self, Scenario::Root | Scenario::RootMiner)
     }
 }
 
@@ -193,9 +201,10 @@ pub fn parse_args(a: &[String]) -> Result<SimArgs, String> {
                     "none" => Scenario::None,
                     "root-basket" => Scenario::RootBasket,
                     "root" => Scenario::Root,
+                    "root-miner" => Scenario::RootMiner,
                     other => {
                         return Err(format!(
-                            "scenario {other} is not built in this binary: only none (no discretionary sales, the default), root-basket (root dividends paid into the validators' baskets by the runtime, with one assumed split) and root (root dividends sold into the subnet's pool at each drain) are"
+                            "scenario {other} is not built in this binary: only none (no discretionary sales, the default), root-basket (root dividends paid into the validators' baskets by the runtime, with one assumed split), root (root dividends sold into the subnet's pool at each drain) and root-miner (root sells as in root, and the miners sell their server alpha at each drain) are"
                         ));
                     }
                 }
@@ -503,6 +512,9 @@ fn assumptions(oracle: Oracle, corrections: bool, scenario: Scenario) -> Vec<&'s
                 Scenario::Root => {
                     "root sell: at each drain the whole root bucket (no validator take), with any lot carried from the subnet's earlier drain, is sold into that subnet's pool as the root claim sells basket alpha: the runtime's swap_alpha_for_tao, fee-free, at the swap's minimum price, in chunks of at most 1000 x SubnetAlphaIn; the TAO goes to the root subnet account and root reserves, with no per-hotkey root stake; a ReservesTooLow failure writes the lot off (burned), any other failure carries it to the next drain"
                 }
+                Scenario::RootMiner => {
+                    "root and miner sell: root sells as in the root scenario (the whole root bucket and any carried lot, fee-free, at the swap's minimum price, in chunks of at most 1000 x SubnetAlphaIn, the TAO to the root subnet account; a ReservesTooLow failure writes the lot off, any other failure carries it); then, at the same drain, the miners' server alpha that is held (the server bucket less the withheld share), with any lot carried from the subnet's earlier drain, is sold into that subnet's pool as an unstake sells: the same swap and chunks, fee-free, at the swap's minimum price; the TAO leaves the subnet to a stand-in miner account (32 bytes of 8, no secret) and is recorded as a TAO outflow, as remove_stake records it; any failure carries the lot to the next drain"
+                }
             },
             "after a drain correction the stored root proportion is recomputed from the corrected alpha outstanding",
             "validator alpha credited to nobody by the empty-neuron epoch stays outstanding, as real stake would",
@@ -538,6 +550,10 @@ struct Corr {
     root_sold_rao: u128,
     root_sold_tao_rao: u128,
     root_written_off_rao: u128,
+    miner_sold: u64,
+    miner_carried: u64,
+    miner_sold_rao: u128,
+    miner_sold_tao_rao: u128,
 }
 
 impl Corr {
@@ -899,6 +915,11 @@ struct Run<'a> {
     written_r: BTreeMap<u16, u128>,
     unsold_r: BTreeMap<u16, u128>,
     root_fail: BTreeMap<String, u64>,
+    /// root-miner: the miners' held server alpha sold, and carried unsold to the next drain, per
+    /// subnet; and the carried sales' errors by name.
+    sold_s: BTreeMap<u16, u128>,
+    unsold_s: BTreeMap<u16, u128>,
+    miner_fail: BTreeMap<String, u64>,
     /// The basket counters (escrow alpha of the basket hotkeys, pending deposits, entries): at B
     /// and at the latest mark.
     bk0: Option<(u128, u128, u64)>,
@@ -951,7 +972,7 @@ impl Run<'_> {
         m.insert("corrections_enabled".into(), json!(self.a.corrections));
         m.insert("corrections".into(), self.corr.counts());
         m.insert("correction_amounts_rao".into(), self.corr.amounts());
-        if self.a.scenario == Scenario::Root {
+        if self.a.scenario.root_sells() {
             if let Some(Value::Object(c)) = m.get_mut("corrections") {
                 c.insert("root_sold".into(), json!(self.corr.root_sold));
                 c.insert("root_written_off".into(), json!(self.corr.root_written_off));
@@ -975,6 +996,22 @@ impl Run<'_> {
                     "lots_carried": self.corr.root_carried,
                     "alpha_unsold_now": unsold.to_string(),
                     "carry_errors": self.root_fail,
+                }),
+            );
+        }
+        if self.a.scenario == Scenario::RootMiner {
+            let unsold: u128 = self.unsold_s.values().sum();
+            let per_block = if blocks_run > 0 { self.corr.miner_sold_tao_rao as f64 / 1e9 / f64::from(blocks_run) } else { 0.0 };
+            m.insert(
+                "miner_sell".into(),
+                json!({
+                    "lots_sold": self.corr.miner_sold,
+                    "alpha_sold": self.corr.miner_sold_rao.to_string(),
+                    "tao_received": self.corr.miner_sold_tao_rao.to_string(),
+                    "tao_per_block": per_block,
+                    "lots_carried": self.corr.miner_carried,
+                    "alpha_unsold_now": unsold.to_string(),
+                    "carry_errors": self.miner_fail,
                 }),
             );
         }
@@ -1371,13 +1408,20 @@ impl Run<'_> {
             self.corr.miner_burned_rao += u128::from(x);
         }
         *self.miner_x.entry(d).or_default() += u128::from(x);
-        *self.held_s.entry(d).or_default() += bucket - u128::from(x);
-        self.corr.server_held_rao += bucket - u128::from(x);
+        let kept = bucket - u128::from(x);
+        if self.a.scenario == Scenario::RootMiner {
+            // Sold below, after root's sale.
+            *self.unsold_s.entry(d).or_default() += kept;
+        } else {
+            *self.held_s.entry(d).or_default() += kept;
+            self.corr.server_held_rao += kept;
+        }
         self.corr.split += 1;
         bc[3] += 1;
 
-        // Root sell (--scenario root): the bucket and any carried lot sold as the root claim sells.
-        if self.a.scenario == Scenario::Root {
+        // Root sell (--scenario root and root-miner): the bucket and any carried lot sold as the
+        // root claim sells.
+        if self.a.scenario.root_sells() {
             let lot = self.root_bucket.remove(&d).unwrap_or(0) + self.unsold_r.remove(&d).unwrap_or(0);
             if lot > 0 {
                 let lot64 = u64::try_from(lot).unwrap_or(u64::MAX);
@@ -1410,6 +1454,28 @@ impl Run<'_> {
                 }
             }
             rb_paid = true;
+        }
+
+        // Miner sell (--scenario root-miner): the miners' held server alpha and any carried lot,
+        // sold as an unstake sells, after root's sale.
+        if self.a.scenario == Scenario::RootMiner {
+            let lot = self.unsold_s.remove(&d).unwrap_or(0);
+            if lot > 0 {
+                let lot64 = u64::try_from(lot).unwrap_or(u64::MAX);
+                match miner_sell(dn, lot64) {
+                    Ok(tao) => {
+                        *self.sold_s.entry(d).or_default() += lot;
+                        self.corr.miner_sold += 1;
+                        self.corr.miner_sold_rao += lot;
+                        self.corr.miner_sold_tao_rao += u128::from(tao);
+                    }
+                    Err(e) => {
+                        *self.unsold_s.entry(d).or_default() += lot;
+                        *self.miner_fail.entry(format!("{e:?}")).or_default() += 1;
+                        self.corr.miner_carried += 1;
+                    }
+                }
+            }
         }
 
         // Root held: the bucket is alpha held, unsold; no write (unless root basket paid it above).
@@ -1617,6 +1683,9 @@ pub fn cmd_simulate(argv: &[String]) {
         written_r: BTreeMap::new(),
         unsold_r: BTreeMap::new(),
         root_fail: BTreeMap::new(),
+        sold_s: BTreeMap::new(),
+        unsold_s: BTreeMap::new(),
+        miner_fail: BTreeMap::new(),
         bk0: None,
         bk_now: None,
         miner_x: BTreeMap::new(),
@@ -1670,34 +1739,68 @@ pub fn cmd_simulate(argv: &[String]) {
 fn root_sell(dn: NetUid, alpha: u64) -> Result<u64, sp_runtime::DispatchError> {
     use frame_support::storage::{TransactionOutcome, with_transaction};
     use subtensor_runtime_common::TaoBalance;
-    const MIN_PRICE: u64 = 1_000;
-    const RESERVE_MULTIPLIER: u64 = 1_000;
     with_transaction(|| {
         let r = (|| -> Result<u64, sp_runtime::DispatchError> {
             if alpha == 0 {
                 return Ok(0);
             }
-            let min_price = TaoBalance::from(MIN_PRICE);
-            let total = if pallet_subtensor::SubnetMechanism::<Runtime>::get(dn) != 1 {
-                u64::from(SubtensorModule::swap_alpha_for_tao(dn, AlphaBalance::from(alpha), min_price, true)?.amount_paid_out)
-            } else {
-                let (mut remaining, mut total) = (alpha, 0u64);
-                while remaining > 0 {
-                    let maximum = alpha_u64(pallet_subtensor::SubnetAlphaIn::<Runtime>::get(dn)).saturating_mul(RESERVE_MULTIPLIER);
-                    let chunk = if maximum == 0 { remaining } else { remaining.min(maximum) };
-                    let out = SubtensorModule::swap_alpha_for_tao(dn, AlphaBalance::from(chunk), min_price, true)?;
-                    let consumed = alpha_u64(out.amount_paid_in).saturating_add(alpha_u64(out.fee_paid));
-                    if consumed == 0 {
-                        return Err(pallet_subtensor::Error::<Runtime>::AmountTooLow.into());
-                    }
-                    remaining = remaining.saturating_sub(consumed);
-                    total = total.saturating_add(u64::from(out.amount_paid_out));
-                }
-                total
-            };
+            let total = swap_alpha_chunks(dn, alpha)?;
             let root_account = SubtensorModule::get_subnet_account_id(NetUid::ROOT).ok_or(pallet_subtensor::Error::<Runtime>::RootNetworkDoesNotExist)?;
             SubtensorModule::transfer_tao_from_subnet(dn, &root_account, total.into())?;
             SubtensorModule::record_protocol_outflow(dn, TaoBalance::from(total));
+            Ok(total)
+        })();
+        match r {
+            Ok(t) => TransactionOutcome::Commit(Ok(t)),
+            Err(e) => TransactionOutcome::Rollback(Err(e)),
+        }
+    })
+}
+
+/// The swap of root_sell, shared by miner_sell: swap_alpha_for_tao fee-free at the swap's minimum
+/// price, in chunks of at most the alpha reserve x 1000 on a dynamic subnet. Returns the TAO paid
+/// out. The caller holds the transaction.
+fn swap_alpha_chunks(dn: NetUid, alpha: u64) -> Result<u64, sp_runtime::DispatchError> {
+    use subtensor_runtime_common::TaoBalance;
+    const MIN_PRICE: u64 = 1_000;
+    const RESERVE_MULTIPLIER: u64 = 1_000;
+    let min_price = TaoBalance::from(MIN_PRICE);
+    if pallet_subtensor::SubnetMechanism::<Runtime>::get(dn) != 1 {
+        return Ok(u64::from(SubtensorModule::swap_alpha_for_tao(dn, AlphaBalance::from(alpha), min_price, true)?.amount_paid_out));
+    }
+    let (mut remaining, mut total) = (alpha, 0u64);
+    while remaining > 0 {
+        let maximum = alpha_u64(pallet_subtensor::SubnetAlphaIn::<Runtime>::get(dn)).saturating_mul(RESERVE_MULTIPLIER);
+        let chunk = if maximum == 0 { remaining } else { remaining.min(maximum) };
+        let out = SubtensorModule::swap_alpha_for_tao(dn, AlphaBalance::from(chunk), min_price, true)?;
+        let consumed = alpha_u64(out.amount_paid_in).saturating_add(alpha_u64(out.fee_paid));
+        if consumed == 0 {
+            return Err(pallet_subtensor::Error::<Runtime>::AmountTooLow.into());
+        }
+        remaining = remaining.saturating_sub(consumed);
+        total = total.saturating_add(u64::from(out.amount_paid_out));
+    }
+    Ok(total)
+}
+
+/// The miners' sale of their held server alpha (--scenario root-miner), as remove_stake sells
+/// (stake_utils.rs unstake_from_subnet_with_flush_work), built from the runtime's pub pieces: the
+/// swap of root_sell (fee-free, so there is no block author fee to settle; that settlement is
+/// crate-private), the TAO from the subnet account to a stand-in miner account (32 bytes of 8, no
+/// secret), then record_tao_outflow (subnet_emissions.rs:83), the flow record a remove_stake makes
+/// and the emission shares read. All or nothing: a failure rolls every chunk back. Returns the TAO
+/// received.
+fn miner_sell(dn: NetUid, alpha: u64) -> Result<u64, sp_runtime::DispatchError> {
+    use frame_support::storage::{TransactionOutcome, with_transaction};
+    use subtensor_runtime_common::TaoBalance;
+    with_transaction(|| {
+        let r = (|| -> Result<u64, sp_runtime::DispatchError> {
+            if alpha == 0 {
+                return Ok(0);
+            }
+            let total = swap_alpha_chunks(dn, alpha)?;
+            SubtensorModule::transfer_tao_from_subnet(dn, &sp_runtime::AccountId32::new([8u8; 32]), total.into())?;
+            SubtensorModule::record_tao_outflow(dn, TaoBalance::from(total));
             Ok(total)
         })();
         match r {
@@ -1845,8 +1948,8 @@ impl Run<'_> {
                 if g(&self.acc_r) + open_r != g(&self.inflow_r) {
                     self.chk.error(format!("netuid {n}: root accruals {} + pending at the start {open_r} != bucket inflows {}", g(&self.acc_r), g(&self.inflow_r)));
                 }
-                if g(&self.held_s) + g(&self.miner_x) + g(&self.server_bucket) != g(&self.inflow_s) {
-                    self.chk.error(format!("netuid {n}: server held + withheld + in the bucket != the bucket inflows"));
+                if g(&self.held_s) + g(&self.miner_x) + g(&self.sold_s) + g(&self.unsold_s) + g(&self.server_bucket) != g(&self.inflow_s) {
+                    self.chk.error(format!("netuid {n}: server held + withheld + sold + carried + in the bucket != the bucket inflows"));
                 }
                 if g(&self.held_r) + g(&self.basket_r) + g(&self.sold_r) + g(&self.written_r) + g(&self.unsold_r) + g(&self.root_bucket) != g(&self.inflow_r) {
                     self.chk.error(format!("netuid {n}: root held + paid to baskets + sold + written off + carried + in the bucket != the bucket inflows"));
@@ -1953,12 +2056,15 @@ mod tests {
     #[test]
     fn only_scenario_none_is_built() {
         let base = ["s.json", "d.txt", "o", "--label", "x", "--blocks", "10", "--horizons", "10", "--scenario"];
-        for s in ["root_miner", "root-miner"] {
+        for s in ["root_miner", "miner"] {
             let mut v = base.to_vec();
             v.push(s);
             let e = parse_args(&args(&v)).unwrap_err();
             assert!(e.contains(&format!("scenario {s} is not built")), "{e}");
         }
+        let mut v = base.to_vec();
+        v.push("root-miner");
+        assert_eq!(parse_args(&args(&v)).unwrap().scenario, Scenario::RootMiner);
         let mut v = base.to_vec();
         v.push("none");
         assert_eq!(parse_args(&args(&v)).unwrap().scenario, Scenario::None);
