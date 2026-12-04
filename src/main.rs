@@ -53,7 +53,7 @@ struct Args {
     block: Option<u64>,
     /// Keep running: a report for every new finalized block (checked every
     /// --interval seconds).
-    #[arg(long = "loop", env = "DTAOSTATS_LOOP")]
+    #[arg(long = "loop", env = "DTAOSTATS_LOOP", value_parser = clap::builder::BoolishValueParser::new())]
     run_loop: bool,
     /// Seconds between checks for a new finalized block.
     #[arg(long, env = "DTAOSTATS_INTERVAL", default_value_t = 12)]
@@ -67,7 +67,7 @@ struct Args {
     /// Also run the runtime's own block_step through every horizon in the
     /// background (exact, but minutes per simulated day) and report it under
     /// `exact` next to the fast projections.
-    #[arg(long, env = "DTAOSTATS_EXACT")]
+    #[arg(long, env = "DTAOSTATS_EXACT", value_parser = clap::builder::BoolishValueParser::new())]
     exact: bool,
     /// Share of root dividends sold in the sell-pressure scenario.
     #[arg(long, default_value_t = 1.0)]
