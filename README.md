@@ -129,7 +129,7 @@ those started from (they trail the current block by the time a run takes).
 
 ## Timing
 
-Measured on mainnet (132 subnets) on a busy 16-core machine, public endpoint:
+Measured on mainnet (133 subnets) on a busy 16-core machine, public endpoint:
 
 | | time |
 |---|---|
@@ -169,12 +169,18 @@ chain buys to 1 rao, dereg markers exactly), and so do the fast projections
 (every horizon within 0.001 percentage points; both implement the same
 model, here with the runtime's limits on gamma conversions). How far the
 fast model is from the runtime over a horizon is what `--exact` shows.
-Measured on mainnet, one day, root dividends held (the comparison was made before both scenarios sold them; selling them goes through the same runtime swap in both engines):
+Measured on mainnet, one day, `miners_hold` (root dividends sold every
+block), fast and exact both from block 9,650,431:
 
 | | fast vs exact (`block_step`) |
 |---|---|
-| price drop, both from block 9641359 | within 0.001 percentage points on all 132 subnets |
-| staker yield, exact from 9641638, fast from 9641815 | median 0.01 % apart (relative), 80 % of subnets within 0.33 %, largest 2.8 % |
+| price drop | within 0.004 percentage points on all 133 subnets (drops of up to 18 % on small pools) |
+| staker yield | median 0.01 % apart (relative), 80 % of subnets within 0.26 % |
+
+Over a week and four weeks (runs started hours apart, before root selling
+was added): price drops within 0.24 percentage points, and for pools above
+1000 τ the 90th percentile within 0.63 percentage points; the larger gaps
+were subnets whose owners changed their miner burn on chain in between.
 
 That agreement needs the chain's actors kept going
 ([Not a void](docs/design.md#not-a-void-the-actors-that-keep-acting)):
