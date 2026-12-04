@@ -10,6 +10,7 @@
 # rust-toolchain.toml). CARGO_BUILD_JOBS limits parallel compile jobs on a small machine.
 set -eu
 cd "$(dirname "$0")/.."
+root=$(pwd)
 tag=$(cat SUBTENSOR_TAG)
 ws=${SUBTENSOR_DIR:-.subtensor}
 if [ ! -d "$ws/.git" ]; then
@@ -26,6 +27,6 @@ grep -q '"dtaostats-native"' "$ws/Cargo.toml" || sed -i 's/^members = \[/members
 cd "$ws"
 # only the native runtime is needed, not its WebAssembly build
 SKIP_WASM_BUILD=1 cargo build --release -p dtaostats-native
-mkdir -p ../target/release
-cp target/release/dtaostats-native ../target/release/
+mkdir -p "$root/target/release"
+cp target/release/dtaostats-native "$root/target/release/"
 echo "built target/release/dtaostats-native against subtensor $tag"
