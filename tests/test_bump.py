@@ -158,6 +158,15 @@ EXPECTED = textwrap.dedent(f"""\
     """)
 
 
+
+def default_signals():
+    """preexec_fn of the interrupt tests: SIGINT and SIGQUIT back to their defaults in the bump's
+    shell. A shell starts its background jobs with both ignored, the child inherits that, and a
+    shell cannot trap a signal that was ignored when it started; without this, the interrupt tests
+    fail whenever the test suite itself was started in the background."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+
 class ManifestRewrite(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="test-bump-manifest.")
@@ -574,7 +583,8 @@ class BumpRun(unittest.TestCase):
         the whole process group (as Ctrl-C does) or to the bump's shell alone."""
         mark = os.path.join(self.tmp, "build-started")
         p = subprocess.Popen(self.cmd(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                             env=self.env(FAKE_BUILD_SLEEP=sleep, FAKE_MARK=mark), start_new_session=True)
+                             env=self.env(FAKE_BUILD_SLEEP=sleep, FAKE_MARK=mark), start_new_session=True,
+                             preexec_fn=default_signals)
         try:
             deadline = time.monotonic() + 60
             while not os.path.exists(mark):
@@ -810,7 +820,7 @@ class BumpRun(unittest.TestCase):
                 env = self.env(FAKE_BUILD_FAIL="1")
                 env.update(PATH=slow + os.pathsep + env["PATH"], SLOW_CP_MARK=mark)
                 p = subprocess.Popen(self.cmd(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                     env=env, start_new_session=True)
+                                     env=env, start_new_session=True, preexec_fn=default_signals)
                 try:
                     deadline = time.monotonic() + 60
                     while not os.path.exists(mark):
