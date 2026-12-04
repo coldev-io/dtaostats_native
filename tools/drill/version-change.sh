@@ -3,7 +3,8 @@
 #
 # What it does:
 #   - starts tools/drill/fake_node.py on 127.0.0.1: a chain of blocks built from the golden-2
-#     fixture, with its recorded gamma add-on, one block every DRILL_BLOCK_SECONDS;
+#     fixture, with its recorded gamma add-on, one block every DRILL_BLOCK_SECONDS; the fixture was
+#     recorded at spec 497, so the node is made to report this build's spec from the start;
 #   - starts the compose service against it, with no build and no pull (the image must exist),
 #     attached in the background: its output goes to a file that the drill reads (never docker logs);
 #   - waits for the first dtaostats.json and for the container to be healthy;
@@ -11,14 +12,15 @@
 #     that spec in System.LastRuntimeUpgrade too, as after a real upgrade, and checks that new block
 #     files keep coming, each with meta.native_spec_mismatch naming both specs, that the container
 #     stays healthy, and that it is not restarted;
-#   - makes the fake node report its own spec again and checks that the flag clears, that the
+#   - makes the fake node report this build's spec again and checks that the flag clears, that the
 #     container is still healthy, and still with no restart;
 #   - stops the service, removes its volume and stops the fake node, whatever happened before.
 # It prints one line per event with the UTC time and the seconds since the start.
 # Exit 0 when every check passes, 1 when one fails, 2 when the drill cannot start.
 #
-# The image must exist under the name compose gives it, <project>-native. Build it offline first:
-#   docker build --network none -t coldev-p3-drill-native .
+# The image must exist under the name compose gives it, <project>-native. Build it first (the base
+# images and the crates need the network unless Docker has them cached):
+#   docker build -t coldev-p3-drill-native .
 # Settings (environment):
 #   DRILL_PROJECT        the compose project; must start with coldev- (default coldev-p3-drill)
 #   DRILL_BLOCK_SECONDS  seconds between two blocks of the fake node (default 12, as on the chain)
@@ -40,7 +42,7 @@ say() { printf '%s +%ds %s\n' "$(date -u +%H:%M:%SZ)" "$(( $(date -u +%s) - T0 )
 
 case $P in coldev-*) ;; *) say "REFUSED: DRILL_PROJECT must start with coldev-"; exit 2 ;; esac
 if ! docker image inspect -f '{{.Id}}' "$IMAGE" > /dev/null 2>&1; then
-  say "REFUSED: there is no image $IMAGE; build it first: docker build --network none -t $IMAGE ."
+  say "REFUSED: there is no image $IMAGE; build it first: docker build -t $IMAGE ."
   exit 2
 fi
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/version-change.XXXXXX")
@@ -165,6 +167,10 @@ NEW_SPEC=${NEW_SPEC:-$(( BUILD_SPEC + 1 ))}
 
 # The fake node, on 127.0.0.1 only, on a free port.
 SPEC_FILE=$WORK/spec
+# The spec the node reports, written whole (write, then rename) so that no block reads half a file.
+set_spec() { echo "$1" > "$SPEC_FILE.new" && mv -f "$SPEC_FILE.new" "$SPEC_FILE"; }
+# The golden-2 fixture was recorded at spec 497: until the switch the node reports this build's spec.
+set_spec "$BUILD_SPEC"
 nice -n 15 python3 -I -B "$ROOT/tools/drill/fake_node.py" --seed "$ROOT/tests/fixtures/golden2/seed-9631888.json" \
   --addon "$ROOT/tests/fixtures/gamma/golden2-gamma-9631888-arch.json" --chain 1000 \
   --block-seconds "$BS" --spec-file "$SPEC_FILE" --port 0 > "$WORK/node.log" 2>&1 &
@@ -197,7 +203,7 @@ wait_until $(( 3 * BS + 60 )) files_at_least 2 || fail "no second block file"
 say "blocks flow: $(volume)"
 
 # The switch: the node now runs another runtime spec, its upgrade marker too.
-echo "$NEW_SPEC" > "$SPEC_FILE"
+set_spec "$NEW_SPEC"
 T_SWITCH=$(date -u +%s)
 HEAD_SWITCH=$(node_head)
 say "the fake node now reports runtime spec $NEW_SPEC (this build: $BUILD_SPEC; its head: block $HEAD_SWITCH)"
@@ -213,10 +219,10 @@ is_health healthy || fail "not healthy on the other spec (health: $(health))"
 say "health: healthy on the other spec; restarts: $(restarts)"
 
 # Back: the node runs this build's spec again.
-rm -f "$SPEC_FILE"
+set_spec "$BUILD_SPEC"
 T_BACK=$(date -u +%s)
 HEAD_BACK=$(node_head)
-say "the fake node reports its own runtime spec again ($BUILD_SPEC)"
+say "the fake node reports this build's runtime spec again ($BUILD_SPEC)"
 wait_until $(( 2 * BS + 60 )) flagged_after "$HEAD_BACK" none || fail "the flag did not clear: $(volume)"
 say "flag cleared $(( $(date -u +%s) - T_BACK )) s after the switch back: $(volume)"
 is_health healthy || fail "not healthy after the switch back (health: $(health))"
