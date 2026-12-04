@@ -143,7 +143,7 @@
             "number",
             "null"
           ],
-          "description": "Percent: the 4-week yield with root and miner selling. Always null here: meta.model_pending lists it."
+          "description": "Percent: the 4-week yield after the forecast price change, as the Python program fills it. With ROOT_SELL=all and MINER_SELL=all (the defaults) it is sim.miners_sell.201600.est_yield_pct; with MINER_SELL=none, sim.miners_hold.201600.net_yield_pct. Null when the row has no such value (no forecast carried, the 201600 horizon not configured or not the last one, a null observed 4-week yield) and with ROOT_SELL=none (no scenario without a sale is run); meta.model_pending lists yield_4wpct while some row has it null."
         },
         "burnpct": {
           "type": "number",
@@ -761,7 +761,7 @@
               "sell_scenario"
             ]
           },
-          "description": "What this program does not model yet: the keys that stay null until a simulation gives them (yield_4wpct, root_sell_tao_per_block); sim when the rows carry no sim group; sell_scenario always (meta.sell_scenario is the shared schema's fixed object, not a scenario this program runs)."
+          "description": "What this program does not model yet: root_sell_tao_per_block, which stays null; yield_4wpct while some row has it null (see yield_4wpct); sim when the rows carry no sim group; sell_scenario always (meta.sell_scenario is the shared schema's fixed object, not a scenario this program runs)."
         },
         "rejected_lots": {
           "type": [

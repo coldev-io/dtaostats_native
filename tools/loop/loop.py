@@ -475,7 +475,7 @@ class Loop:
             sim_seed = None  # this block's run has just finished; the next block starts the next one
         observed_4w = {n: parts[n]["observed"].get("yield_per_4week") for n in netuids}
         groups, carried = document.sim_groups(self.sims.current, netuids, self.cfg.horizons, H, observed_4w)
-        rows = {n: document.assemble_row(parts[n], nxt[n], groups.get(n)) for n in netuids}
+        rows = {n: document.assemble_row(parts[n], nxt[n], groups.get(n), self.cfg.chosen) for n in netuids}
         text = document.undefined_text(undefined)
         if text != self.last_undefined:
             if text:
@@ -488,7 +488,8 @@ class Loop:
             drained=drained, meter_now=meter_now, meter_total=self.meter_total,
             observed_nulls={**document.observed_null_reasons(parts, undefined), **terms_nulls},
             top_nulls=document.top_null_reasons(top_keys), row_nulls=document.row_null_reasons(parts),
-            choices=self.cfg.chosen, spec_mismatch=self._mismatch_meta())
+            choices=self.cfg.chosen, spec_mismatch=self._mismatch_meta(),
+            yield_null=any(r["yield_4wpct"] is None for r in rows.values()))
         t_render = self.clock()
         doc = document.build_doc(self.wall(), H, rows, top, meta, top_keys)
         data = document.render(doc)

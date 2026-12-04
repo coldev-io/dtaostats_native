@@ -51,8 +51,8 @@ ALPHA_HELD_SOURCE = {
                 "counter",
 }
 # meta.sell_scenario: the fixed object of the shared schema, in the Python program's words. This program does
-# not model it: its yield_4wpct is null and its simulation runs the scenario none only, so meta.model_pending
-# always lists sell_scenario (and yield_4wpct while it is null).
+# not run every scenario it names (its forecast has no scenario without a sale), so meta.model_pending always
+# lists sell_scenario, and yield_4wpct while some row has it null.
 SELL_SCENARIO = {"yield_4wpct": "root_miner", "new_default": "none"}
 NOT_REACHED = "not reached yet"
 # The forecast (SIM_CMD empty, forecast.py): the simulate scenario -> the forecast name, in the forecast's
@@ -60,6 +60,8 @@ NOT_REACHED = "not reached yet"
 FORECAST_NAMES = {"root": "miners_hold", "root-miner": "miners_sell"}
 FORECAST_ORDER = ("miners_hold", "miners_sell")
 FORECAST_YIELD = {"miners_hold": "net_yield_pct", "miners_sell": "est_yield_pct"}
+# The legacy yield_4wpct (the site's est_yield_per_4week%) is read from the row's forecast cell at 4 weeks.
+FOUR_WEEKS = "201600"
 NO_OBSERVED_4W = "the row's observed 4-week yield (observed.yield_per_4week) is null, so this yield is too"
 CSV_LATEST = "dtaostats.csv"
 METER_MISMATCHES = 5
@@ -415,6 +417,28 @@ def forecast_yield(cell, key, observed_4w):
     return out
 
 
+def yield_4wpct_source(choices):
+    """(forecast name, key) of the legacy yield_4wpct under the selling choices, as the Python program picks
+    it: ROOT_SELL=all and MINER_SELL=all (the defaults) -> miners_sell's est_yield_pct; ROOT_SELL=all and
+    MINER_SELL=none -> miners_hold's net_yield_pct. None for ROOT_SELL=none (with MINER_SELL=none): that
+    scenario has no sale, and the forecast does not run one."""
+    chosen = {**legacy.DEFAULT_CHOICES, **(choices or {})}
+    if chosen["ROOT_SELL"] != "all":
+        return None
+    return ("miners_sell", "est_yield_pct") if chosen["MINER_SELL"] == "all" else ("miners_hold", "net_yield_pct")
+
+
+def yield_4wpct(sim_group, choices):
+    """The row's yield_4wpct: the value of yield_4wpct_source's key in the 4-week (FOUR_WEEKS) cell of the
+    row's sim group. None when there is no source or no group, when no 4-week cell holds that key (the
+    201600 horizon is not configured, or is not the last one) or when the value is null."""
+    src = yield_4wpct_source(choices)
+    if src is None or not sim_group:
+        return None
+    name, key = src
+    return ((sim_group.get(name) or {}).get(FOUR_WEEKS) or {}).get(key)
+
+
 def sim_groups(sim, netuids, horizons, block, observed_4w=None):
     """({netuid: sim group} or {} when the rows carry none, carried: bool).
 
@@ -510,10 +534,12 @@ def csv_bytes(doc, horizons):
     return buf.getvalue().encode()
 
 
-def assemble_row(parts, nxt, sim_group):
+def assemble_row(parts, nxt, sim_group, choices=None):
     """Today's 15 keys first, in today's order, then observed and drain_note (the note or null), as the
-    Python program writes them, then next and sim."""
+    Python program writes them, then next and sim. yield_4wpct comes from the sim group under the selling
+    choices (yield_4wpct)."""
     row = dict(parts["legacy"])
+    row["yield_4wpct"] = yield_4wpct(sim_group, choices)
     row["observed"] = parts["observed"]
     row[DRAIN_NOTE_KEY] = parts["drain_note"]
     row["next"] = nxt
@@ -544,7 +570,7 @@ def iso_ms(ms):
 
 def build_meta(*, info, counters, wall_seconds, version, horizons, sim, carried, has_rows, not_started_list,
                step_s, binary_sha12, seed_sha12, drained, meter_now, meter_total, observed_nulls=None,
-               top_nulls=None, row_nulls=None, choices=None, spec_mismatch=None):
+               top_nulls=None, row_nulls=None, choices=None, spec_mismatch=None, yield_null=True):
     """meta: the Python program's key names, with this program's value where it has one and null
     where it has none; then keys of its own (the stale keys and the native_ keys). Every null is
     named in native_null_reasons with its reason (or, for yield_4wpct and sim, in model_pending).
@@ -552,12 +578,15 @@ def build_meta(*, info, counters, wall_seconds, version, horizons, sim, carried,
     meta.choices in the Python program's order; meta.alpha_held_source names ALPHA_HELD's definition.
     meta.sell_scenario is the shared schema's fixed object, which this program does not model:
     model_pending always lists sell_scenario. spec_mismatch = meta.native_spec_mismatch: None, or the
-    node's runtime spec, this build's, the block since when and the fix, while they differ."""
+    node's runtime spec, this build's, the block since when and the fix, while they differ. yield_null:
+    whether some row's yield_4wpct is null; model_pending then lists yield_4wpct."""
     chosen = {**legacy.DEFAULT_CHOICES, **(choices or {})}
     sim_block = sim["sim_block"] if carried else None
     pending = {"sell_scenario"}
     if has_rows:
-        pending.update(("yield_4wpct", "root_sell_tao_per_block"))
+        pending.add("root_sell_tao_per_block")
+        if yield_null:
+            pending.add("yield_4wpct")
     if not carried:
         pending.add("sim")
     values = {

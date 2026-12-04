@@ -19,8 +19,8 @@ are the same numbers:
     tao_in / (alpha_in + alpha_held) for one registered after it;
   - burnpct is a miner share times MinerBurned: 0.41 (BURN_PCT=site) or the subnet's own miner slot of
     SubnetEmissionWeights as the U96F32 fraction the chain applies (BURN_PCT=slot, observed.burn_share).
-yield_4wpct is null: it comes from a simulation scenario this program does not run yet
-(meta.model_pending names it). The observed group has the Python program's keys, in its order. The
+yield_4wpct is null here: document.assemble_row fills it from the row's forecast, as the Python program
+does (meta.model_pending names it while some row has it null). The observed group has the Python program's keys, in its order. The
 ones this port does not compute are null, each with its reason (OBSERVED_NULL_REASONS): the emission
 terms of the block-start hook of H+1 and the observed yields made from them. gate and gate_bits are
 left out of a row where the Python program leaves them out, a row it has no gate factor for: a subnet

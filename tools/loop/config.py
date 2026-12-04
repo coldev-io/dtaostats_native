@@ -57,9 +57,12 @@ empty value.)
                        low_ratio_pct, liq_ratio_pct and alpha_burned_pct, as in the Python program.
                        No other observed key follows them: the rest are the chain's own numbers
                        (alpha_out_rao, alpha_out_unburned, alpha_burned_counter, root_prop_stored and
-                       burn_share among them) or null. YIELD_BASE, ROOT_SELL and MINER_SELL change no
-                       key of this file: the Python program uses them for its CSV yield columns and its
-                       forecast's yield_4wpct, which is null here. All eight are recorded in
+                       burn_share among them) or null. YIELD_BASE changes no key of this file: the
+                       Python program uses it for its CSV yield columns. ROOT_SELL and MINER_SELL pick
+                       the forecast value of yield_4wpct, as in the Python program: all and all (the
+                       defaults) take sim.miners_sell's 4-week est_yield_pct; all and none take
+                       sim.miners_hold's 4-week net_yield_pct; none and none leave it null (the
+                       forecast runs no scenario without a sale). All eight are recorded in
                        meta.choices. A value not listed stops the start, and so does ROOT_SELL=none
                        with MINER_SELL=all, as in the Python program.
 loop.py also takes --max-blocks N, --max-calls N, --no-sim (= SIM_CMD off: no simulation and no

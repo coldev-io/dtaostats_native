@@ -2640,6 +2640,56 @@ class Forecast(unittest.TestCase):
         self.assertEqual(none["reason"], document.NO_OBSERVED_4W)
         self.assertNotIn("net_yield_pct", cell)  # the carried cell is not changed
 
+    def test_yield_4wpct_is_the_4_week_yield_of_the_scenario_the_selling_choices_name(self):
+        group = {"miners_hold": {"7200": {"price_drop_pct": 1.0},
+                                 "201600": {"price_drop_pct": 3.0, "net_yield_pct": -1.5}},
+                 "miners_sell": {"7200": {"price_drop_pct": 2.0},
+                                 "201600": {"price_drop_pct": 5.0, "est_yield_pct": -3.25}}}
+        self.assertEqual(document.yield_4wpct(group, None), -3.25)  # the defaults: all and all
+        self.assertEqual(document.yield_4wpct(group, {"ROOT_SELL": "all", "MINER_SELL": "all"}), -3.25)
+        self.assertEqual(document.yield_4wpct(group, {"ROOT_SELL": "all", "MINER_SELL": "none"}), -1.5)
+        self.assertIsNone(document.yield_4wpct(group, {"ROOT_SELL": "none", "MINER_SELL": "none"}))
+        self.assertIsNone(document.yield_4wpct(None, None))
+        self.assertIsNone(document.yield_4wpct({"miners_sell": {"7200": {"price_drop_pct": 2.0}}}, None))
+        self.assertIsNone(document.yield_4wpct({"miners_sell": {"201600": {"price_drop_pct": None,
+                                                                           "est_yield_pct": None}}}, None))
+
+    def test_a_row_takes_yield_4wpct_from_its_forecast_and_keeps_the_key_in_its_place(self):
+        cells = {"7200": {"alpha_yield_pct": 0.1, "price_drop_pct": 1.0},
+                 "201600": {"alpha_yield_pct": 2.0, "price_drop_pct": 10.0}}
+        sim = {"sim_block": 100, "sim_s": 1.0, "horizons_reached": [7200, 201600],
+               "subnets": {"1": {"root": {**cells, "201600": {"alpha_yield_pct": 2.0, "price_drop_pct": 4.0}},
+                                 "root-miner": cells}}}
+        groups, carried = document.sim_groups(sim, [1, 2], (7200, 201600), 100, {1: 5.0, 2: None})
+        self.assertTrue(carried)
+        part = {"legacy": dict.fromkeys(legacy.LEGACY_KEYS, 0.0), "observed": {}, "drain_note": None}
+        row = document.assemble_row(part, None, groups[1], dict(legacy.DEFAULT_CHOICES))
+        self.assertAlmostEqual(row["yield_4wpct"], 105 * 0.9 - 100)
+        self.assertEqual(row["yield_4wpct"], row["sim"]["miners_sell"]["201600"]["est_yield_pct"])
+        self.assertEqual(tuple(row)[:15], legacy.LEGACY_KEYS)
+        hold = document.assemble_row(part, None, groups[1], {**legacy.DEFAULT_CHOICES, "MINER_SELL": "none"})
+        self.assertAlmostEqual(hold["yield_4wpct"], 105 * 0.96 - 100)
+        self.assertIsNone(document.assemble_row(part, None, groups[2], None)["yield_4wpct"])  # no result
+        self.assertIsNone(document.assemble_row(part, None, None, None)["yield_4wpct"])  # no forecast
+        self.assertEqual(part["legacy"]["yield_4wpct"], 0.0)  # the parts are not changed
+
+    @needs_bin
+    def test_yield_4wpct_is_filled_from_a_4_week_forecast_and_named_pending_only_while_null(self):
+        blocks = fake_node.chain_from_seed(golden_seed("golden2"), 2)
+        h = Harness(self, blocks, env={"SIM_CMD": "", "HORIZONS": "7200,201600", "FORECAST_STEP": "7200"}).start()
+        h.at(0)
+        doc = h.latest()
+        rows = {k: v for k, v in doc.items() if k.startswith("sn")}
+        for key, row in rows.items():
+            self.assertEqual(row["yield_4wpct"], row["sim"]["miners_sell"]["201600"]["est_yield_pct"], key)
+        ys = [row["yield_4wpct"] for row in rows.values()]
+        self.assertGreaterEqual(sum(isinstance(y, float) for y in ys), 100)
+        self.assertEqual("yield_4wpct" in doc["meta"]["model_pending"], any(y is None for y in ys))
+        with open(os.path.join(h.out, "dtaostats.csv"), newline="") as f:
+            table = list(csv.reader(f))
+        col = table[0].index("yield_4wpct")
+        self.assertEqual([r[col] for r in table[1:]], [document.csv_cell(row["yield_4wpct"]) for row in rows.values()])
+
     def test_a_failed_scenario_fails_the_forecast_with_no_file(self):
         d = tempfile.mkdtemp(prefix="forecast-")
         self.addCleanup(shutil.rmtree, d, True)
@@ -2673,6 +2723,9 @@ class Forecast(unittest.TestCase):
         self.assertEqual((meta["sim_block"], meta["sim_age_blocks"]), (B, 0))
         self.assertEqual(len(h.capture.lines("INFO", "computing the forecast before the file")), 1)
         rows = {k: v for k, v in doc.items() if k.startswith("sn")}
+        # no 4-week horizon here, so yield_4wpct is null on every row and model_pending names it
+        self.assertTrue(all(row["yield_4wpct"] is None for row in rows.values()))
+        self.assertIn("yield_4wpct", meta["model_pending"])
         filled = 0
         for key, row in rows.items():
             sim = row["sim"]
