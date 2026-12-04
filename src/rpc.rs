@@ -180,15 +180,22 @@ impl Node {
         Ok(header)
     }
 
-    /// Values of `keys` at block `at`, `None` for absent keys, in one request.
+    /// Values of `keys` at block `at`, `None` for absent keys: calls of 2,000 keys, up to
+    /// 25 calls (50,000 keys) in one request, so a request stays far below the node's size
+    /// limits.
     pub fn values(&mut self, keys: &[Vec<u8>], at: &str) -> Result<Vec<Option<Vec<u8>>>> {
-        const CHUNK: usize = 2000;
+        const KEYS_PER_CALL: usize = 2000;
+        const CALLS_PER_REQUEST: usize = 25;
         let calls: Vec<(&str, Value)> = keys
-            .chunks(CHUNK)
+            .chunks(KEYS_PER_CALL)
             .map(|chunk| ("state_queryStorageAt", json!([chunk.iter().map(|k| to_hex(k)).collect::<Vec<_>>(), at])))
             .collect();
+        let mut results = Vec::with_capacity(calls.len());
+        for request in calls.chunks(CALLS_PER_REQUEST) {
+            results.extend(self.batch(request)?);
+        }
         let mut found = std::collections::HashMap::with_capacity(keys.len());
-        for result in self.batch(&calls)? {
+        for result in results {
             for change_set in result.as_array().into_iter().flatten() {
                 for change in change_set["changes"].as_array().into_iter().flatten() {
                     let key = from_hex(change[0].as_str().unwrap_or_default())?;
