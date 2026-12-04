@@ -1,0 +1,31 @@
+# dtaostats-native: keeps ./data/dtaostats.json up to date.
+#   docker compose up -d --build        then: docker compose logs -f
+# The first build compiles the subtensor runtime (30-60 min, ~8 GB RAM).
+services:
+  native:
+    build: .
+    image: dtaostats-native:latest
+    # Must be able to write to ./data (uid 1000 by default).
+    user: "${DTAOSTATS_UID:-1000}:${DTAOSTATS_GID:-1000}"
+    environment:
+      # Your own node is best: ws://host.docker.internal:9944 for a node on
+      # this host (see extra_hosts below).
+      DTAOSTATS_NODE: "${DTAOSTATS_NODE:-wss://entrypoint-finney.opentensor.ai:443}"
+      DTAOSTATS_LOOP: "1"
+      DTAOSTATS_INTERVAL: "${DTAOSTATS_INTERVAL:-12}"
+      DTAOSTATS_HORIZONS: "${DTAOSTATS_HORIZONS:-1,7,28}"
+      # Set to 1 to also run the runtime's own block_step through every
+      # horizon in the background (two more cores; results under "exact").
+      DTAOSTATS_EXACT: "${DTAOSTATS_EXACT:-0}"
+    volumes:
+      # Point this at the frontend's data directory to serve the results:
+      #   DTAOSTATS_DATA_DIR=../dtaostats_frontend/data docker compose up -d
+      - "${DTAOSTATS_DATA_DIR:-./data}:/data"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
