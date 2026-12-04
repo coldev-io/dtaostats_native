@@ -85,8 +85,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
-// The runtime implements SubnetInfoRuntimeApi at api_version 3 (runtime/src/lib.rs:2607).
-use subtensor_custom_rpc_runtime_api::runtime_decl_for_subnet_info_runtime_api::SubnetInfoRuntimeApiV3;
+// The runtime implements SubnetInfoRuntimeApi at api_version 4 (runtime/src/lib.rs:2607).
+use subtensor_custom_rpc_runtime_api::runtime_decl_for_subnet_info_runtime_api::SubnetInfoRuntimeApiV4;
 use subtensor_runtime_common::{AuthorshipInfo, NetUid};
 
 /// Stand-in Aura authority: 32 bytes of 7, no secret behind it.
@@ -963,10 +963,10 @@ fn observe(core: &[Item], extra: &[Item], netuids: &[u16]) -> (Map<String, Value
     let (g, s, a) = items::render(core, netuids);
     let (eg, es, ea) = items::render(extra, netuids);
     sp_io::storage::start_transaction();
-    // runtime/src/lib.rs:2898 (SwapRuntimeApi::current_alpha_price_all)
+    // runtime/src/lib.rs:2907 (SwapRuntimeApi::current_alpha_price_all)
     let prices = <Runtime as SwapRuntimeApi<Block>>::current_alpha_price_all();
     // runtime/src/lib.rs:2663 (SubnetInfoRuntimeApi::get_all_dynamic_info)
-    let dynamic = <Runtime as SubnetInfoRuntimeApiV3<Block>>::get_all_dynamic_info();
+    let dynamic = <Runtime as SubnetInfoRuntimeApiV4<Block>>::get_all_dynamic_info();
     sp_io::storage::rollback_transaction();
     let cap: Vec<Value> =
         prices.iter().map(|p| json!({ "netuid": u16::from(p.netuid), "price": p.price })).collect();
