@@ -192,6 +192,9 @@ fn subnet_record(net: &Network, s: &Subnet, h: &BTreeMap<u32, HorizonFigures>, r
         r.insert(key.into(), Value::Object(per_day));
     }
     r.insert("miner_burn_pct".into(), num(100.0 * s.miner_burned));
+    // what happens to the miner emission the owner withholds: recycled or burned
+    r.insert("withheld_alpha".into(), json!(if s.recycle_withheld { "recycled" } else { "burned" }));
+    r.insert("fee_pct".into(), num(100.0 * s.fee_rate));
     r.insert(
         "emission_split".into(),
         json!({"burn": s.weights[0], "recycle": s.weights[1], "owner": s.weights[2], "validator": s.weights[3], "miner": s.weights[4]}),
@@ -334,6 +337,8 @@ const CSV_EXTRA: &[&str] = &[
     "alpha_emission",
     "root_share",
     "est_price_drop_4week_pct",
+    "fee_pct",
+    "withheld_alpha",
 ];
 
 fn csv_cell(name: &str, value: Option<&Value>) -> String {
