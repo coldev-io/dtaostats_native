@@ -7,6 +7,9 @@
 //! The per-block records of the coinbase are written by the hooks alone and must be
 //! identical; other subtensor storage the hooks write can also be changed by the
 //! block's extrinsics, so for those the check reports how many values agree.
+//!
+//! It also checks the files' next-block flows: computed from the parent's state as
+//! `once` and `run` compute them, they must be what the chain recorded in the block.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -14,10 +17,11 @@ use std::time::Instant;
 use frame_support::traits::StorageInfoTrait;
 use pallet_subtensor as st;
 use sp_externalities::Externalities;
-use subtensor_runtime_common::NetUid;
+use subtensor_runtime_common::{NetUid, Token};
 
 use crate::chain::{self, R};
 use crate::ext::Ext;
+use crate::report::{self, Flows};
 use crate::rpc::{Node, RpcError};
 use crate::store::{ITEM_PREFIX, Store};
 
@@ -85,6 +89,23 @@ pub fn run(node: Node, last: Option<u64>, count: u64, whole_item_limit: usize) -
         };
         let started = Instant::now();
         let before = s.node.usage;
+        // what the files written at the parent say this block will emit, and the pots then
+        let (predicted, root_paid, pots_before) = {
+            let mut ext = Ext::new(&mut s);
+            ext.execute(|| {
+                let net = report::read(number - 1, &parent, node_subtensor_runtime::VERSION.spec_version);
+                let pots: BTreeMap<u16, (u64, u64)> = net
+                    .subnets
+                    .iter()
+                    .map(|x| {
+                        let n = NetUid::from(x.netuid);
+                        (x.netuid, (st::PendingRootAlphaDivs::<R>::get(n).to_u64(), st::PendingValidatorEmission::<R>::get(n).to_u64()))
+                    })
+                    .collect();
+                let flows: BTreeMap<u16, Flows> = net.subnets.into_iter().map(|x| (x.netuid, x.next)).collect();
+                (flows, net.root_paid, pots)
+            })
+        };
         let (written, records) = {
             let mut ext = Ext::new(&mut s);
             let netuids = ext.execute(|| {
@@ -148,6 +169,47 @@ pub fn run(node: Node, last: Option<u64>, count: u64, whole_item_limit: usize) -
         if !examples.is_empty() {
             log::warn!("  differ: {}", examples.join(", "));
         }
+        // the predicted flows against the chain's records of this block
+        let record = |name: &str, netuid: u16| -> Option<u64> {
+            records
+                .iter()
+                .zip(&chain_records)
+                .find(|((n, u, _, _), _)| *n == name && u16::from(*u) == netuid)
+                .map(|(_, theirs)| theirs.as_deref().and_then(|b| b.get(..8)).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]))))
+        };
+        let mut per_flow: BTreeMap<&str, Tally> = BTreeMap::new();
+        for (&netuid, flows) in &predicted {
+            let epoch = record("LastEpochBlock", netuid) == Some(number);
+            let (root_before, stakers_before) = pots_before.get(&netuid).copied().unwrap_or_default();
+            let checks: [(&str, f64, Option<u64>); 5] = [
+                ("tao_injected", flows.tao_injected, record("SubnetTaoInEmission", netuid)),
+                ("alpha_injected", flows.alpha_injected, record("SubnetAlphaInEmission", netuid)),
+                ("alpha_emission", flows.alpha_emission, record("SubnetAlphaOutEmission", netuid)),
+                // the pots grow by the block's share unless an epoch paid them out
+                ("root_alpha", flows.root_alpha, record("PendingRootAlphaDivs", netuid).filter(|_| root_paid && !epoch).map(|v| v.saturating_sub(root_before))),
+                ("staker_alpha", flows.staker_alpha, record("PendingValidatorEmission", netuid).filter(|_| !epoch).map(|v| v.saturating_sub(stakers_before))),
+            ];
+            for (name, ours, theirs) in checks {
+                let Some(theirs) = theirs else { continue };
+                let t = per_flow.entry(name).or_default();
+                if (ours * 1e9 - theirs as f64).abs() <= 1.0 {
+                    t.identical += 1;
+                } else {
+                    t.differ += 1;
+                }
+            }
+        }
+        let flows_ok = per_flow.values().all(|t| t.differ == 0);
+        all_ok &= flows_ok;
+        log::info!(
+            "  next-block flows the files give at block {} (subnets with an epoch here skip the pots): {}",
+            number - 1,
+            if flows_ok { "every one equals the chain's record to the rao" } else { "MISMATCH" }
+        );
+        for (name, t) in &per_flow {
+            log::info!("    {name:<24} {:>3}/{} subnets", t.identical, t.identical + t.differ);
+        }
+
         let (same, total) = per_item.values().fold((0, 0), |(a, b), t| (a + t.identical, b + t.identical + t.differ));
         log::info!("  all subtensor and swap values the hooks wrote: {same}/{total} equal the chain's after the whole block");
         for (name, t) in per_item.iter().filter(|(_, t)| t.differ > 0) {
