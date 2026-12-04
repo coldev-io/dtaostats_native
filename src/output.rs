@@ -9,12 +9,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use crate::forecast::Forecast;
+use crate::forecast::{Forecast, Point};
 use crate::report::{Network, Subnet};
 use crate::takeover;
 
-/// Days whose figures have fields of their own in the original files.
-const LEGACY_DAYS: [u32; 3] = [1, 7, 28];
 /// Subnets older than dTAO count from its launch block, as dtaostats.io reports them.
 const DTAO_LAUNCH_BLOCK: u64 = 4_920_350;
 
@@ -33,19 +31,25 @@ fn pct_change(start: f64, end: f64) -> f64 {
     if start > 0.0 { (start - end) / start * 100.0 } else { 0.0 }
 }
 
-/// Per day, the figures of `netuid` from the two forecast scenarios (when both have the day).
-pub fn horizon_figures(netuid: u16, base: Option<&Forecast>, selling: Option<&Forecast>) -> BTreeMap<u32, HorizonFigures> {
+/// One scenario's newest forecast for each horizon: days -> the run that reached it. Each
+/// horizon keeps the start state of its own run, so its changes are measured from there.
+pub type Runs = BTreeMap<u32, Forecast>;
+
+/// A subnet's start and end point in the run that reached `days`.
+fn span(runs: &Runs, days: u32, netuid: u16) -> Option<(&Point, &Point)> {
+    let run = runs.get(&days)?;
+    Some((run.start.get(&netuid)?, run.horizons.get(&days)?.get(&netuid)?))
+}
+
+/// Per day, the figures of `netuid` from the two forecast scenarios.
+pub fn horizon_figures(netuid: u16, base: &Runs, selling: &Runs) -> BTreeMap<u32, HorizonFigures> {
     let mut out = BTreeMap::new();
-    let Some(base) = base else { return out };
-    for (days, point) in &base.horizons {
-        let (Some(start), Some(end)) = (base.start.get(&netuid), point.get(&netuid)) else { continue };
+    for &days in base.keys() {
+        let Some((start, end)) = span(base, days, netuid) else { continue };
         let stake = end.staker_yield * 100.0;
         let drop = pct_change(start.price, end.price);
-        let est_drop = selling
-            .and_then(|s| Some((s.start.get(&netuid)?, s.horizons.get(days)?.get(&netuid)?)))
-            .map(|(s0, s1)| pct_change(s0.price, s1.price))
-            .unwrap_or(f64::NAN);
-        out.insert(*days, HorizonFigures {
+        let est_drop = span(selling, days, netuid).map(|(s0, s1)| pct_change(s0.price, s1.price)).unwrap_or(f64::NAN);
+        out.insert(days, HorizonFigures {
             yield_pct: stake,
             price_drop: drop,
             net_yield: ((1.0 + stake / 100.0) * (1.0 - drop / 100.0) - 1.0) * 100.0,
@@ -220,7 +224,7 @@ pub struct Meta {
     pub node: Value,
 }
 
-pub fn build(net: &Network, base: Option<&Forecast>, selling: Option<&Forecast>, meta: &Meta) -> Value {
+pub fn build(net: &Network, base: &Runs, selling: &Runs, meta: &Meta) -> Value {
     let mut doc = Map::new();
     doc.insert("time".into(), json!(net.time_ms as f64 / 1000.0));
     doc.insert("block".into(), json!(net.block));
@@ -245,9 +249,9 @@ pub fn build(net: &Network, base: Option<&Forecast>, selling: Option<&Forecast>,
     let root_value = if net.root_paid { per_block(|s| s.next.root_alpha * s.trading_price) } else { 0.0 };
     summary.insert("root_selling_per_block".into(), num(root_value * meta.root_selling));
     summary.insert("burned_per_block".into(), num(per_block(|s| s.next.alpha_burned * s.trading_price)));
-    if let (Some(day), Some(f)) = (locked_day, base) {
-        // a day after the forecast's start, against the locked TAO at that start
-        let start_locked: f64 = f.start.values().map(|p| p.locked).sum();
+    if let (Some(day), Some(f)) = (locked_day, base.get(&1)) {
+        // a day after the forecast's start, against the locked TAO of the same subnets at that start
+        let start_locked: f64 = net.subnets.iter().filter_map(|s| f.start.get(&s.netuid)).map(|p| p.locked).sum();
         summary.insert("locked_increase_per_block".into(), num((day - start_locked) / 7200.0));
     } else {
         summary.insert("locked_increase_per_block".into(), Value::Null);
@@ -257,10 +261,10 @@ pub fn build(net: &Network, base: Option<&Forecast>, selling: Option<&Forecast>,
     summary.insert("emission_gate_bar".into(), num(net.emission_gate_bar));
     doc.insert("summary".into(), Value::Object(summary));
     doc.insert("network_immunity_period".into(), json!(net.immunity_period));
-    let horizon_meta: Map<String, Value> = [("base", base), ("miners_sell", selling)]
-        .into_iter()
-        .filter_map(|(name, f)| f.map(|f| (name.to_string(), f.describe())))
-        .collect();
+    let describe = |runs: &Runs| -> Value {
+        runs.iter().map(|(days, f)| (days.to_string(), json!({"from_block": f.from_block, "seconds": (f.seconds * 10.0).round() / 10.0}))).collect::<Map<_, _>>().into()
+    };
+    let horizon_meta = json!({"base": describe(base), "miners_sell": describe(selling)});
     doc.insert(
         "meta".into(),
         json!({

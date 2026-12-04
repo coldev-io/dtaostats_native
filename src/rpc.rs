@@ -3,9 +3,20 @@
 //! Substrate nodes answer HTTP POST on their RPC port, so `ws://` and `wss://` URLs
 //! are accepted and mapped to `http://` and `https://`. A batch is one HTTP request.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+thread_local! {
+    /// Everything this thread asked the node, over all its connections.
+    static THREAD_USAGE: Cell<Usage> = Cell::new(Usage::default());
+}
+
+/// What the calling thread has asked the node so far (a forecast's progress lines use it).
+pub fn thread_usage() -> Usage {
+    THREAD_USAGE.with(Cell::get)
+}
 
 /// What the node was asked, for the log line of each update.
 #[derive(Clone, Copy, Debug, Default)]
@@ -110,11 +121,20 @@ impl Node {
                 .send()
                 .and_then(|r| r.error_for_status())
                 .and_then(|r| r.bytes());
+            let seconds = started.elapsed().as_secs_f64();
+            let bytes_read = outcome.as_ref().map_or(0, |b| b.len() as u64);
             self.usage.requests += 1;
-            self.usage.seconds += started.elapsed().as_secs_f64();
+            self.usage.seconds += seconds;
+            self.usage.bytes += bytes_read;
+            THREAD_USAGE.with(|u| {
+                let mut t = u.get();
+                t.requests += 1;
+                t.seconds += seconds;
+                t.bytes += bytes_read;
+                u.set(t);
+            });
             match outcome {
                 Ok(bytes) => {
-                    self.usage.bytes += bytes.len() as u64;
                     return serde_json::from_slice(&bytes).map_err(|e| RpcError(format!("node sent invalid JSON: {e}")));
                 }
                 Err(err) if attempt <= self.retries => {
@@ -139,6 +159,7 @@ impl Node {
             .collect();
         let reply = self.post(&Value::Array(body))?;
         self.usage.calls += calls.len() as u64;
+        THREAD_USAGE.with(|u| u.set(Usage { calls: u.get().calls + calls.len() as u64, ..u.get() }));
         let replies = reply.as_array().ok_or_else(|| RpcError(format!("batch rejected: {reply}")))?;
         let mut results = vec![Value::Null; calls.len()];
         for r in replies {

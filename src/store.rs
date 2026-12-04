@@ -33,6 +33,7 @@ pub struct StoreStats {
     pub whole_items: u64,
 }
 
+#[derive(Clone)]
 enum Listing {
     /// Every key of the item, sorted.
     Complete(BTreeSet<Vec<u8>>),
@@ -110,18 +111,33 @@ impl Store {
         Store { values: FastMap::default(), listings: HashMap::new(), stats: StoreStats::default(), at, ..self }
     }
 
+    /// A copy of everything read so far, with a connection of its own: a second run on the
+    /// same block's state starts from it instead of reading the state again.
+    pub fn fork(&self) -> Result<Store> {
+        let mut node = Node::new(self.node.url())?;
+        node.min_interval = self.node.min_interval;
+        Ok(Store {
+            node,
+            at: self.at.clone(),
+            values: self.values.clone(),
+            listings: self.listings.clone(),
+            big_items: self.big_items.clone(),
+            whole_item_limit: self.whole_item_limit,
+            stats: StoreStats::default(),
+        })
+    }
+
+    /// Take in what a fork of this store read, so the next block prefetches the keys of both.
+    pub fn absorb(&mut self, other: Store) {
+        for (key, value) in other.values {
+            self.values.entry(key).or_insert(value);
+        }
+        self.big_items.extend(other.big_items);
+    }
+
     /// Every key read so far, to prefetch at the next block.
     pub fn read_keys(&self) -> Vec<Vec<u8>> {
         self.values.keys().cloned().collect()
-    }
-
-    /// Item prefixes that were listed whole, to list again at the next block.
-    pub fn listed_items(&self) -> Vec<Vec<u8>> {
-        self.listings
-            .iter()
-            .filter(|(_, l)| matches!(l, Listing::Complete(_)))
-            .map(|(p, _)| p.clone())
-            .collect()
     }
 
     /// Load the values of `keys` that are not loaded yet, in one request.
@@ -134,17 +150,6 @@ impl Store {
         self.stats.values += missing.len() as u64;
         for (key, value) in missing.into_iter().zip(found) {
             self.values.insert(key, value);
-        }
-        Ok(())
-    }
-
-    /// List the given item prefixes and load every value under them (items known to be big
-    /// are skipped). Used to carry the previous block's listings over in few requests.
-    pub fn load_items(&mut self, prefixes: &[Vec<u8>]) -> Result<()> {
-        for prefix in prefixes {
-            if !self.listings.contains_key(prefix) {
-                self.load_whole(prefix)?;
-            }
         }
         Ok(())
     }

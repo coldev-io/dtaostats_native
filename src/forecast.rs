@@ -22,7 +22,6 @@ use codec::{Decode, Encode};
 use frame_support::traits::OnInitialize;
 use node_subtensor_runtime::{Header, RuntimeOrigin};
 use pallet_subtensor as st;
-use serde_json::{Value, json};
 use sp_runtime::generic::{Digest, DigestItem};
 use substrate_fixed::types::U96F32;
 use subtensor_runtime_common::{AlphaBalance, NetUid, NetUidStorageIndex, TaoBalance, Token};
@@ -66,18 +65,6 @@ pub struct Forecast {
     pub horizons: BTreeMap<u32, HashMap<u16, Point>>,
     /// Seconds the run has taken so far.
     pub seconds: f64,
-}
-
-impl Forecast {
-    pub fn describe(&self) -> Value {
-        json!({
-            "from_block": self.from_block,
-            "days": self.horizons.keys().collect::<Vec<_>>(),
-            "seconds": (self.seconds * 10.0).round() / 10.0,
-            "root_selling": self.scenario.root_selling,
-            "miners_sell": self.scenario.miners_sell,
-        })
-    }
 }
 
 fn f(x: U96F32) -> f64 {
@@ -204,6 +191,7 @@ pub fn run(start: &Header, days: &[u32], scenario: Scenario, mut progress: impl 
     let mut paid: HashMap<u16, f64> = netuids.iter().map(|&n| (u16::from(n), -stakers_pot(n))).collect();
     let checkpoints: BTreeMap<u32, u32> = days.iter().map(|&d| (d * BLOCKS_PER_DAY, d)).collect();
     let last = checkpoints.keys().next_back().copied().unwrap_or(0);
+    let mut reads = crate::rpc::thread_usage();
     for step in 1..=last {
         let number = start.number + step;
         if step % WEIGHT_REFRESH == 1 {
@@ -220,7 +208,15 @@ pub fn run(start: &Header, days: &[u32], scenario: Scenario, mut progress: impl 
         <st::Pallet<R> as OnInitialize<u32>>::on_initialize(number);
         feed_oracle();
         if step % 1000 == 0 {
-            log::debug!(target: "dtaostats", "forecast from block {first}: {step} blocks in {:.1}s", started.elapsed().as_secs_f64());
+            // what the last 1000 blocks still had to read from the node
+            let now = crate::rpc::thread_usage();
+            log::debug!(
+                target: "dtaostats",
+                "forecast from block {first}: {step} blocks in {:.1}s; node reads for the last 1000: {}",
+                started.elapsed().as_secs_f64(),
+                now.since(&reads).summary()
+            );
+            reads = now;
         }
         if let Some(&d) = checkpoints.get(&step) {
             let points = netuids

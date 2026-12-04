@@ -11,7 +11,7 @@ use serde_json::json;
 use crate::chain;
 use crate::ext::Ext;
 use crate::forecast::{self, Forecast, Scenario};
-use crate::output;
+use crate::output::{self, Runs};
 use crate::report::{self, Network};
 use crate::rpc::{Node, RpcError};
 use crate::store::{NodeUnavailable, Store};
@@ -43,11 +43,39 @@ impl Settings {
     }
 }
 
-/// The latest forecasts of the two scenarios, as the workers finish horizons.
-#[derive(Default)]
+/// The newest forecast of each horizon, per scenario, as the workers reach them.
+#[derive(Clone, Default)]
 struct Forecasts {
-    base: Option<Forecast>,
-    selling: Option<Forecast>,
+    base: Runs,
+    selling: Runs,
+}
+
+impl Forecasts {
+    /// Keep every horizon `f` has reached, unless a run from a newer block already has it.
+    fn offer(&mut self, f: &Forecast) {
+        let runs = if f.scenario.miners_sell { &mut self.selling } else { &mut self.base };
+        for (&days, points) in &f.horizons {
+            if runs.get(&days).is_some_and(|old| old.from_block > f.from_block) {
+                continue;
+            }
+            let start = f.start.clone();
+            runs.insert(days, Forecast { horizons: [(days, points.clone())].into(), start, ..*f });
+        }
+    }
+
+    /// "1d from 9649415, 7d none, ..." for the log line.
+    fn ages(&self, days: &[u32]) -> String {
+        days.iter()
+            .map(|d| match (self.base.get(d), self.selling.get(d)) {
+                (Some(b), Some(s)) if b.from_block == s.from_block => format!("{d}d {}", b.from_block),
+                (b, s) => {
+                    let at = |f: Option<&Forecast>| f.map_or("-".to_string(), |f| f.from_block.to_string());
+                    format!("{d}d {}/{}", at(b), at(s))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// Run `f` on a store, turning a node failure inside the runtime into an error.
@@ -68,6 +96,7 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, RpcError> {
 /// A store at `hash`, warmed with the keys a previous store read.
 fn store_at(settings: &Settings, previous: Option<Store>, hash: &str) -> Result<Store, RpcError> {
     match previous {
+        Some(old) if old.at == hash => Ok(old),
         Some(old) => {
             let keys = old.read_keys();
             let mut store = old.moved_to(hash.to_string());
@@ -101,31 +130,53 @@ fn meta(settings: &Settings, read_seconds: f64, usage: &crate::rpc::Usage) -> ou
 }
 
 fn publish(settings: &Settings, net: &Network, forecasts: &Forecasts, read_seconds: f64, usage: &crate::rpc::Usage) -> Result<(), RpcError> {
-    let doc = output::build(net, forecasts.base.as_ref(), forecasts.selling.as_ref(), &meta(settings, read_seconds, usage));
+    let doc = output::build(net, &forecasts.base, &forecasts.selling, &meta(settings, read_seconds, usage));
     let paths = output::write(&doc, &settings.out, settings.keep).map_err(|e| RpcError(format!("writing {}: {e}", settings.out.display())))?;
-    let age = |f: &Option<Forecast>| f.as_ref().map_or("none".into(), |f| format!("from block {}", f.from_block));
     log::info!(
         target: "dtaostats",
-        "block {}: {} subnets | chain {read_seconds:.1}s ({}) | forecasts {} / {} | wrote {}",
+        "block {}: {} subnets | chain {read_seconds:.1}s ({}) | forecasts from {} | wrote {}",
         net.block,
         net.subnets.len(),
         usage.summary(),
-        age(&forecasts.base),
-        age(&forecasts.selling),
+        forecasts.ages(&settings.days),
         paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
     );
     Ok(())
 }
 
-/// One forecast from the state of block `hash`.
-fn forecast_at(settings: &Settings, store: Option<Store>, header: &Header, hash: &str, scenario: Scenario, progress: impl FnMut(&Forecast)) -> Result<(Forecast, Store), RpcError> {
-    let mut store = store_at(settings, store, hash)?;
-    let days = settings.days.clone();
-    let result = {
-        let mut ext = Ext::new(&mut store);
-        guarded(|| ext.execute(|| forecast::run(header, &days, scenario, progress)))?
+/// One scenario's forecast from the state `store` holds (the block of `header`), to the
+/// longest of `days`.
+fn forecast_on(store: &mut Store, header: &Header, scenario: Scenario, days: &[u32], progress: impl FnMut(&Forecast)) -> Result<Forecast, RpcError> {
+    let mut ext = Ext::new(store);
+    guarded(|| ext.execute(|| forecast::run(header, days, scenario, progress)))
+}
+
+/// Both scenarios from the state `store` holds, side by side. The second one runs on a copy
+/// of everything `store` has read, so the start state comes from the node once for both.
+/// Each horizon reached goes to `shared`. Afterwards `store` also holds what the second
+/// scenario read, for the next run's prefetch.
+fn forecast_both(settings: &Settings, store: &mut Store, header: &Header, days: &[u32], shared: &Mutex<Forecasts>) -> Result<(), RpcError> {
+    let [first, second] = settings.scenarios();
+    let mut copy = store.fork()?;
+    let offer = |f: &Forecast| {
+        if let Ok(mut all) = shared.lock() {
+            all.offer(f);
+        }
     };
-    Ok((result, store))
+    let horizon = days.last().copied().unwrap_or(0);
+    let (a, b) = std::thread::scope(|scope| {
+        let other = std::thread::Builder::new()
+            .name(format!("forecast-{horizon}d-est"))
+            .spawn_scoped(scope, || forecast_on(&mut copy, header, second, days, offer));
+        let a = forecast_on(store, header, first, days, offer);
+        let b = match other {
+            Ok(handle) => handle.join().unwrap_or_else(|_| Err(RpcError("forecast thread panicked".into()))),
+            Err(e) => Err(RpcError(format!("starting a forecast thread: {e}"))),
+        };
+        (a, b)
+    });
+    store.absorb(copy);
+    a.and(b).map(|_| ())
 }
 
 fn head(node: &mut Node, block: Option<u64>) -> Result<(String, Header), RpcError> {
@@ -142,58 +193,46 @@ pub fn once(settings: &Settings, block: Option<u64>) -> Result<(), RpcError> {
     let mut node = settings.node()?;
     let (hash, header) = head(&mut node, block)?;
     let started = Instant::now();
-    let (net, store) = read_block(settings, None, &header, &hash)?;
+    let (net, mut store) = read_block(settings, None, &header, &hash)?;
     let read_seconds = started.elapsed().as_secs_f64();
     let usage = store.node.usage;
-    let mut forecasts = Forecasts::default();
+    let shared = Mutex::new(Forecasts::default());
     if settings.forecasts {
-        let mut store = Some(store);
-        for scenario in settings.scenarios() {
-            let (f, s) = forecast_at(settings, store.take(), &header, &hash, scenario, |_| {})?;
-            if scenario.miners_sell { forecasts.selling = Some(f) } else { forecasts.base = Some(f) }
-            store = Some(s);
-        }
+        forecast_both(settings, &mut store, &header, &settings.days, &shared)?;
     }
+    let forecasts = shared.into_inner().unwrap_or_default();
     publish(settings, &net, &forecasts, read_seconds, &usage)
 }
 
-/// A worker that runs one scenario's forecast again and again, each time from the newest
-/// finalized block, and shares each horizon as soon as it is reached.
-fn forecast_worker(settings: Arc<Settings>, scenario: Scenario, shared: Arc<Mutex<Forecasts>>) {
+/// A worker that forecasts one horizon again and again, each time from the newest finalized
+/// block, and offers every horizon it reaches on the way. With a worker per horizon, a short
+/// horizon is renewed as often as its own length allows instead of waiting for the longest.
+fn forecast_worker(settings: Arc<Settings>, horizon: u32, shared: Arc<Mutex<Forecasts>>) {
+    lower_priority();
+    let days: Vec<u32> = settings.days.iter().copied().filter(|&d| d <= horizon).collect();
     let mut store: Option<Store> = None;
     loop {
         let outcome = settings.node().and_then(|mut node| {
             let (hash, header) = head(&mut node, None)?;
-            let publish_progress = |f: &Forecast| {
-                if let Ok(mut all) = shared.lock() {
-                    let slot = if scenario.miners_sell { &mut all.selling } else { &mut all.base };
-                    // a newer run replaces the older one horizon by horizon
-                    match slot {
-                        Some(old) if old.from_block > f.from_block => {}
-                        Some(old) if old.from_block == f.from_block => *old = f.clone(),
-                        Some(old) => {
-                            let mut merged = old.clone();
-                            for (d, points) in &f.horizons {
-                                merged.horizons.insert(*d, points.clone());
-                            }
-                            if f.horizons.len() == settings.days.len() {
-                                merged = f.clone();
-                            }
-                            *old = merged;
-                        }
-                        None => *slot = Some(f.clone()),
-                    }
-                }
-            };
-            let (_, s) = forecast_at(&settings, store.take(), &header, &hash, scenario, publish_progress)?;
-            store = Some(s);
+            let mut state = store_at(&settings, store.take(), &hash)?;
+            forecast_both(&settings, &mut state, &header, &days, &shared)?;
+            store = Some(state);
             Ok(())
         });
         if let Err(e) = outcome {
-            log::error!(target: "dtaostats", "forecast ({}) failed: {e}; starting again in 30s", forecast::scenario_name(scenario));
+            log::error!(target: "dtaostats", "forecast to {horizon} days failed: {e}; starting again in 30s");
             store = None;
             std::thread::sleep(Duration::from_secs(30));
         }
+    }
+}
+
+/// Forecast threads give way to the per-block update: nice +10. On Linux the nice value
+/// belongs to the thread (and threads it starts inherit it), so this lowers only the worker.
+fn lower_priority() {
+    // SAFETY: nice() on the calling thread; raising one's own nice value needs no privilege
+    unsafe {
+        libc::nice(10);
     }
 }
 
@@ -202,11 +241,11 @@ pub fn run(settings: Settings) -> Result<(), RpcError> {
     let settings = Arc::new(settings);
     let shared = Arc::new(Mutex::new(Forecasts::default()));
     if settings.forecasts {
-        for scenario in settings.scenarios() {
+        for &horizon in &settings.days {
             let (s, f) = (settings.clone(), shared.clone());
             std::thread::Builder::new()
-                .name(format!("forecast-{}", if scenario.miners_sell { "est" } else { "base" }))
-                .spawn(move || forecast_worker(s, scenario, f))
+                .name(format!("forecast-{horizon}d"))
+                .spawn(move || forecast_worker(s, horizon, f))
                 .map_err(|e| RpcError(format!("starting a forecast worker: {e}")))?;
         }
     }
@@ -225,7 +264,7 @@ pub fn run(settings: Settings) -> Result<(), RpcError> {
                 let (net, s) = read_block(&settings, store.take(), &header, &hash)?;
                 let usage = s.node.usage.since(&before);
                 store = Some(s);
-                let forecasts = shared.lock().map(|f| Forecasts { base: f.base.clone(), selling: f.selling.clone() }).unwrap_or_default();
+                let forecasts = shared.lock().map(|f| f.clone()).unwrap_or_default();
                 publish(&settings, &net, &forecasts, started.elapsed().as_secs_f64(), &usage)?;
                 last = Some(number);
             }
@@ -295,7 +334,8 @@ pub fn measure(settings: &Settings, block: Option<u64>) -> Result<(), RpcError> 
     let (hash, header) = head(&mut node, block)?;
     let scenario = settings.scenarios()[0];
     let started = Instant::now();
-    let (f, store) = forecast_at(settings, None, &header, &hash, scenario, |_| {})?;
+    let mut store = Store::new(node, hash.clone(), settings.whole_item_limit);
+    let f = forecast_on(&mut store, &header, scenario, &settings.days, |_| {})?;
     log::info!(
         target: "dtaostats",
         "forecast from block {}: {:.1}s in all, {} values read ({}), horizons {:?}",
@@ -324,7 +364,33 @@ pub fn measure(settings: &Settings, block: Option<u64>) -> Result<(), RpcError> 
 
 #[cfg(test)]
 mod tests {
-    use super::due_blocks;
+    use super::*;
+    use crate::forecast::Point;
+
+    fn run(from_block: u64, days: &[u32], price: f64) -> Forecast {
+        let point = |p: f64| [(3u16, Point { price: p, ..Point::default() })].into_iter().collect::<std::collections::HashMap<_, _>>();
+        Forecast {
+            scenario: Scenario { root_selling: 1.0, miners_sell: false },
+            from_block,
+            start: point(1.0),
+            horizons: days.iter().map(|&d| (d, point(price))).collect(),
+            seconds: 1.0,
+        }
+    }
+
+    #[test]
+    fn each_horizon_keeps_its_newest_run() {
+        let mut all = Forecasts::default();
+        all.offer(&run(100, &[1, 7, 28], 0.5)); // a long run that started at block 100
+        all.offer(&run(150, &[1], 0.9)); // a newer short one
+        all.offer(&run(120, &[1, 7], 0.7)); // older than the 1-day run, newer for 7 days
+        let from = |d: u32| all.base.get(&d).map(|f| (f.from_block, f.horizons.len(), f.horizons[&d][&3].price));
+        assert_eq!(from(1), Some((150, 1, 0.9)));
+        assert_eq!(from(7), Some((120, 1, 0.7)));
+        assert_eq!(from(28), Some((100, 1, 0.5)));
+        assert!(all.selling.is_empty());
+        assert_eq!(all.ages(&[1, 7, 28]), "1d 150/-, 7d 120/-, 28d 100/-");
+    }
 
     #[test]
     fn every_block_and_a_bounded_catch_up() {

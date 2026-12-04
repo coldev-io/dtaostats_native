@@ -26,8 +26,10 @@ their order, then the added fields. The dtaostats frontend reads them unchanged.
 ## Run it
 
 You need a subtensor node whose RPC the container can reach: an archive node, or
-a lite node that keeps the state of recent blocks for as long as a forecast reads
-it (`--state-pruning 1200`, four hours).
+a lite node that keeps the state of recent blocks for longer than the longest
+forecast runs (`--state-pruning 2400`, eight hours). A forecast reads its start
+block's state until it ends, because the chain's background sweeps (root claims,
+locks, the beta index) keep reaching keys that the first blocks did not read.
 
 ```sh
 docker compose up -d
@@ -115,18 +117,25 @@ is what people do when nobody trades:
 The staker yield is the alpha the chain set aside for alpha stakers
 (`PendingValidatorEmission`) over the horizon, per alpha staked at the start.
 
-Two worker threads, one per scenario, run the forecasts from the newest finalized
-block over and over; every block's files carry the newest horizons reached, and
-`meta.simulation.runs` says from which block each comes. Until a horizon is first
-reached its fields are `null` and its CSV cells empty.
+Each horizon has a worker of its own. The worker reads the state of the newest
+finalized block once and runs both scenarios on it side by side (two threads, the
+second on a copy of what was read). It publishes the horizon and starts again from
+the newest block. A short horizon is therefore renewed as often as its own length
+allows, without waiting for the longest one. Each horizon's figures are measured
+from the start of the run that reached it. `meta.simulation.runs` gives, per
+scenario and horizon, the start block and how long the run took. Until a horizon is
+first reached, its fields are `null` and its CSV cells empty. The workers run at a
+lower priority (nice +10), so they never delay a block's files.
 
 ## Checked against the chain
 
 `verify` runs a real block's hooks from its parent's state as a node does
-(`Executive::initialize_block`) and compares what they wrote with the chain:
+(`Executive::initialize_block`) and compares what they wrote with the chain.
+`verify --blocks 5` on blocks 9,649,671 to 9,649,675 found every hook record of
+every subnet identical in all five; the last one:
 
 ```
-verify block 9649341: hooks run in 13.4s on 307454 values read from the node: every hook record identical
+verify block 9649675: hooks run in 9.1s on 308474 values read from the node: every hook record identical
   LastEpochBlock             133/133 subnets identical
   MinerBurned                133/133 subnets identical
   PendingGammaEmission       133/133 subnets identical
@@ -142,11 +151,16 @@ verify block 9649341: hooks run in 13.4s on 307454 values read from the node: ev
   SubnetGammaPrice           133/133 subnets identical
   SubnetMovingPrice          133/133 subnets identical
   SubnetTaoInEmission        133/133 subnets identical
-  all subtensor and swap values the hooks wrote: 2686/2707 equal the chain's after the whole block
+  all subtensor and swap values the hooks wrote: 2694/2702 equal the chain's after the whole block
+    SubtensorModule::SubnetAlphaIn: 2 of 110 differ (also changed by the block's extrinsics)
+    SubtensorModule::SubnetAlphaOut: 2 of 132 differ (also changed by the block's extrinsics)
+    SubtensorModule::SubnetTAO: 2 of 108 differ (also changed by the block's extrinsics)
+    SubtensorModule::TotalIssuance: 1 of 1 differ (also changed by the block's extrinsics)
+    SubtensorModule::TotalStake: 1 of 1 differ (also changed by the block's extrinsics)
 ```
 
-The 21 others are pool balances and totals that the block's own transactions
-(stakes, unstakes) changed after the hooks.
+The values that differ are pool balances and totals that the block's own
+transactions (stakes, unstakes) changed after the hooks ran.
 
 ## Speed and load
 

@@ -84,6 +84,7 @@ pub fn run(node: Node, last: Option<u64>, count: u64, whole_item_limit: usize) -
             None => Store::new(node_clone(&node)?, parent.clone(), whole_item_limit),
         };
         let started = Instant::now();
+        let before = s.node.usage;
         let (written, records) = {
             let mut ext = Ext::new(&mut s);
             let netuids = ext.execute(|| {
@@ -138,7 +139,7 @@ pub fn run(node: Node, last: Option<u64>, count: u64, whole_item_limit: usize) -
         log::info!(
             "verify block {number}: hooks run in {seconds:.1}s on {} values read from the node ({}): {}",
             s.stats.values,
-            s.node.usage.summary(),
+            s.node.usage.since(&before).summary(),
             if ok { "every hook record identical" } else { "MISMATCH" }
         );
         for (name, t) in &per_record {
