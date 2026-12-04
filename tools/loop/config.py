@@ -22,8 +22,17 @@ empty value.)
   OUT_DIR              where every file the loop writes goes, temp files included. Default /data
                        (the volume of the container).
   BIN                  the native replay binary.
-  SIM_CMD              the command prefix of the simulation. Empty (the default) = "<BIN> simulate";
-                       "off" = never start a simulation.
+  SIM_CMD              the simulation. Empty (the default) = THE FORECAST: tools/loop/forecast.py runs
+                       "<BIN> simulate" once per sell scenario from the same seed (miners_hold =
+                       --scenario root, miners_sell = --scenario root-miner) with the fast engine at
+                       FORECAST_STEP, and merges the two into one result. "off" = never start a
+                       simulation. Any other value = that command prefix, given the arguments a
+                       simulate command takes, with --scenario none (one run, no forecast group
+                       names; for tests and checks).
+  FORECAST_STEP        the forecast's step in blocks. Default 1800: the fast engine (--engine fast
+                       --step 1800), both scenarios in about 10 s on one core. 1 = the exact engine
+                       (the runtime's whole block hook every block, about 75 minutes per scenario for
+                       four weeks): the verify mode.
   SIM_MAX_SECONDS      the wall-clock limit of one simulation run: a run still going after this many
                        seconds is stopped and counts as failed. Default 21600 (6 hours).
   POLL_SECONDS         seconds between two reads of the finalized head. Default 3.
@@ -58,8 +67,13 @@ read for it) and one option per choice (--alpha-out VALUE ... --miner-sell VALUE
 the environment.
 """
 import dataclasses
+import os
 import shlex
+import sys
 import urllib.parse
+
+# The forecast (SIM_CMD empty): both sell scenarios of one update, one result (forecast.py).
+FORECAST_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forecast.py")
 
 # The local node on loopback: the one deploy default, and the only node address in this repository.
 DEFAULT_NODE_URL = "http://127.0.0.1:9944"
@@ -79,6 +93,7 @@ DEFAULTS = {
     "OUT_DIR": "/data",
     "BIN": "/usr/local/bin/dtaostats-native-s3",
     "SIM_CMD": "",
+    "FORECAST_STEP": "1800",
     "SIM_MAX_SECONDS": "21600",
     "POLL_SECONDS": "3",
     "MAX_CALLS_PER_BLOCK": "10",
@@ -128,6 +143,8 @@ class Config:
     max_calls: int = 0
     catchup_max_blocks: int = 100
     sim_max_seconds: int = 21600
+    forecast_step: int = 1800  # FORECAST_STEP: the forecast's step (1 = the exact engine)
+    forecast: bool = False  # True when SIM_CMD is empty: the simulation is the two-scenario forecast
     warnings: tuple = ()  # WARN lines the loop prints once at start
     choices: tuple = DEFAULT_CHOICES  # ((setting, value), ...) in CHOICES order
 
@@ -249,11 +266,13 @@ def load(env):
 
     out_dir = _get(env, "OUT_DIR")
     binary = _get(env, "BIN")
+    step = _number(env, "FORECAST_STEP", int, 1)
     raw = _get(env, "SIM_CMD").strip()
+    forecast = raw == ""
     if raw == "off":
         sim_cmd = ()
-    elif raw == "":
-        sim_cmd = (binary, "simulate")
+    elif forecast:
+        sim_cmd = (sys.executable or "python3", "-I", FORECAST_PY, binary, str(step))
     else:
         try:
             sim_cmd = tuple(shlex.split(raw))
@@ -290,6 +309,8 @@ def load(env):
         max_calls=_number(env, "MAX_CALLS", int, 0),
         catchup_max_blocks=_number(env, "CATCHUP_MAX_BLOCKS", int, 0),
         sim_max_seconds=_number(env, "SIM_MAX_SECONDS", int, 1),
+        forecast_step=step,
+        forecast=forecast,
         warnings=(warning,) if warning else (),
         choices=tuple(chosen),
     )

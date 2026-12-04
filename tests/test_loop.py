@@ -7,6 +7,7 @@ run it are skipped without it. tests/loop_bin.sh stands in for it, so that "vers
 the spec the fixtures were recorded at.
 """
 import contextlib
+import csv
 import fcntl
 import hashlib
 import io
@@ -215,19 +216,22 @@ class Settings(unittest.TestCase):
         changes = {"NODE_URL": local_url(9955), "REQUEST_SPACING": "0.5", "RETENTION_BLOCKS": "5", "HORIZONS": "10,20",
                    "OUT_DIR": "/elsewhere", "BIN": "/other/bin", "SIM_CMD": "sim --x", "POLL_SECONDS": "1.5",
                    "MAX_CALLS_PER_BLOCK": "7", "BATCH_REQUESTS": "4", "LOG_LEVEL": "debug", "MAX_BLOCKS": "3",
-                   "MAX_CALLS": "9", "CATCHUP_MAX_BLOCKS": "5", "SIM_MAX_SECONDS": "60"}
+                   "MAX_CALLS": "9", "CATCHUP_MAX_BLOCKS": "5", "SIM_MAX_SECONDS": "60", "FORECAST_STEP": "360"}
         self.assertEqual(set(changes), set(config.DEFAULTS))
         default = config.load({})
         self.assertEqual((default.request_spacing, default.retention_blocks, default.horizons, default.out_dir,
                           default.sim_cmd, default.max_blocks, default.max_calls, default.log_level),
-                         (0.0, 7200, (7200, 50400, 201600), "/data", (default.bin, "simulate"), 0, 0, "INFO"))
+                         (0.0, 7200, (7200, 50400, 201600), "/data",
+                          (sys.executable or "python3", "-I", config.FORECAST_PY, default.bin, "1800"), 0, 0, "INFO"))
+        self.assertEqual((default.forecast, default.forecast_step), (True, 1800))
+        self.assertEqual(config.load({"SIM_CMD": "sim --x"}).forecast, False)
         self.assertEqual((default.catchup_max_blocks, default.sim_max_seconds), (100, 21600))
         fields = {"NODE_URL": "node_url", "REQUEST_SPACING": "request_spacing", "RETENTION_BLOCKS": "retention_blocks",
                   "HORIZONS": "horizons", "OUT_DIR": "out_dir", "BIN": "bin", "SIM_CMD": "sim_cmd",
                   "POLL_SECONDS": "poll_seconds", "MAX_CALLS_PER_BLOCK": "max_calls_per_block",
                   "BATCH_REQUESTS": "batch_requests", "LOG_LEVEL": "log_level", "MAX_BLOCKS": "max_blocks",
                   "MAX_CALLS": "max_calls", "CATCHUP_MAX_BLOCKS": "catchup_max_blocks",
-                  "SIM_MAX_SECONDS": "sim_max_seconds"}
+                  "SIM_MAX_SECONDS": "sim_max_seconds", "FORECAST_STEP": "forecast_step"}
         for name, value in changes.items():
             with self.subTest(name=name):
                 self.assertNotEqual(getattr(config.load({name: value}), fields[name]), getattr(default, fields[name]))
@@ -237,7 +241,8 @@ class Settings(unittest.TestCase):
         for name, value in (("HORIZONS", "7200,7200"), ("HORIZONS", "50400,7200"), ("HORIZONS", "x"),
                             ("RETENTION_BLOCKS", "0"), ("REQUEST_SPACING", "-1"), ("POLL_SECONDS", "0"),
                             ("NODE_URL", "no scheme"), ("LOG_LEVEL", "loud"), ("MAX_CALLS", "-2"),
-                            ("CATCHUP_MAX_BLOCKS", "-1"), ("CATCHUP_MAX_BLOCKS", "x"), ("SIM_MAX_SECONDS", "0")):
+                            ("CATCHUP_MAX_BLOCKS", "-1"), ("CATCHUP_MAX_BLOCKS", "x"), ("SIM_MAX_SECONDS", "0"),
+                            ("FORECAST_STEP", "0"), ("FORECAST_STEP", "x")):
             with self.subTest(name=name, value=value), self.assertRaises(config.ConfigError):
                 config.load({name: value})
 
@@ -273,7 +278,7 @@ class Settings(unittest.TestCase):
         # The modelling choices too: a blank ALPHA_OUT= takes its default, as a blank setting does.
         default = config.load({})
         names = list(config.DEFAULTS) + list(config.CHOICES)
-        self.assertEqual(len(names), 23)
+        self.assertEqual(len(names), 24)
         for name in names:
             for empty in ("", "  ", "\t"):
                 with self.subTest(name=name, value=empty):
@@ -2600,6 +2605,108 @@ def loopback_up():
             fcntl.ioctl(s, set_flags, struct.pack("16sh22x", b"lo", flags | up))
     finally:
         s.close()
+
+
+class Forecast(unittest.TestCase):
+    """The default simulation (SIM_CMD empty): the forecast, both sell scenarios from one run, the first
+    file waiting for it, the shared sim columns, meta.forecast and the CSV beside the JSON."""
+
+    def test_the_shared_sim_columns_are_14_for_three_horizons_in_the_agreed_order(self):
+        cols = document.sim_columns((7200, 50400, 201600))
+        self.assertEqual(len(cols), 14)
+        self.assertEqual(cols[:4], ["sim.miners_hold.7200.price_drop_pct", "sim.miners_hold.7200.alpha_yield_pct",
+                                    "sim.miners_hold.50400.price_drop_pct", "sim.miners_hold.50400.alpha_yield_pct"])
+        self.assertEqual(cols[6], "sim.miners_sell.7200.price_drop_pct")
+        self.assertEqual(cols[-2:], ["sim.miners_hold.201600.net_yield_pct", "sim.miners_sell.201600.est_yield_pct"])
+        header = document.csv_header((7200, 50400, 201600))
+        self.assertEqual(header[:16], ["netuid", *legacy.LEGACY_KEYS])
+        self.assertEqual(header[-2:], ["block", "sim.run_id"])
+
+    def test_the_run_id_hash_is_the_agreed_one(self):
+        self.assertEqual(document.scenario_set_hash12(["miners_hold", "miners_sell"]), "90bd7616a33e")
+        sim = {"sim_block": 9650300, "sim_s": 10.1, "forecast": {"step_k": 1800, "mode": "fast",
+                                                                  "scenarios": ["miners_hold", "miners_sell"]}}
+        fc = document.forecast_meta(sim, (7200, 50400, 201600))
+        self.assertEqual(fc["run_id"], "9650300-1800-90bd7616a33e")
+        self.assertEqual((fc["base_block"], fc["step_k"], fc["mode"], fc["horizons"]),
+                         (9650300, 1800, "fast", [7200, 50400, 201600]))
+        self.assertIsNone(document.forecast_meta({"sim_block": 1, "sim_s": 1.0}, (10,)))
+
+    def test_the_yield_after_the_price_change(self):
+        cell = {"alpha_yield_pct": 2.0, "price_drop_pct": 10.0}
+        self.assertAlmostEqual(document.forecast_yield(cell, "net_yield_pct", 5.0)["net_yield_pct"], 105 * 0.9 - 100)
+        none = document.forecast_yield(cell, "est_yield_pct", None)
+        self.assertIsNone(none["est_yield_pct"])
+        self.assertEqual(none["reason"], document.NO_OBSERVED_4W)
+        self.assertNotIn("net_yield_pct", cell)  # the carried cell is not changed
+
+    def test_a_failed_scenario_fails_the_forecast_with_no_file(self):
+        d = tempfile.mkdtemp(prefix="forecast-")
+        self.addCleanup(shutil.rmtree, d, True)
+        seed = os.path.join(d, "seed.json")
+        with open(seed, "w") as f:
+            f.write("{}")
+        p = subprocess.run([sys.executable, "-I", config.FORECAST_PY, "/bin/false", "360", seed, seed, d,
+                            "--label", "b1", "--blocks", "10", "--horizons", "10", "--scenario", "none"],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("forecast: miners_hold (--scenario root) exited 1", p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(d, "sim-b1.json")))
+        p = subprocess.run([sys.executable, "-I", config.FORECAST_PY, "/bin/true", "0", seed, seed, d, "--label", "x"],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("is not a positive block count", p.stderr)
+
+    @needs_bin
+    def test_the_first_file_waits_for_the_forecast_and_carries_both_scenarios_and_the_csv(self):
+        blocks = fake_node.chain_from_seed(golden_seed("golden2"), 4)
+        h = Harness(self, blocks, env={"SIM_CMD": "", "HORIZONS": "360,720", "FORECAST_STEP": "360"}).start()
+        B = GOLDEN["golden2"]
+        h.at(0)
+        doc = h.latest()
+        meta = doc["meta"]
+        self.assertNotIn("sim", meta["model_pending"])
+        fc = meta["forecast"]
+        self.assertEqual(fc["run_id"], f"{B}-360-90bd7616a33e")
+        self.assertEqual((fc["base_block"], fc["step_k"], fc["mode"], fc["scenarios"], fc["horizons"]),
+                         (B, 360, "fast", ["miners_hold", "miners_sell"], [360, 720]))
+        self.assertEqual((meta["sim_block"], meta["sim_age_blocks"]), (B, 0))
+        self.assertEqual(len(h.capture.lines("INFO", "computing the forecast before the file")), 1)
+        rows = {k: v for k, v in doc.items() if k.startswith("sn")}
+        filled = 0
+        for key, row in rows.items():
+            sim = row["sim"]
+            self.assertEqual(list(sim), ["miners_hold", "miners_sell"], key)
+            for name, last_key in (("miners_hold", "net_yield_pct"), ("miners_sell", "est_yield_pct")):
+                self.assertEqual(list(sim[name]), ["360", "720"])
+                self.assertIn(last_key, sim[name]["720"])
+                self.assertNotIn(last_key, sim[name]["360"])
+                if isinstance(sim[name]["720"]["price_drop_pct"], float):
+                    filled += 1
+        self.assertGreaterEqual(filled, 2 * 100)
+        # the CSV beside it: the same rows, in the same order, with the same values
+        with open(os.path.join(h.out, "dtaostats.csv"), newline="") as f:
+            table = list(csv.reader(f))
+        header, body = table[0], table[1:]
+        self.assertEqual(header, document.csv_header((360, 720)))
+        self.assertEqual(len([c for c in header if c.startswith("sim.")]), 2 * (2 * 2 + 1) + 1)  # + sim.run_id
+        self.assertEqual([r[0] for r in body], [k[2:] for k in rows])
+        for r in body:
+            row = rows["sn" + r[0]]
+            got = dict(zip(header, r))
+            self.assertEqual(got["block"], str(B))
+            self.assertEqual(got["sim.run_id"], fc["run_id"])
+            for k in legacy.LEGACY_KEYS:
+                self.assertEqual(got[k], document.csv_cell(row[k]), k)
+            for col in document.sim_columns((360, 720)):
+                _, name, hz, field = col.split(".")
+                v = row["sim"][name][hz][field]
+                self.assertEqual(got[col], "" if v is None else repr(v) if isinstance(v, float) else str(v), col)
+        # the next block starts the next run (no second run from block 0)
+        h.at(1)
+        self.assertTrue(wait_for(lambda: h.loop.sims.poll() == "finished", 60))
+        h.at(2)
+        self.assertEqual(h.latest()["meta"]["forecast"]["base_block"], B + 1)
 
 
 class Trap:

@@ -394,7 +394,7 @@ if [ "$PAIR_SPEC" != "$NEW_SPEC" ]; then
   echo "Then record and pin a new golden pair on your own node (two blocks of light reads, B and B+1),"
   echo "with the decls files this bump re-derived from the new sources:"
   echo "RECORD tools/bump/record-golden.sh --url <your-node-url> --block <a block of spec $NEW_SPEC> --bin target/release/$NAME --decls-from $DECLS_DIR"
-  LEFT="review the spec $PAIR_SPEC lines above, then run the RECORD command; remove the old pairs from tests/golden.sh"
+  LEFT="review the spec $PAIR_SPEC lines above, then run the RECORD command; tests/golden.sh replays an old pair with NATIVE_NODE_SPEC=<its spec>: remove a pair this runtime no longer reproduces"
   done_step "printed the record command (not run)"
 else
   done_step "skipped: spec_version unchanged ($NEW_SPEC), the golden pairs still apply"

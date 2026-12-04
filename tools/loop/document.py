@@ -18,6 +18,9 @@ Layout (keys in this order; groups and meta in a fixed order too, so the bytes a
   meta            how the file was made (build_meta), the choices of the run in meta.choices.
 The same bytes go to blocks/dtaostats-<block>.json and to dtaostats.json.
 """
+import csv
+import hashlib
+import io
 import json
 import os
 import re
@@ -52,6 +55,13 @@ ALPHA_HELD_SOURCE = {
 # always lists sell_scenario (and yield_4wpct while it is null).
 SELL_SCENARIO = {"yield_4wpct": "root_miner", "new_default": "none"}
 NOT_REACHED = "not reached yet"
+# The forecast (SIM_CMD empty, forecast.py): the simulate scenario -> the forecast name, in the forecast's
+# order, and the yield after the price change that each one's last horizon gains (FF-SPEC section 7).
+FORECAST_NAMES = {"root": "miners_hold", "root-miner": "miners_sell"}
+FORECAST_ORDER = ("miners_hold", "miners_sell")
+FORECAST_YIELD = {"miners_hold": "net_yield_pct", "miners_sell": "est_yield_pct"}
+NO_OBSERVED_4W = "the row's observed 4-week yield (observed.yield_per_4week) is null, so this yield is too"
+CSV_LATEST = "dtaostats.csv"
 METER_MISMATCHES = 5
 BLOCK_FILE = re.compile(r"dtaostats-(\d+)\.json\Z")
 LATEST = "dtaostats.json"
@@ -88,6 +98,7 @@ META_NULL_REASONS = {
     "not_started": NO_REPLAY, "alpha_held_source": NO_REPLAY,
     "stale_reason": "not stale", "stale_fix": "not stale", "stale_since": "not stale",
     "native_spec_mismatch": "the node runs this build's runtime spec",
+    "forecast": "no forecast result is carried: SIM_CMD is not the forecast, or no forecast run has finished yet",
 }
 
 
@@ -388,24 +399,115 @@ def meter(predicted, predicted_top, predicted_at, chain_seed):
 
 # ---- the simulation groups ------------------------------------------------------------------------
 
-def sim_groups(sim, netuids, horizons, block):
+def forecast_yield(cell, key, observed_4w):
+    """The cell with its 4-week yield after the price change (FF-SPEC section 7): key = net_yield_pct
+    (miners_hold) or est_yield_pct (miners_sell) = (100 + the row's observed 4-week yield) x p_H / p_0
+    - 100, with p_H / p_0 = 1 - price_drop_pct / 100. Null, with a reason, when either input is."""
+    out = dict(cell)
+    d = cell.get("price_drop_pct")
+    number = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)  # noqa: E731
+    if number(d) and number(observed_4w):
+        out[key] = (100.0 + observed_4w) * (1.0 - d / 100.0) - 100.0
+    else:
+        out[key] = None
+        if "reason" not in out:
+            out["reason"] = NO_OBSERVED_4W
+    return out
+
+
+def sim_groups(sim, netuids, horizons, block, observed_4w=None):
     """({netuid: sim group} or {} when the rows carry none, carried: bool).
 
     sim = the newest simulation result ({"sim_block", "subnets": {netuid text: {scenario: {h: obj}}}}),
     complete or with some horizons not reached yet, or None. A stale one (older than
     SIM_STALE_BLOCKS) is not carried. A row the run has no result for gets null values with a reason,
-    so that every row carries the same run and every configured horizon."""
+    so that every row carries the same run and every configured horizon. The forecast's scenarios
+    take their forecast names (FORECAST_NAMES: root = miners_hold, root-miner = miners_sell), in
+    that order, and their last horizon gains net_yield_pct / est_yield_pct (forecast_yield) from the
+    row's observed.yield_per_4week (observed_4w: {netuid: value or None})."""
     if sim is None or block - sim["sim_block"] > SIM_STALE_BLOCKS:
         return {}, False
-    scenarios = sorted({s for per in sim["subnets"].values() for s in per})
+    found = {s for per in sim["subnets"].values() for s in per}
+    scenarios = [s for s in FORECAST_NAMES if s in found] + sorted(found - set(FORECAST_NAMES))
     missing = {"alpha_yield_pct": None, "price_drop_pct": None,
                "reason": f"the simulation from block {sim['sim_block']} has no result for this subnet"}
+    last = str(max(horizons))
     out = {}
     for n in netuids:
         per = sim["subnets"].get(str(n)) or {}
-        out[n] = {s: {str(h): (per.get(s) or {}).get(str(h)) or dict(missing) for h in horizons}
-                  for s in scenarios}
+        group = {}
+        for s in scenarios:
+            cells = {str(h): dict((per.get(s) or {}).get(str(h)) or missing) for h in horizons}
+            name = FORECAST_NAMES.get(s, s)
+            if name in FORECAST_YIELD:
+                cells[last] = forecast_yield(cells[last], FORECAST_YIELD[name], (observed_4w or {}).get(n))
+            group[name] = cells
+        out[n] = group
     return out, True
+
+
+def forecast_meta(sim, horizons):
+    """meta.forecast (FF-SPEC section 7) of a carried forecast result, else None: run_id =
+    "<base block>-<step>-<the first 12 hex of sha256 of the scenario names joined by commas>"."""
+    fc = (sim or {}).get("forecast")
+    if not fc:
+        return None
+    names = list(fc["scenarios"])
+    return {"run_id": f"{sim['sim_block']}-{fc['step_k']}-{scenario_set_hash12(names)}",
+            "base_block": sim["sim_block"], "step_k": fc["step_k"], "mode": fc["mode"],
+            "seconds": float(sim["sim_s"]), "scenarios": names, "horizons": list(horizons)}
+
+
+def scenario_set_hash12(names):
+    return hashlib.sha256(",".join(names).encode()).hexdigest()[:12]
+
+
+# ---- the CSV beside the JSON -----------------------------------------------------------------------
+
+def sim_columns(horizons):
+    """The shared sim columns (FF-SPEC section 7), by their JSON path: scenario (miners_hold, miners_sell)
+    x horizon ascending x (price_drop_pct, alpha_yield_pct), then the last horizon's net_yield_pct and
+    est_yield_pct. 14 for three horizons."""
+    cols = [f"sim.{name}.{h}.{col}" for name in FORECAST_ORDER for h in horizons
+            for col in ("price_drop_pct", "alpha_yield_pct")]
+    return cols + [f"sim.{name}.{max(horizons)}.{FORECAST_YIELD[name]}" for name in FORECAST_ORDER]
+
+
+def csv_header(horizons):
+    """netuid, today's 15 keys, the shared sim columns, then block and sim.run_id."""
+    return ["netuid", *legacy.LEGACY_KEYS, *sim_columns(horizons), "block", "sim.run_id"]
+
+
+def csv_cell(x):
+    """A JSON value as CSV text: null = empty, a float as the shortest text that reads back the same
+    number (Python's repr, as json writes it), an integer as digits, text as it is."""
+    if x is None:
+        return ""
+    if isinstance(x, bool):
+        return "true" if x else "false"
+    if isinstance(x, (int, float)):
+        return json.dumps(x, allow_nan=False)
+    return str(x)
+
+
+def csv_bytes(doc, horizons):
+    """The CSV of a document built by build_doc: one line per row, in the JSON's order (ascending
+    price, then netuid), with the same values; the sim columns empty where the row has no forecast."""
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(csv_header(horizons))
+    run_id = ((doc.get("meta") or {}).get("forecast") or {}).get("run_id")
+    for key, row in doc.items():
+        if not (key.startswith("sn") and key[2:].isdigit() and isinstance(row, dict)):
+            continue
+        sim = row.get("sim") or {}
+        cells = []
+        for col in sim_columns(horizons):
+            _, name, h, field = col.split(".")
+            cells.append(((sim.get(name) or {}).get(h) or {}).get(field))
+        w.writerow([key[2:], *(csv_cell(row.get(k)) for k in legacy.LEGACY_KEYS), *map(csv_cell, cells),
+                    csv_cell(doc["block"]), csv_cell(run_id)])
+    return buf.getvalue().encode()
 
 
 def assemble_row(parts, nxt, sim_group):
@@ -488,6 +590,7 @@ def build_meta(*, info, counters, wall_seconds, version, horizons, sim, carried,
         "native_seed_sha12": seed_sha12,
         "native_step_s": None if step_s is None else round(step_s, 6),
         "native_spec_mismatch": None if spec_mismatch is None else dict(spec_mismatch),
+        "forecast": forecast_meta(sim, horizons) if carried else None,
         "stale": False,
         "stale_fix": None,
         "stale_reason": None,
@@ -568,6 +671,11 @@ def replace_file(path, data):
         except FileNotFoundError:
             pass
         raise
+
+
+def write_csv(out_dir, data):
+    """dtaostats.csv beside dtaostats.json: the rows of the newest block file, renamed into place."""
+    replace_file(os.path.join(out_dir, CSV_LATEST), data)
 
 
 def write_block(out_dir, block, data):

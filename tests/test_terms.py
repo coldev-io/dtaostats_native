@@ -186,8 +186,11 @@ def step(name):
         out = tempfile.mkdtemp(prefix=f"terms-{name}-", dir=os.environ.get("TMPDIR"))
         atexit.register(shutil.rmtree, out, True)
         seed = os.path.join(FIX, name, f"seed-{GOLDEN[name]}.json")
+        # the seed's own spec, named as the node's (NATIVE_NODE_SPEC): the binary then takes a fixture
+        # recorded before its runtime bump, as tests/golden.sh runs it
+        env = dict(os.environ, NATIVE_NODE_SPEC=str(read_json(seed)["spec_version"]))
         p = subprocess.run([os.environ["LOOP_TEST_REAL_BIN"], "step", seed, name, out], capture_output=True,
-                           stdin=subprocess.DEVNULL, timeout=300)
+                           stdin=subprocess.DEVNULL, timeout=300, env=env)
         assert p.returncode == 0, p.stderr.decode()[-500:]
         with open(os.path.join(out, f"s3-terms-{name}.json"), "rb") as f:
             data = f.read()

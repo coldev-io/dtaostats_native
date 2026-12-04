@@ -9,6 +9,10 @@ and it writes, at the end, <out_dir>/sim-b<block>.json:
    "subnets": {"<netuid>": {"<scenario>": {"<h>": {"alpha_yield_pct": number or null,
                                                    "price_drop_pct": number or null,
                                                    "reason": text, only when a value is null}}}}}
+With SIM_CMD empty (the default) the command is the forecast (forecast.py, FORECAST_STEP): it runs
+both sell scenarios, root and root-miner, and writes only that one final file, with both scenarios'
+cells and meta.forecast {step_k, mode, scenarios, seconds}; it writes no checkpoint, so its result
+is carried only once it is complete.
 Before that, as the run passes each horizon h, it writes a checkpoint <out_dir>/sim-b<block>.upto-<h>.json
 in the same shape with meta.complete false, meta.horizons the horizons reached so far (the cells
 of those only) and, from newer builds, meta.run_checks_pending (the end-of-run checks not run yet).
@@ -56,7 +60,7 @@ import subprocess
 import threading
 import time
 
-SCENARIOS = ("none", "root", "root_miner")
+SCENARIOS = ("none", "root", "root_miner", "root-miner")
 LATEST = "latest.json"
 NOT_REACHED = "not reached yet"
 # Every cell, when a run whose checkpoints were carried at a cold start ends without passing its end checks.
@@ -176,6 +180,14 @@ def parse_result(doc, horizons, block=None, complete=False):
     sim = {"sim_block": b, "subnets": out, "horizons_reached": sorted(reached)}
     if upto is not None and pending is not None:
         sim["run_checks_pending"] = list(pending)
+    fc = doc["meta"].get("forecast")
+    if fc is not None:  # the forecast's own meta (forecast.py): its step, engine and scenarios
+        step = fc.get("step_k") if isinstance(fc, dict) else None
+        if not (isinstance(step, int) and not isinstance(step, bool) and step >= 1
+                and fc.get("mode") in ("fast", "exact") and isinstance(fc.get("scenarios"), list)
+                and all(isinstance(x, str) for x in fc["scenarios"])):
+            raise BadResult("meta.forecast is malformed")
+        sim["forecast"] = {"step_k": step, "mode": fc["mode"], "scenarios": list(fc["scenarios"])}
     return sim
 
 
@@ -225,10 +237,11 @@ class SimRunner:
             saved = _strict_json(path)
             if not isinstance(saved, dict):
                 raise BadResult("it is not a JSON object")
-            sim = parse_result({"meta": {"sim_block": saved.get("sim_block"),
-                                         "complete": saved.get("complete"),
-                                         "horizons_reached": saved.get("horizons_reached")},
-                                "subnets": saved.get("subnets")}, self.horizons, complete=True)
+            meta = {"sim_block": saved.get("sim_block"), "complete": saved.get("complete"),
+                    "horizons_reached": saved.get("horizons_reached")}
+            if saved.get("forecast") is not None:
+                meta["forecast"] = saved["forecast"]
+            sim = parse_result({"meta": meta, "subnets": saved.get("subnets")}, self.horizons, complete=True)
             sim["sim_s"] = float(saved["sim_s"])
             sim["label"] = str(saved.get("label"))
             sim["complete"] = True  # only a complete result is saved
@@ -430,10 +443,13 @@ class SimRunner:
         return tail[-chars:] or "(no error output)"
 
     def _save(self, sim):
-        data = json.dumps({"complete": True,  # load() takes only a file marked complete
-                           "sim_block": sim["sim_block"], "sim_s": sim["sim_s"], "label": sim["label"],
-                           "horizons": list(self.horizons), "horizons_reached": sim["horizons_reached"],
-                           "subnets": sim["subnets"]},
+        saved = {"complete": True,  # load() takes only a file marked complete
+                 "sim_block": sim["sim_block"], "sim_s": sim["sim_s"], "label": sim["label"],
+                 "horizons": list(self.horizons), "horizons_reached": sim["horizons_reached"],
+                 "subnets": sim["subnets"]}
+        if sim.get("forecast") is not None:
+            saved["forecast"] = sim["forecast"]
+        data = json.dumps(saved,
                           sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         tmp = os.path.join(self.dir, f".{LATEST}.tmp-{os.getpid()}")
         with open(tmp, "wb") as f:

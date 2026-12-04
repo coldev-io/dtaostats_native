@@ -317,50 +317,6 @@
             "number",
             "null"
           ],
-          "description": "The validator alpha yield of one day (the validator alpha that the block-start hook of H+1 adds to PendingValidatorEmission, over the staked alpha at H). Null here, with its reason in meta.native_null_reasons.observed."
-        },
-        "yield_per_week": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "description": "7 days of yield_per_day. Null here, with its reason in meta.native_null_reasons.observed."
-        },
-        "yield_per_4week": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "description": "28 days of yield_per_day. Null here, with its reason in meta.native_null_reasons.observed."
-        },
-        "yield_per_year": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "description": "365.25 days of yield_per_day. Null here, with its reason in meta.native_null_reasons.observed."
-        },
-        "alpha_out_unburned": {
-          "type": "number",
-          "description": "Alpha: SubnetAlphaOut - AlphaAssets.AlphaBurned at H, two counters the chain never compares, so it can be below zero. The legacy alpha_held when ALPHA_HELD=unburned."
-        },
-        "alpha_burned_counter": {
-          "type": "number",
-          "description": "Alpha: AlphaAssets.AlphaBurned at H. The legacy alpha_burned when ALPHA_BURNED=counter."
-        },
-        "root_prop_stored": {
-          "type": "number",
-          "description": "Share 0..1: RootProp at H as the block-start hook stored it (U96F32 / 2^32). The legacy root_prop when ROOT_PROP=stored."
-        },
-        "burn_share": {
-          "type": "number",
-          "description": "Share: the subnet's own miner slot of SubnetEmissionWeights (as the U96F32 fraction the chain applies) x MinerBurned. The legacy burnpct when BURN_PCT=slot."
-        },
-        "yield_per_day": {
-          "type": [
-            "number",
-            "null"
-          ],
           "description": "Percent: 100 x 7200 x a / S0, the per-block validator alpha yield scaled to one day, from the step's emission terms. a: the validator alpha that the block-start hook of H+1 adds to PendingValidatorEmission (the validator slot less root's part). S0: the staked alpha base at H, SubnetAlphaOut less SubnetProtocolAlpha, AlphaAssets.AlphaBurned, the five pending amounts (owner cut, server, gamma, validator, root alpha) and the gamma allotted to other subnets and not yet converted. Null when the step could not give a or S0, or on a row whose S0 is not above 0, with its reason in meta.native_null_reasons.observed."
         },
         "yield_per_week": {
@@ -383,6 +339,22 @@
             "null"
           ],
           "description": "Percent: 100 x 7200 x a x 365.25 / S0, 365.25 days of yield_per_day, computed from a and S0 like it. Null when the step could not give a or S0, or on a row whose S0 is not above 0, with its reason in meta.native_null_reasons.observed."
+        },
+        "alpha_out_unburned": {
+          "type": "number",
+          "description": "Alpha: SubnetAlphaOut - AlphaAssets.AlphaBurned at H, two counters the chain never compares, so it can be below zero. The legacy alpha_held when ALPHA_HELD=unburned."
+        },
+        "alpha_burned_counter": {
+          "type": "number",
+          "description": "Alpha: AlphaAssets.AlphaBurned at H. The legacy alpha_burned when ALPHA_BURNED=counter."
+        },
+        "root_prop_stored": {
+          "type": "number",
+          "description": "Share 0..1: RootProp at H as the block-start hook stored it (U96F32 / 2^32). The legacy root_prop when ROOT_PROP=stored."
+        },
+        "burn_share": {
+          "type": "number",
+          "description": "Share: the subnet's own miner slot of SubnetEmissionWeights (as the U96F32 fraction the chain applies) x MinerBurned. The legacy burnpct when BURN_PCT=slot."
         },
         "tao_in_rao": {
           "$ref": "#/$defs/rao",
@@ -560,7 +532,7 @@
     "sim": {
       "type": "object",
       "minProperties": 1,
-      "description": "The carried simulation result, keyed by sell scenario: none (no claims, no miner sales), root, root_miner. This program runs none. A complete result (a run that exited 0 with its final file) stays carried until the next complete result replaces it. Only while none is held (a fresh start) is a running simulation's newest checkpoint carried, its unreached horizons null with the reason not reached yet; if that run ends without a final file, what was carried before it is put back, or, when that was nothing, every cell is null with a reason that the run's end checks did not pass.",
+      "description": "The carried simulation result. With SIM_CMD empty (the default) it is THE FORECAST, both sell scenarios from one run (meta.forecast): miners_hold (root sells its alpha dividends at each epoch drain, the validators keep their weights, the miners keep their alpha) and miners_sell (the same, and the miners sell their alpha at each drain); their last horizon also carries net_yield_pct / est_yield_pct. A complete result stays carried until the next complete result replaces it; the forecast is carried only once both scenarios are complete, and the first file waits for it. With another SIM_CMD (tests, checks) it is keyed by the simulate scenario it ran (none, root, root_miner, root-miner); only while no complete result is held is such a run's newest checkpoint carried, its unreached horizons null with the reason not reached yet; if that run ends without a final file, what was carried before it is put back, or, when that was nothing, every cell is null with a reason that the run's end checks did not pass.",
       "properties": {
         "none": {
           "$ref": "#/$defs/horizons"
@@ -569,6 +541,15 @@
           "$ref": "#/$defs/horizons"
         },
         "root_miner": {
+          "$ref": "#/$defs/horizons"
+        },
+        "miners_hold": {
+          "$ref": "#/$defs/horizons"
+        },
+        "miners_sell": {
+          "$ref": "#/$defs/horizons"
+        },
+        "root-miner": {
           "$ref": "#/$defs/horizons"
         }
       },
@@ -610,6 +591,20 @@
         "reason": {
           "type": "string",
           "description": "Why a value is null."
+        },
+        "net_yield_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "miners_hold, last horizon only: percent, (100 + the row's observed.yield_per_4week) x (1 - price_drop_pct / 100) - 100: the observed 4-week yield after the forecast price change."
+        },
+        "est_yield_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "miners_sell, last horizon only: the same formula on the miners_sell price drop."
         }
       },
       "additionalProperties": false
@@ -655,7 +650,8 @@
         "stale",
         "stale_fix",
         "stale_reason",
-        "stale_since"
+        "stale_since",
+        "forecast"
       ],
       "properties": {
         "block": {
@@ -1007,6 +1003,63 @@
             "null"
           ],
           "description": "The first block the file does not show: the block after the one the file shows."
+        },
+        "forecast": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "required": [
+            "run_id",
+            "base_block",
+            "step_k",
+            "mode",
+            "seconds",
+            "scenarios",
+            "horizons"
+          ],
+          "properties": {
+            "run_id": {
+              "type": "string",
+              "pattern": "^[0-9]+-[1-9][0-9]*-[0-9a-f]{12}$",
+              "description": "<base_block>-<step_k>-<the first 12 hex digits of sha256 of the scenario names joined by commas>: the same forecast run has the same id in every row, file and CSV."
+            },
+            "base_block": {
+              "type": "integer",
+              "description": "The block the forecast started from (= sim_block)."
+            },
+            "step_k": {
+              "type": "integer",
+              "description": "FORECAST_STEP: the step in blocks, at least 1; 1 = the exact engine."
+            },
+            "mode": {
+              "enum": [
+                "fast",
+                "exact"
+              ],
+              "description": "fast: the step engine (--engine fast); exact: every block."
+            },
+            "seconds": {
+              "type": "number",
+              "description": "Wall seconds of the forecast run, both scenarios."
+            },
+            "scenarios": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "The forecast's scenarios, in order."
+            },
+            "horizons": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "description": "The horizons in blocks."
+            }
+          },
+          "additionalProperties": false,
+          "description": "The forecast carried in the rows' sim group; null when none is carried (with its reason)."
         }
       },
       "additionalProperties": false

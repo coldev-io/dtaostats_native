@@ -470,7 +470,11 @@ class Loop:
             self.meter_total["equal"] += meter_now["equal"]
         self._check_saved_sim(H)
         sim_seed = self._sim_seed(seed, tmpdir, H) if self._sim_will_start() else None
-        groups, carried = document.sim_groups(self.sims.current, netuids, self.cfg.horizons, H)
+        if sim_seed is not None and self.cfg.forecast and self.sims.current is None:
+            self._first_forecast(sim_seed, H)
+            sim_seed = None  # this block's run has just finished; the next block starts the next one
+        observed_4w = {n: parts[n]["observed"].get("yield_per_4week") for n in netuids}
+        groups, carried = document.sim_groups(self.sims.current, netuids, self.cfg.horizons, H, observed_4w)
         rows = {n: document.assemble_row(parts[n], nxt[n], groups.get(n)) for n in netuids}
         text = document.undefined_text(undefined)
         if text != self.last_undefined:
@@ -486,9 +490,11 @@ class Loop:
             top_nulls=document.top_null_reasons(top_keys), row_nulls=document.row_null_reasons(parts),
             choices=self.cfg.chosen, spec_mismatch=self._mismatch_meta())
         t_render = self.clock()
-        data = document.render(document.build_doc(self.wall(), H, rows, top, meta, top_keys))
+        doc = document.build_doc(self.wall(), H, rows, top, meta, top_keys)
+        data = document.render(doc)
         t_write = self.clock()
         path = document.write_block(self.cfg.out_dir, H, data)
+        document.write_csv(self.cfg.out_dir, document.csv_bytes(doc, self.cfg.horizons))
         document.prune(self.cfg.out_dir, self.cfg.retention_blocks)
         log.debug("block %d written: %d bytes, render %.3f s, block file and latest file %.3f s", H, len(data),
                   t_write - t_render, self.clock() - t_write)
@@ -546,6 +552,23 @@ class Loop:
         except (OSError, ValueError, AttributeError):
             pass
         return cand, drained, step_s
+
+    def _first_forecast(self, sim_seed, H):
+        """The forecast's cold start (SIM_CMD empty): while no forecast result is carried, the first
+        file waits for the first forecast run, from its own block, so it carries every forecast cell.
+        A run that fails or passes SIM_MAX_SECONDS leaves the file without the forecast (sim in
+        meta.model_pending), with simrunner's WARN line; a stop request ends the wait."""
+        if not self.sims.start(sim_seed, H, node_spec=self._node_spec()):
+            return
+        t = self.clock()
+        log.info("block %d: computing the forecast before the file (FORECAST_STEP=%d)", H, self.cfg.forecast_step)
+        outcome = None
+        while self.sims.running and not self.stopping.is_set():
+            outcome = self.sims.poll()
+            if outcome in ("finished", "failed"):
+                break
+            self.stopping.wait(0.05)
+        log.info("block %d: the forecast %s in %.1f s", H, outcome or "was not waited for", self.clock() - t)
 
     def _sim_will_start(self):
         """True when this block would start a simulation (and so read its gamma add-on): one is on,
