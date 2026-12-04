@@ -113,9 +113,22 @@ fn simulation_runs_all_scenarios() {
     let horizons = sim::parse_horizons("1d,12h").unwrap();
     assert_eq!(horizons.iter().map(|h| h.blocks).collect::<Vec<_>>(), [3600, 7200]);
     let actors = sim::Actors::default();
-    let runs = crate::follow::run_scenarios(&base, &header, &horizons, &actors, &|runs: &[sim::Trajectory]| {
-        published.lock().unwrap().push(sim::forecast(0, &horizons, runs).from_block)
-    });
+    let progress = std::sync::Mutex::new(vec![]);
+    let runs = crate::follow::run_scenarios(
+        &base,
+        &header,
+        &horizons,
+        &actors,
+        &sim::Steps::exact(),
+        &|runs: &[sim::Trajectory]| published.lock().unwrap().push(sim::forecast(0, &horizons, runs).from_block),
+        &|blocks| progress.lock().unwrap().push(blocks),
+    );
+    // Progress comes every 900 blocks (for the ETA in the meta), never backwards.
+    let progress = progress.into_inner().unwrap();
+    assert!(progress.windows(2).all(|w| w[0] <= w[1]) && progress.contains(&900), "{progress:?}");
+    assert_eq!(progress.last(), Some(&7200));
+    assert_eq!(crate::report::eta_seconds(30.0, 900, 7200), Some(210.0));
+    assert_eq!(crate::report::eta_seconds(30.0, 0, 7200), None);
     assert_eq!(
         *published.lock().unwrap(),
         vec![vec![Some(0), None], vec![Some(0), Some(0)]],
@@ -136,13 +149,50 @@ fn simulation_runs_all_scenarios() {
     assert!(f.est_yield_4w.is_none(), "no 4-week values from a 1-day run");
     assert_eq!(forecast.from_block, [Some(from), Some(from)]);
 
-    // A later run that reached only 12 h replaces that and keeps the older 1-day values.
-    let mut merged = sim::Forecast { from_block: vec![Some(1), Some(1)], ..forecast.clone() };
-    merged.subnets.get_mut(&u16::from(netuid)).unwrap().net_yield = Some(0.5);
-    let newer = sim::Forecast { from_block: vec![Some(9), None], ..forecast.clone() };
-    merged.update(&newer);
-    assert_eq!(merged.from_block, [Some(9), Some(1)]);
-    assert_eq!(merged.subnets[&u16::from(netuid)].net_yield, Some(0.5));
+    // Complete: every horizon reached; a run that stopped early is not.
+    assert!(forecast.complete());
+    assert_eq!(forecast.block(), Some(from));
+    let partial = sim::Forecast { from_block: vec![Some(9), None], ..forecast.clone() };
+    assert!(!partial.complete());
+}
+
+#[test]
+fn step_schedules_parse_and_align() {
+    let s = sim::Steps::parse("1@1d, 10@7d, 120").unwrap();
+    assert_eq!(s.parts, vec![(1, 7200), (10, 7 * 7200), (120, u32::MAX)]);
+    assert_eq!(s.label(), "1@1d,10@7d,120");
+    assert!(sim::Steps::parse("1").unwrap().is_exact() && !s.is_exact());
+    for bad in ["", "7", "1@1d", "10@7d,1@1d,30", "0", "1@x,10"] {
+        assert!(sim::Steps::parse(bad).is_err(), "{bad:?}");
+    }
+    // Steps end on multiples of themselves, stop at checkpoints and schedule changes.
+    let s = sim::Steps::parse("60").unwrap();
+    assert_eq!(s.step_at(0, &[7200], 9_650_423), 60 - 9_650_423 % 60);
+    assert_eq!(s.step_at(37, &[7200], 9_650_460), 60);
+    assert_eq!(s.step_at(7190, &[7200], 9_657_600), 10);
+    let s = sim::Steps::parse("1@1d,120").unwrap();
+    assert_eq!(s.step_at(7199, &[50_400], 1_000_000), 1);
+    assert_eq!(s.step_at(7200, &[50_400], 1_000_000), 120 - 1_000_000 % 120);
+    assert_eq!(sim::Steps::exact().step_at(5, &[10], 77), 1);
+}
+
+#[test]
+fn stepped_simulation_stays_close_to_per_block() {
+    // One day of a fresh subnet, per block and in 60-block steps: the emission and the
+    // price EMAs of a step stand for 60 blocks, epochs keep their blocks.
+    let (mut ext, header, netuid) = small_chain();
+    let base = flat::base_from(&mut ext).expect("flat copy");
+    let none = &|_: &sim::Trajectory| {};
+    let actors = sim::Actors::default();
+    let day = sim::BLOCKS_PER_DAY;
+    let price = |steps: &sim::Steps| {
+        let t = sim::simulate(FlatExt::new(base.clone()), &header, &[day], sim::Scenario::Hold, &actors, steps, none);
+        assert_eq!(t.blocks, day);
+        t.samples[&day][&u16::from(netuid)].0
+    };
+    let (p1_parsed, p1, p60) = (price(&sim::Steps::parse("1").unwrap()), price(&sim::Steps::exact()), price(&sim::Steps::parse("60").unwrap()));
+    assert_eq!(p1_parsed, p1, "a one-block schedule is the per-block run");
+    assert!((p60 / p1 - 1.0).abs() < 0.01, "price {p1} vs {p60}");
 }
 
 #[test]
@@ -177,7 +227,7 @@ fn run_actors<R>(
     let mut cast = ext.execute_with(|| actors.start());
     let mut h = header.clone();
     for _ in 0..blocks {
-        h = ext.execute_with(|| sim::next_block_with(&h, |n| cast.in_block(n)));
+        h = ext.execute_with(|| sim::next_block_with(&h, |n| cast.in_block(n, 1)));
         ext.commit();
     }
     (ext.execute_with(inspect), cast)
@@ -539,7 +589,7 @@ fn json_has_the_python_backend_layout() {
     let meta = report::Meta {
         block_hash: format!("{:?}", header.hash()),
         spec_version: 1,
-        forecast_running_from: vec![],
+        forecast_runs: vec![],
         json_extras: true,
         horizons: sim::parse_horizons(sim::DEFAULT_HORIZONS).unwrap(),
     };
@@ -598,7 +648,7 @@ fn stale_output_fails_the_health_check() {
     let meta = report::Meta {
         block_hash: format!("{:?}", header.hash()),
         spec_version: 1,
-        forecast_running_from: vec![],
+        forecast_runs: vec![],
         json_extras: false,
         horizons: vec![],
     };
@@ -692,10 +742,10 @@ fn root_sell_scenario_sells_queued_root_dividends() {
     let base = flat::base_from(&mut ext).expect("flat copy");
     let none = &|_: &sim::Trajectory| {};
     let actors = sim::Actors::default();
-    let sell = sim::simulate(FlatExt::new(base.clone()), &header, &[50], sim::Scenario::RootSell, &actors, none);
+    let sell = sim::simulate(FlatExt::new(base.clone()), &header, &[50], sim::Scenario::RootSell, &actors, &sim::Steps::exact(), none);
     assert!(sell.root_sold_tao > 0.0, "root dividends sold: {}", sell.root_sold_tao);
     assert!(!sell.root_stalled);
-    let hold = sim::simulate(FlatExt::new(base), &header, &[50], sim::Scenario::Hold, &actors, none);
+    let hold = sim::simulate(FlatExt::new(base), &header, &[50], sim::Scenario::Hold, &actors, &sim::Steps::exact(), none);
     assert_eq!(hold.root_sold_tao, 0.0);
     let (p_sell, _) = sell.samples[&50][&u16::from(netuid)];
     let (p_hold, _) = hold.samples[&50][&u16::from(netuid)];

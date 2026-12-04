@@ -1,0 +1,116 @@
+diff --git a/src/integer.rs b/src/integer.rs
+index 7104f38..5c0d709 100644
+--- a/src/integer.rs
++++ b/src/integer.rs
+@@ -270,6 +270,36 @@ impl SafeInt {
+         precision: u32,
+         scale: &SafeInt,
+         max_iters: Option<usize>,
++    ) -> Option<SafeInt> {
++        #[cfg(feature = "std")]
++        {
++            let key = (base_numerator.0.clone(), base_denominator.0.clone(), exponent_numerator.0.clone(),
++                exponent_denominator.0.clone(), precision, scale.0.clone(), max_iters);
++            if let Some(v) = POW_CACHE.with(|c| c.borrow().get(&key).cloned()) {
++                return v;
++            }
++            let v = Self::pow_ratio_scaled_uncached(base_numerator, base_denominator, exponent_numerator,
++                exponent_denominator, precision, scale, max_iters);
++            POW_CACHE.with(|c| {
++                let mut c = c.borrow_mut();
++                if c.len() >= 1 << 16 { c.clear(); }
++                c.insert(key, v.clone());
++            });
++            return v;
++        }
++        #[cfg(not(feature = "std"))]
++        Self::pow_ratio_scaled_uncached(base_numerator, base_denominator, exponent_numerator,
++            exponent_denominator, precision, scale, max_iters)
++    }
++
++    fn pow_ratio_scaled_uncached(
++        base_numerator: &SafeInt,
++        base_denominator: &SafeInt,
++        exponent_numerator: &SafeInt,
++        exponent_denominator: &SafeInt,
++        precision: u32,
++        scale: &SafeInt,
++        max_iters: Option<usize>,
+     ) -> Option<SafeInt> {
+         if base_denominator.is_zero() || exponent_denominator.is_zero() {
+             return None;
+@@ -345,12 +375,7 @@ impl SafeInt {
+         let guard_factor = BigInt::from_biguint(Sign::Plus, guard_factor_uint.clone());
+         let internal_scale = BigInt::from_biguint(Sign::Plus, internal_scale_uint.clone());
+ 
+-        let ln_half = ln1p_fixed(
+-            &(-(&internal_scale >> 1usize)),
+-            &internal_scale,
+-            &guard_factor,
+-            max_iters,
+-        );
++        let ln_half = ln_half_fixed(&internal_scale, &guard_factor, max_iters);
+         let ln_two = -ln_half;
+ 
+         // Compute ln(base_num) - ln(base_den) using normalized mantissas near 1.0 for better
+@@ -500,12 +525,7 @@ impl SafeInt {
+         let internal_scale = BigInt::from_biguint(Sign::Plus, internal_scale_uint.clone());
+ 
+         // ln(2) via ln1p_fixed(-1/2)
+-        let ln_half = ln1p_fixed(
+-            &(-(&internal_scale >> 1usize)),
+-            &internal_scale,
+-            &guard_factor,
+-            max_iters,
+-        );
++        let ln_half = ln_half_fixed(&internal_scale, &guard_factor, max_iters);
+         let ln_two = -ln_half;
+ 
+         // ln(base) using normalized mantissa (same helper as ratio version)
+@@ -561,12 +581,7 @@ impl SafeInt {
+             let internal_scale = BigInt::from_biguint(Sign::Plus, internal_scale_uint.clone());
+             let default_max_iters = DEFAULT_MAX_ITERS.min(internal_precision as usize + 128);
+             let max_iters = max_iters.unwrap_or(default_max_iters).max(1);
+-            let ln_half = ln1p_fixed(
+-                &(-(&internal_scale >> 1usize)),
+-                &internal_scale,
+-                &guard_factor,
+-                max_iters,
+-            );
++            let ln_half = ln_half_fixed(&internal_scale, &guard_factor, max_iters);
+             let ln_two = -ln_half;
+ 
+             let value_uint = self.0.to_biguint()?;
+@@ -598,6 +613,32 @@ impl SafeInt {
+     }
+ }
+ 
++
++// dtaostats-native: results are deterministic functions of their inputs, so they are
++// computed once per thread. ln(1/2) is a constant per precision; whole pow results are
++// kept for repeated identical inputs (bounded; cleared when full). Bit-identical output.
++#[cfg(feature = "std")]
++std::thread_local! {
++    static LN_HALF_CACHE: core::cell::RefCell<std::collections::HashMap<(u64, u64, usize), BigInt>> = Default::default();
++    static POW_CACHE: core::cell::RefCell<std::collections::HashMap<(BigInt, BigInt, BigInt, BigInt, u32, BigInt, Option<usize>), Option<SafeInt>>> = Default::default();
++}
++
++/// ln(1 + x) at x = -1/2, i.e. -ln 2: a constant per (scale, guard, max_iters), computed once.
++fn ln_half_fixed(internal_scale: &BigInt, guard_factor: &BigInt, max_iters: usize) -> BigInt {
++    #[cfg(feature = "std")]
++    {
++        let key = (internal_scale.bits(), guard_factor.bits(), max_iters);
++        if let Some(v) = LN_HALF_CACHE.with(|c| c.borrow().get(&key).cloned()) {
++            return v;
++        }
++        let v = ln1p_fixed(&(-(internal_scale >> 1usize)), internal_scale, guard_factor, max_iters);
++        LN_HALF_CACHE.with(|c| c.borrow_mut().insert(key, v.clone()));
++        v
++    }
++    #[cfg(not(feature = "std"))]
++    ln1p_fixed(&(-(internal_scale >> 1usize)), internal_scale, guard_factor, max_iters)
++}
++
+ fn gcd_biguint(mut a: BigUint, mut b: BigUint) -> BigUint {
+     while !b.is_zero() {
+         let r = &a % &b;

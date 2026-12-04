@@ -1,10 +1,16 @@
 # Build: official Rust image, same toolchain as rust-toolchain.toml.
 FROM rust:1.89-bookworm AS build
+# Use the image's own toolchain ($RUST_VERSION, 1.89.x) rather than letting rustup fetch
+# the "1.89" channel of rust-toolchain.toml again: no static.rust-lang.org at build time.
+ENV RUSTUP_TOOLCHAIN=$RUST_VERSION
 RUN apt-get update \
  && apt-get install -y --no-install-recommends clang libclang-dev protobuf-compiler \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
+# The subtensor release and safe-bigmath at their pinned commits, with the two small
+# patches in patches/ (DESIGN.md, "Patched dependencies"); git is in the base image.
+RUN scripts/vendor_patched.sh
 # The runtime is linked natively; its wasm blob is not needed.
 ENV SKIP_WASM_BUILD=1
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

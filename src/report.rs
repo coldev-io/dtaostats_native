@@ -25,12 +25,71 @@ const ONE_YEAR: u64 = pallet_subtensor::staking::lock::ONE_YEAR;
 pub struct Meta {
     pub block_hash: String,
     pub spec_version: u32,
-    /// Start blocks of the forecasts still running.
-    pub forecast_running_from: Vec<u64>,
+    /// The forecast runs in flight.
+    pub forecast_runs: Vec<RunProgress>,
     /// Every per-subnet key in dtaostats.json, not only [`JSON_CORE`].
     pub json_extras: bool,
     /// The configured forecast horizons (they name the forecast keys).
     pub horizons: Vec<Horizon>,
+}
+
+/// A forecast run in flight: where it started and how far it is.
+#[derive(Clone, Debug)]
+pub struct RunProgress {
+    pub from_block: u64,
+    pub started: std::time::Instant,
+    /// Blocks every scenario has simulated.
+    pub simulated: u32,
+    /// Its time steps (`Steps::label`).
+    pub steps: String,
+}
+
+/// Seconds until `target` blocks are simulated, at the pace so far (`None` before the
+/// first progress report).
+pub fn eta_seconds(elapsed: f64, simulated: u32, target: u32) -> Option<f64> {
+    if simulated >= target {
+        return Some(0.0);
+    }
+    (simulated > 0).then(|| (elapsed / f64::from(simulated) * f64::from(target - simulated)).round())
+}
+
+/// Per horizon of the document: `done` (its columns are filled, from `from_block`), or
+/// `running` (the newest run in flight is simulating it; `eta_seconds` until its columns
+/// can be shown, `null` until the run's first progress report), or `waiting` (no run).
+fn forecast_status(forecast: Option<&Forecast>, meta: &Meta) -> Value {
+    let newest = meta.forecast_runs.iter().max_by_key(|r| r.from_block);
+    meta.horizons
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let status = match (forecast.and_then(|f| *f.from_block.get(i)?), newest) {
+                (Some(b), _) => json!({"status": "done", "from_block": b}),
+                (None, Some(r)) => json!({
+                    "status": "running",
+                    "from_block": r.from_block,
+                    "eta_seconds": eta_seconds(r.started.elapsed().as_secs_f64(), r.simulated, h.blocks),
+                }),
+                (None, None) => json!({"status": "waiting"}),
+            };
+            (h.label.clone(), status)
+        })
+        .collect::<Map<String, Value>>()
+        .into()
+}
+
+/// The newest run in flight: the next forecast to be shown.
+fn forecast_next(meta: &Meta) -> Value {
+    let longest = meta.horizons.last().map_or(0, |h| h.blocks);
+    match meta.forecast_runs.iter().max_by_key(|r| r.from_block) {
+        Some(r) => json!({
+            "from_block": r.from_block,
+            "steps": r.steps,
+            "simulated_days": (f64::from(r.simulated) / BLOCKS_PER_DAY * 100.0).round() / 100.0,
+            "elapsed_seconds": r.started.elapsed().as_secs(),
+            "eta_seconds": eta_seconds(r.started.elapsed().as_secs_f64(), r.simulated, longest),
+        }),
+        None => Value::Null,
+    }
 }
 
 /// Per-subnet keys of dtaostats.json by default, in this order (the shared output
@@ -95,6 +154,24 @@ pub fn json_view(doc: &Value) -> Value {
         out.insert(k.clone(), Value::Object(m));
     }
     Value::Object(out)
+}
+
+/// The scenario behind each group of forecast columns.
+fn scenarios() -> Value {
+    json!({
+        "root_sells": {
+            "columns": ["yield_per_<h>", "price_drop_<h>", "net_yield_per_<longest>", "locked_increase_per_block"],
+            "sales": "root dividends are sold as they reach the beta baskets",
+        },
+        "hold": {
+            "columns": ["price_drop_<longest>_no_root_sell", "net_yield_per_<longest>_no_root_sell"],
+            "sales": "none",
+        },
+        "root_and_miners_sell": {
+            "columns": ["est_yield_per_<longest>", "yield_4wpct"],
+            "sales": "root dividends, and miners sell their incentive after each epoch",
+        },
+    })
 }
 
 /// Budget (TAO) of the takeover-simulation columns `TH` .. `underwater`.
@@ -300,17 +377,28 @@ pub fn dtaostats_json(s: &Snapshot, forecast: Option<&Forecast>, meta: &Meta) ->
             "generator": concat!("dtaostats-native ", env!("CARGO_PKG_VERSION")),
             "block_hash": meta.block_hash,
             "spec_version": meta.spec_version,
-            "simulation_step_blocks": 1,
+            // the forecast's time steps: chain blocks per simulated block, "1@1d,10@7d,30"
+            // = every block for a day, 10-block steps to day 7, then 30 (DESIGN.md, Time steps)
+            "forecast_steps": forecast.map(|f| f.steps.clone()),
+            "simulation_step_blocks": forecast.and_then(|f| f.steps.parse::<u32>().ok()),
             "simulation_days": meta.horizons.last().map(|h| f64::from(h.blocks) / BLOCKS_PER_DAY),
-            "simulation_from_block": forecast.and_then(|f| *f.from_block.last()?),
+            "simulation_from_block": forecast.and_then(|f| f.block()),
             "horizons": meta.horizons.iter().map(|h| h.label.as_str()).collect::<Vec<_>>(),
-            // the Python backend's single start block: here the oldest one in use
-            "forecast_block": forecast.and_then(|f| f.from_block.iter().flatten().min().copied()),
-            // per horizon: the block its columns were simulated from; null = pending
+            // true: every horizon's columns are filled, all from one run started at
+            // forecast_block. false: only the first run's finished horizons are
+            // (forecast_status says which, and when the others come).
+            "forecast_complete": forecast.is_some_and(|f| f.complete()),
+            "forecast_status": forecast_status(forecast, meta),
+            "forecast_next": forecast_next(meta),
+            "forecast_block": forecast.and_then(|f| f.block()),
+            "forecast_age_blocks": forecast.and_then(|f| f.block()).map(|b| s.block.saturating_sub(b)),
+            "forecast_seconds": forecast.map(|f| (f.seconds * 10.0).round() / 10.0),
             "forecast_from_block": meta.horizons.iter().enumerate().map(|(i, h)| {
                 (h.label.clone(), json!(forecast.and_then(|f| *f.from_block.get(i)?)))
             }).collect::<Map<String, Value>>(),
-            "forecast_running_from_blocks": meta.forecast_running_from,
+            "forecast_running_from_blocks": meta.forecast_runs.iter().map(|r| r.from_block).collect::<Vec<_>>(),
+            // which sales each forecast column assumes (no other trading in any of them)
+            "forecast_scenarios": scenarios(),
             // true once the chain runs a runtime this build does not embed (see mark_stale)
             "stale": false,
             "choices": choices(),

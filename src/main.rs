@@ -39,9 +39,23 @@ struct ActorArgs {
     #[arg(long, env = "DTAOSTATS_TAO_USD")]
     // (A string: compose passes an empty value for "unset".)
     tao_usd: Option<String>,
+    /// Forecast time steps: chain blocks per simulated block, a divisor of 360 (default
+    /// 30), or a schedule of STEP@UNTIL items and a last STEP ("1@1d,30": every block for
+    /// a day, then 30-block steps). "1": every block, exactly as the chain (3 h for 28
+    /// days instead of about one). DESIGN.md, "Time steps".
+    #[arg(long, env = "DTAOSTATS_FORECAST_STEPS", default_value = sim::DEFAULT_STEPS)]
+    steps: String,
 }
 
 impl ActorArgs {
+    fn steps(&self) -> Result<sim::Steps, String> {
+        // (Compose passes an empty value for "default".)
+        let text = if self.steps.trim().is_empty() { sim::DEFAULT_STEPS } else { self.steps.as_str() };
+        let steps = sim::Steps::parse(text)?;
+        log::info!("forecast time steps: {}", steps.label());
+        Ok(steps)
+    }
+
     fn parse(&self) -> Result<sim::Actors, String> {
         let tao_usd = match self.tao_usd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(s) => Some(s.parse::<f64>().map_err(|_| format!("bad TAO/USD price {s:?}"))?),
@@ -121,8 +135,9 @@ enum Cmd {
         /// variable).
         #[arg(long, env = "DTAOSTATS_JSON_EXTRAS", value_parser = clap::builder::BoolishValueParser::new())]
         json_extras: bool,
-        /// Start a new forecast run every this many minutes (runs overlap).
-        #[arg(long, env = "DTAOSTATS_FORECAST_EVERY", default_value_t = 60)]
+        /// Start a new forecast run every this many minutes (runs overlap). 0: as often
+        /// as `--forecast-jobs` runs allow, i.e. the last run's duration / jobs, staggered.
+        #[arg(long, env = "DTAOSTATS_FORECAST_EVERY", default_value_t = 0)]
         forecast_every: u64,
         /// At most this many forecast runs at a time (3 cores each). 0: as many as the
         /// machine's cores allow, keeping 2 for following the chain, at most 4.
@@ -138,8 +153,8 @@ enum Cmd {
         #[command(flatten)]
         actors: ActorArgs,
     },
-    /// Per-block trace of one subnet's root dividends (accrual, epoch, basket queue,
-    /// basket credit, sale) in the root-sells scenario, as CSV on stdout.
+    /// Per-block (per-step with `--steps`) trace of one subnet's root dividends (accrual,
+    /// epoch, basket queue, basket credit, sale) in the root-sells scenario, as CSV.
     TraceRoot {
         #[command(flatten)]
         state: chain::StateArgs,
@@ -224,6 +239,7 @@ async fn run(cmd: Cmd) -> Result<(), String> {
         }
         Cmd::Report { state, horizons, days, out, json_extras, actors } => {
             let horizons = pick_horizons(&horizons, days)?;
+            let steps = actors.steps()?;
             let mut actors = actors.parse()?;
             let t = Instant::now();
             let (mut ext, _) = chain::load(&state).await?;
@@ -237,28 +253,24 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             let meta = report::Meta {
                 block_hash: format!("{:?}", sp_runtime::traits::Header::hash(&ext.header)),
                 spec_version: node_subtensor_runtime::VERSION.spec_version,
-                forecast_running_from: vec![],
+                forecast_runs: vec![],
                 json_extras,
                 horizons: horizons.clone(),
             };
-            report::write(&out, &report::dtaostats_json(&snapshot, None, &meta))?;
+            // One write, with the complete forecast (DESIGN.md, "Publishing").
             let forecast = if !horizons.is_empty() {
                 let header = ext.header.clone();
                 let base = flat::base_from(&mut ext)?;
                 drop(ext);
                 let t = Instant::now();
                 let from = u64::from(header.number);
-                let partial = |runs: &[sim::Trajectory]| {
-                    let f = sim::forecast(from, &horizons, runs);
-                    let meta = report::Meta { forecast_running_from: vec![from], ..meta.clone() };
-                    if let Err(e) = report::write(&out, &report::dtaostats_json(&snapshot, Some(&f), &meta)) {
-                        log::warn!("{e}");
-                    }
-                };
-                let runs = follow::run_scenarios(&base, &header, &horizons, &actors, &partial);
+                let runs = follow::run_scenarios(&base, &header, &horizons, &actors, &steps, &|_: &[sim::Trajectory]| {}, &|_| {});
                 let longest = horizons.last().map_or("", |h| h.label.as_str());
                 log::info!("simulated {longest} x {} scenarios in {:.0?}", runs.len(), t.elapsed());
-                Some(sim::forecast(from, &horizons, &runs))
+                let mut f = sim::forecast(from, &horizons, &runs);
+                f.steps = steps.label();
+                f.seconds = t.elapsed().as_secs_f64();
+                Some(f)
             } else {
                 None
             };
@@ -279,8 +291,9 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             metadata_hash::check()?;
             let horizons = pick_horizons(&horizons, days)?;
             let schedule = follow::Schedule {
+                steps: actors.steps()?,
                 actors: actors.parse()?,
-                every: std::time::Duration::from_secs(60 * forecast_every),
+                every: (forecast_every > 0).then(|| std::time::Duration::from_secs(60 * forecast_every)),
                 jobs: match forecast_jobs {
                     0 => {
                         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -290,11 +303,11 @@ async fn run(cmd: Cmd) -> Result<(), String> {
                 },
             };
             let labels: Vec<&str> = horizons.iter().map(|h| h.label.as_str()).collect();
-            log::info!(
-                "forecast horizons [{}]: a run every {forecast_every} min, at most {} at a time",
-                labels.join(", "),
-                schedule.jobs
-            );
+            let every = match forecast_every {
+                0 => "as often as the runs allow".to_string(),
+                m => format!("a run every {m} min"),
+            };
+            log::info!("forecast horizons [{}]: {every}, at most {} at a time", labels.join(", "), schedule.jobs);
             let archive = archive_dir.filter(|d| !d.is_empty()).map(PathBuf::from);
             let output = report::Output { dir: out, json_extras, archive, keep: archive_keep };
             follow::serve(state, output, horizons, schedule).await?
@@ -304,16 +317,18 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             follow::verify(state, blocks).await?
         }
         Cmd::TraceRoot { state, netuid, blocks, actors } => {
+            let steps = actors.steps()?;
             let mut actors = actors.parse()?;
             let (mut ext, _) = chain::load(&state).await?;
             chain::add_registration_history_from(&mut actors, &state.rpc, &mut ext).await;
             let header = ext.header.clone();
             let flat = flat::FlatExt::new(flat::base_from(&mut ext)?);
             drop(ext);
-            print!("{}", sim::trace_root_dividends(flat, &header, netuid.map(Into::into), blocks, &actors));
+            print!("{}", sim::trace_root_dividends(flat, &header, netuid.map(Into::into), blocks, &actors, &steps));
         }
         Cmd::MetadataHash => println!("{}", metadata_hash::compute()?),
         Cmd::Backtest { state, days, out, actors } => {
+            let steps = actors.steps()?;
             let mut actors = actors.parse()?;
             let mut ext = chain::load(&state).await?.0;
             chain::add_registration_history_from(&mut actors, &state.rpc, &mut ext).await;
@@ -326,7 +341,7 @@ async fn run(cmd: Cmd) -> Result<(), String> {
                 let meta = report::Meta {
                     block_hash: format!("simulated {day} days from {from}"),
                     spec_version: node_subtensor_runtime::VERSION.spec_version,
-                    forecast_running_from: vec![],
+                    forecast_runs: vec![],
                     json_extras: true,
                     horizons: vec![],
                 };
@@ -365,7 +380,7 @@ async fn run(cmd: Cmd) -> Result<(), String> {
             };
             let mut flat = flat;
             write(0, &mut flat);
-            sim::simulate_hold(flat, &header, days, &actors, write);
+            sim::simulate_hold(flat, &header, days, &actors, &steps, write);
         }
         Cmd::Health { out, max_behind } => {
             let now = std::time::SystemTime::now()

@@ -41,6 +41,9 @@ pub const BLOCKS_PER_DAY: u32 = 7_200;
 /// The forecast horizons of the original page.
 pub const DEFAULT_HORIZONS: &str = "1d,7d,28d";
 
+/// The default forecast time step schedule ([`Steps`]).
+pub const DEFAULT_STEPS: &str = "30";
+
 /// A forecast horizon: its label as configured ("7d", "12h") and its length in blocks.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Horizon {
@@ -105,6 +108,86 @@ pub fn parse_horizons(text: &str) -> Result<Vec<Horizon>, String> {
     Ok(out.into_values().collect())
 }
 
+/// The forecast's time step: how many chain blocks one simulated block stands for, as a
+/// schedule over the forecast ("1@1d,10@7d,30": every block for the first day, 10-block
+/// steps up to day 7, 30-block steps after that; "1": every block, exactly as the chain).
+///
+/// A simulated block of step K is a real block of the runtime (every hook, the actors,
+/// the scenarios' sales) whose block number and timestamp advance by K and whose block
+/// emission is K blocks' worth (TAO and every subnet's alpha: the one-function runtime
+/// patch `patches/pallet-subtensor-step.patch`); the per-block moving averages (moving
+/// prices, the registration burn decay) are advanced K times. Epochs stay real and keep
+/// their cadence (DESIGN.md, "Time steps").
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Steps {
+    /// (step, until block) pairs, ascending; the last one applies to the end.
+    pub parts: Vec<(u32, u32)>,
+}
+
+impl Steps {
+    #[cfg(test)]
+    pub fn exact() -> Self {
+        Steps { parts: vec![(1, u32::MAX)] }
+    }
+
+    #[cfg(test)]
+    pub fn is_exact(&self) -> bool {
+        self.parts.iter().all(|&(s, _)| s == 1)
+    }
+
+    /// "1@1d,10@7d,30": STEP@UNTIL items, the last without UNTIL (units as horizons).
+    pub fn parse(text: &str) -> Result<Steps, String> {
+        let mut parts = vec![];
+        let items: Vec<&str> = text.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
+        if items.is_empty() {
+            return Err("empty forecast step schedule".into());
+        }
+        for (i, item) in items.iter().enumerate() {
+            let bad = || format!("bad forecast step {item:?}: use STEP@UNTIL items and a last STEP, e.g. 1@1d,10@7d,30, each STEP a divisor of 360");
+            let (step, until) = match item.split_once('@') {
+                Some((s, u)) => (s, Some(u)),
+                None => (*item, None),
+            };
+            // A divisor of 360: the runtime acts every 360 blocks (emission gate bar), and
+            // steps end on multiples of themselves.
+            let step: u32 = step.trim().parse().ok().filter(|&s| s >= 1 && 360 % s == 0).ok_or_else(bad)?;
+            let until = match until {
+                Some(u) if i + 1 < items.len() => parse_horizons(u).map_err(|_| bad())?.first().ok_or_else(bad)?.blocks,
+                None if i + 1 == items.len() => u32::MAX,
+                _ => return Err(bad()),
+            };
+            if parts.last().is_some_and(|&(_, u)| u >= until) {
+                return Err(bad());
+            }
+            parts.push((step, until));
+        }
+        Ok(Steps { parts })
+    }
+
+    /// The step after `done` blocks, from block `block`: never past the next checkpoint in
+    /// `marks`, and ending on a multiple of the step, so that every block number the
+    /// runtime acts on in multiples of 360 (and of any divisor of it) is still executed.
+    pub fn step_at(&self, done: u32, marks: &[u32], block: u32) -> u32 {
+        let step = self.parts.iter().find(|&&(_, until)| done < until).map_or(1, |&(s, _)| s);
+        let next_mark = marks.iter().copied().find(|&m| m > done).unwrap_or(u32::MAX);
+        let next_change = self.parts.iter().map(|&(_, u)| u).find(|&u| u > done).unwrap_or(u32::MAX);
+        let aligned = step - block % step;
+        aligned.min(next_mark - done).min(next_change - done).max(1)
+    }
+
+    /// As written in `meta.forecast_steps`: "1@1d,10@7d,30".
+    pub fn label(&self) -> String {
+        let blocks = |b: u32| {
+            if b % BLOCKS_PER_DAY == 0 { format!("{}d", b / BLOCKS_PER_DAY) } else { format!("{b}b") }
+        };
+        self.parts
+            .iter()
+            .map(|&(s, u)| if u == u32::MAX { s.to_string() } else { format!("{s}@{}", blocks(u)) })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
 type Swap = pallet_subtensor_swap::Pallet<Runtime>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -133,19 +216,41 @@ pub fn next_block(parent: &Header) -> Header {
 
 /// Execute one block: the timestamp inherent, then `actions(block number)` (the actors'
 /// calls, inside the block as their extrinsics would be), then finalization.
+#[cfg(test)]
 pub fn next_block_with(parent: &Header, actions: impl FnOnce(u64)) -> Header {
-    let slot = u64::from(pallet_aura::CurrentSlot::<Runtime>::get()) + 1;
+    next_step_with(parent, 1, false, actions)
+}
+
+/// One simulated block standing for `step` chain blocks ([`Steps`]): block number, slot
+/// and timestamp advance by `step`, the runtime's block emission is `step` blocks' worth
+/// (the step patch), the price EMAs move `step` blocks' worth and it may run the epochs of
+/// `step` blocks; with `burn_decay` the registration burn price decays `step` times. The
+/// other basket flushes of the step are [`rest_of_step`]. `step` = 1 is exactly
+/// [`next_block_with`].
+pub fn next_step_with(parent: &Header, step: u32, burn_decay: bool, actions: impl FnOnce(u64)) -> Header {
+    let slot = u64::from(pallet_aura::CurrentSlot::<Runtime>::get()) + u64::from(step);
     let digest = Digest {
         logs: vec![DigestItem::PreRuntime(AURA_ENGINE_ID, Slot::from(slot).encode())],
     };
     let header = Header::new(
-        parent.number + 1,
+        parent.number + step,
         Default::default(),
         Default::default(),
         parent.hash(),
         digest,
     );
+    // The hooks run with the step set: the block emission is `step` blocks' worth and the
+    // price EMAs move as `step` updates at this block's prices would (the step patch).
+    pallet_subtensor::sim_step::set(u64::from(step));
     Executive::initialize_block(&header);
+    pallet_subtensor::sim_step::set(1);
+    // The registration burn price decays once per block in the hook; it matters only to
+    // registrations, so with that actor the other step - 1 decays are run here.
+    if burn_decay {
+        for _ in 1..step {
+            SubtensorModule::update_registration_prices_for_networks();
+        }
+    }
 
     let timestamp = UncheckedExtrinsic::new_bare(RuntimeCall::Timestamp(
         pallet_timestamp::Call::set { now: slot * SLOT_MS },
@@ -156,6 +261,57 @@ pub fn next_block_with(parent: &Header, actions: impl FnOnce(u64)) -> Header {
     }
     actions(u64::from(header.number));
     Executive::finalize_block()
+}
+
+/// The rest of a step after its block `n`: the basket flushes of its other step - 1
+/// blocks, and in the root-sells scenarios (`root`) the sale of what was credited.
+///
+/// The flush credits one hotkey's queued root dividends per block, in the block's hook;
+/// a credit is admitted only while the spot price is close enough to the fast moving
+/// price (`basket_dividend_reference_value`). On chain the flushes meet, on average, the
+/// gap that the sales every 10 blocks open and the moving price closes. In a step the gap
+/// is smallest after the step's moving-price update and largest after its one sale, so
+/// half of the step's flushes run before the sale and half after it. They stop once the
+/// queue has been gone through (what the step's epochs queued is credited in one go).
+/// With `step` = 1 this is the sale alone, as per block.
+fn rest_of_step(step: u32, n: u64, mut root: Option<&mut RootSellers>) {
+    // Up to `count` flushes; true once the cursor has gone through the queue.
+    let flushes = |count: u32, root: &mut Option<&mut RootSellers>| {
+        for _ in 0..count {
+            if let Some(root) = root.as_deref_mut() {
+                root.before_flush();
+            }
+            SubtensorModule::flush_pending_basket_deposits_block();
+            if let Some(root) = root.as_deref_mut() {
+                root.after_flush();
+            }
+            if st::PendingBasketFlushCursor::<Runtime>::get().is_none() {
+                return true;
+            }
+        }
+        false
+    };
+    let rest = step - 1;
+    let (mut before_sale, mut wrapped) = (0, false);
+    if rest > 0 {
+        // One flush per queued hotkey goes through the queue.
+        let mut hotkeys = 0u32;
+        let mut last: Option<AccountId> = None;
+        for (hotkey, _) in st::PendingBasketDeposits::<Runtime>::iter_keys() {
+            if last.as_ref() != Some(&hotkey) {
+                hotkeys += 1;
+                last = Some(hotkey);
+            }
+        }
+        before_sale = rest.min(hotkeys) / 2;
+        wrapped = flushes(before_sale, &mut root);
+    }
+    if let Some(root) = root.as_deref_mut() {
+        root.sell(n, step);
+    }
+    if !wrapped {
+        flushes(rest - before_sale, &mut root);
+    }
 }
 
 /// The chain's actors that keep acting in the simulated blocks besides the runtime's hooks
@@ -267,7 +423,8 @@ pub(crate) struct ActorSet {
 
 impl ActorSet {
     /// Inside block `n`, after its inherents.
-    pub(crate) fn in_block(&mut self, n: u64) {
+    /// Inside block `n`, after its inherents; the block stands for `step` chain blocks.
+    pub(crate) fn in_block(&mut self, n: u64, step: u32) {
         if let Some(o) = self.oracle.as_mut() {
             o.in_block(n);
         }
@@ -275,7 +432,7 @@ impl ActorSet {
             w.in_block(n);
         }
         if let Some(r) = self.registrations.as_mut() {
-            r.in_block(n);
+            r.in_block(step);
         }
     }
 
@@ -399,11 +556,11 @@ impl Registrants {
         self.subnets.iter().map(|(_, r, _, _)| r).sum::<f64>() * f64::from(BLOCKS_PER_DAY)
     }
 
-    fn in_block(&mut self, _n: u64) {
+    fn in_block(&mut self, step: u32) {
         use frame_support::traits::fungible::Mutate;
         for i in 0..self.subnets.len() {
             let (netuid, rate, _, price) = self.subnets[i];
-            self.subnets[i].2 += rate;
+            self.subnets[i].2 += rate * f64::from(step);
             while self.subnets[i].2 >= 1.0 {
                 if u64::from(SubtensorModule::get_burn(netuid)) > price {
                     // Too dear for now: the next registration waits for the price to decay.
@@ -783,9 +940,16 @@ impl RootSellers {
         u64::from(SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(hotkey, escrow, netuid))
     }
 
-    /// Remember the escrow stake of the hotkey the flush will process in this block
-    /// (same cursor walk as the pallet).
+    /// Before a block: remember the escrow stake of the hotkey its flush will process.
     fn before_block(&mut self) {
+        self.last_taken.clear();
+        self.last_sold.clear();
+        self.before_flush();
+    }
+
+    /// Remember the escrow stake of the hotkey the next flush will process (same cursor
+    /// walk as the pallet).
+    fn before_flush(&mut self) {
         self.escrow.get_or_insert_with(SubtensorModule::get_beta_escrow_account_id);
         let mut keys = match st::PendingBasketFlushCursor::<Runtime>::get() {
             Some(raw) => st::PendingBasketDeposits::<Runtime>::iter_keys_from(raw),
@@ -802,9 +966,8 @@ impl RootSellers {
         }
     }
 
-    fn after_block(&mut self, n: u64) {
-        self.last_taken.clear();
-        self.last_sold.clear();
+    /// Take out of the escrow what the flush credited to the watched hotkey.
+    fn after_flush(&mut self) {
         if !self.watched.is_empty() {
             self.flushes += 1;
         }
@@ -834,7 +997,11 @@ impl RootSellers {
                 self.flushes
             );
         }
-        if n % ROOT_SELL_EVERY == 0 {
+    }
+
+    /// Every ROOT_SELL_EVERY chain blocks (with steps: at the step that passes one).
+    fn sell(&mut self, n: u64, step: u32) {
+        if n / ROOT_SELL_EVERY > (n - u64::from(step)) / ROOT_SELL_EVERY {
             for (netuid, alpha) in std::mem::take(&mut self.owed) {
                 let tao = metrics::sell_alpha(netuid, alpha, false);
                 self.sold_tao += tao;
@@ -857,6 +1024,7 @@ pub fn trace_root_dividends(
     netuid: Option<NetUid>,
     blocks: u32,
     actors: &Actors,
+    steps: &Steps,
 ) -> String {
     let rao = |a: u64| a as f64 / 1e9;
     let ours = move |n: NetUid| netuid.is_none_or(|m| m == n);
@@ -871,16 +1039,30 @@ pub fn trace_root_dividends(
     let mut root = RootSellers::default();
     let mut out = String::from(
         "block,pending_alpha,accrued_alpha,to_queue_alpha,queued_alpha,credited_alpha,sold_alpha,\
-         accrued_tao,credited_tao,sold_tao\n",
+         accrued_tao,credited_tao,sold_tao,price\n",
     );
     let mut parent = header.clone();
     let mut before = ext.execute_with(pending);
-    for _ in 0..blocks {
+    let netuids: Vec<NetUid> = ext.execute_with(|| {
+        SubtensorModule::get_all_subnet_netuids().into_iter().filter(|n| !n.is_root()).collect()
+    });
+    let mut cadence = EpochCadence::default();
+    let mut done = 0;
+    while done < blocks {
+        let step = steps.step_at(done, &[blocks], parent.number);
+        done += step;
         let row = ext.execute_with(|| {
-            let n = u64::from(parent.number) + 1;
+            let n = u64::from(parent.number) + u64::from(step);
             root.before_block();
-            parent = next_block_with(&parent, |n| cast.in_block(n));
-            root.after_block(n);
+            if step > 1 {
+                cadence.before_step(&netuids, step);
+            }
+            parent = next_step_with(&parent, step, actors.registrations, |n| cast.in_block(n, step));
+            root.after_flush();
+            rest_of_step(step, n, Some(&mut root));
+            if step > 1 {
+                cadence.after_step(n, step);
+            }
             let now = pending();
             // Per subnet: an epoch drains the pending amount into the queue.
             let (mut accrued, mut accrued_tao, mut to_queue) = (0, 0.0, 0);
@@ -907,8 +1089,10 @@ pub fn trace_root_dividends(
                 .iter()
                 .filter(|(m, _)| ours(**m))
                 .fold((0, 0.0), |(a, t), (_, (sa, st))| (a + sa, t + st));
+            // The traced subnet's spot price (empty for totals).
+            let price = netuid.map(|m| format!("{:.9}", spot(m))).unwrap_or_default();
             format!(
-                "{n},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{accrued_tao:.9},{credited_tao:.9},{sold_tao:.9}\n",
+                "{n},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{accrued_tao:.9},{credited_tao:.9},{sold_tao:.9},{price}\n",
                 rao(pending_sum),
                 rao(accrued),
                 rao(to_queue),
@@ -921,6 +1105,47 @@ pub fn trace_root_dividends(
         out += &row;
     }
     out
+}
+
+/// Keeps every subnet's epoch on its chain cadence when a simulated block stands for
+/// several chain blocks. The scheduler fires an epoch at the first block at least
+/// `tempo` after the last one; with steps that block can lie up to `step - 1` blocks
+/// past the due one, and the next epoch would be due that much later. After a step in
+/// which an epoch ran, its `LastEpochBlock` is set back to the block it was due at, so
+/// the epochs of the forecast fall at the chain's blocks (to within one step) and their
+/// number over a horizon is the chain's. The per-block epoch cap (`MaxEpochsPerBlock`)
+/// is scaled by the step, as the step holds that many blocks' epochs.
+#[derive(Default)]
+struct EpochCadence {
+    cap: Option<u8>,
+    due: Vec<(NetUid, u64)>,
+}
+
+impl EpochCadence {
+    fn before_step(&mut self, netuids: &[NetUid], step: u32) {
+        let cap = *self.cap.get_or_insert_with(SubtensorModule::get_max_epochs_per_block);
+        let scaled = u32::from(cap).saturating_mul(step).min(u32::from(u8::MAX)) as u8;
+        st::MaxEpochsPerBlock::<Runtime>::put(scaled);
+        self.due = netuids
+            .iter()
+            .map(|&n| {
+                let last = st::LastEpochBlock::<Runtime>::get(n);
+                (n, last.saturating_add(u64::from(st::Tempo::<Runtime>::get(n))))
+            })
+            .collect();
+    }
+
+    fn after_step(&mut self, n: u64, step: u32) {
+        for (netuid, due) in std::mem::take(&mut self.due) {
+            let fired = st::LastEpochBlock::<Runtime>::get(netuid) == n;
+            if fired && due < n && due + u64::from(step) > n {
+                st::LastEpochBlock::<Runtime>::insert(netuid, due);
+            }
+        }
+        if let Some(cap) = self.cap {
+            st::MaxEpochsPerBlock::<Runtime>::put(cap);
+        }
+    }
 }
 
 /// Spot prices and staker yields along one simulated trajectory.
@@ -939,7 +1164,11 @@ pub struct Trajectory {
     pub root_stalled: bool,
 }
 
-/// Called with the trajectory so far after each checkpoint (horizon).
+/// Blocks between the progress reports of [`simulate`] (3 hours of chain time).
+const PROGRESS_EVERY: u32 = 900;
+
+/// Called with the trajectory so far after each checkpoint (horizon, with a new sample)
+/// and every [`PROGRESS_EVERY`] blocks (`blocks` advanced, no new sample).
 pub type OnCheckpoint<'a> = &'a (dyn Fn(&Trajectory) + Sync);
 
 /// Simulate up to the longest of `marks` (blocks, ascending) on `ext`, starting after
@@ -950,6 +1179,7 @@ pub fn simulate(
     marks: &[u32],
     scenario: Scenario,
     actors: &Actors,
+    steps: &Steps,
     on_checkpoint: OnCheckpoint,
 ) -> Trajectory {
     let days = marks.last().copied().unwrap_or(0).div_ceil(BLOCKS_PER_DAY);
@@ -962,6 +1192,8 @@ pub fn simulate(
     let (probe, mut cast, mut sellers, mut root) = ext.execute_with(|| {
         (StakeProbe::new(&netuids), actors.start(), MinerSellers::new(&netuids), RootSellers::default())
     });
+    let epoch_index = || netuids.iter().map(|&n| st::SubnetEpochIndex::<Runtime>::get(n)).collect::<Vec<_>>();
+    let epochs_at_start = ext.execute_with(epoch_index);
     let sample = |probe: &StakeProbe| {
         netuids
             .iter()
@@ -975,16 +1207,21 @@ pub fn simulate(
     let total = marks.last().copied().unwrap_or(0);
     let mut parent = header.clone();
     let mut done = 0;
+    let mut cadence = EpochCadence::default();
     while done < total {
+        let step = steps.step_at(done, marks, parent.number);
         parent = ext.execute_with(|| {
-            let n = u64::from(parent.number) + 1;
+            let n = u64::from(parent.number) + u64::from(step);
             if miners_sell {
                 sellers.before_block(n);
             }
             if root_sells {
                 root.before_block();
             }
-            let header = next_block_with(&parent, |n| cast.in_block(n));
+            if step > 1 {
+                cadence.before_step(&netuids, step);
+            }
+            let header = next_step_with(&parent, step, actors.registrations, |n| cast.in_block(n, step));
             for (netuid, hotkey) in cast.take_new_neurons() {
                 if miners_sell {
                     sellers.add(netuid, hotkey);
@@ -994,21 +1231,19 @@ pub fn simulate(
                 sellers.after_block(n);
             }
             if root_sells {
-                root.after_block(n);
+                root.after_flush();
+            }
+            rest_of_step(step, n, root_sells.then_some(&mut root));
+            if step > 1 {
+                cadence.after_step(n, step);
             }
             header
         });
         // One block per commit: the overlay stays small, which keeps reads fast.
         ext.commit();
-        done += 1;
-        if marks.contains(&done) {
-            traj.samples.insert(done, ext.execute_with(|| sample(&probe)));
-            traj.tao_locked.insert(done, ext.execute_with(metrics::total_tao_locked));
-            traj.blocks = done;
-            traj.seconds = started.elapsed().as_secs_f64();
-            on_checkpoint(&traj);
-        }
-        if done % BLOCKS_PER_DAY == 0 {
+        let before = done;
+        done += step;
+        if done / BLOCKS_PER_DAY > before / BLOCKS_PER_DAY {
             let day = done / BLOCKS_PER_DAY;
             log::info!(
                 "sim [{}]: day {day}/{days} (block #{}), {:.0?} elapsed",
@@ -1016,6 +1251,19 @@ pub fn simulate(
                 parent.number,
                 started.elapsed()
             );
+        }
+        // Progress (every 3 hours of chain time) for the ETA in the output's meta.
+        if done / PROGRESS_EVERY > before / PROGRESS_EVERY && !marks.contains(&done) {
+            traj.blocks = done;
+            traj.seconds = started.elapsed().as_secs_f64();
+            on_checkpoint(&traj);
+        }
+        if marks.contains(&done) {
+            traj.samples.insert(done, ext.execute_with(|| sample(&probe)));
+            traj.tao_locked.insert(done, ext.execute_with(metrics::total_tao_locked));
+            traj.blocks = done;
+            traj.seconds = started.elapsed().as_secs_f64();
+            on_checkpoint(&traj);
         }
     }
     log::info!(
@@ -1027,6 +1275,15 @@ pub fn simulate(
         sellers.sold_tao
     );
     log::info!("sim [{}]: actors: {}", scenario.name(), cast.summary());
+    let epochs: Vec<u64> = ext.execute_with(epoch_index).iter().zip(&epochs_at_start).map(|(b, a)| b - a).collect();
+    let idle: Vec<String> = netuids.iter().zip(&epochs).filter(|(_, e)| **e == 0).map(|(n, _)| n.to_string()).collect();
+    log::info!(
+        "sim [{}]: {} epochs on {} subnets; without an epoch: [{}]",
+        scenario.name(),
+        epochs.iter().sum::<u64>(),
+        netuids.len(),
+        idle.join(", ")
+    );
     traj.root_sold_tao = root.sold_tao;
     traj.root_stalled = root.stalled();
     traj.blocks = total;
@@ -1042,14 +1299,34 @@ pub fn simulate_hold<S: State>(
     header: &Header,
     days: u32,
     actors: &Actors,
+    steps: &Steps,
     mut at_day: impl FnMut(u32, &mut S),
 ) {
     let started = Instant::now();
+    let netuids: Vec<NetUid> = ext.execute_with(|| {
+        SubtensorModule::get_all_subnet_netuids().into_iter().filter(|n| !n.is_root()).collect()
+    });
     let mut cast = ext.execute_with(|| actors.start());
+    let mut cadence = EpochCadence::default();
+    let marks: Vec<u32> = (1..=days).map(|d| d * BLOCKS_PER_DAY).collect();
     let mut parent = header.clone();
-    for done in 1..=days * BLOCKS_PER_DAY {
-        parent = ext.execute_with(|| next_block_with(&parent, |n| cast.in_block(n)));
+    let mut done = 0;
+    while done < days * BLOCKS_PER_DAY {
+        let step = steps.step_at(done, &marks, parent.number);
+        parent = ext.execute_with(|| {
+            let n = u64::from(parent.number) + u64::from(step);
+            if step > 1 {
+                cadence.before_step(&netuids, step);
+            }
+            let header = next_step_with(&parent, step, actors.registrations, |n| cast.in_block(n, step));
+            rest_of_step(step, n, None);
+            if step > 1 {
+                cadence.after_step(n, step);
+            }
+            header
+        });
         ext.commit();
+        done += step;
         if done % BLOCKS_PER_DAY == 0 {
             let day = done / BLOCKS_PER_DAY;
             log::info!(
@@ -1081,62 +1358,32 @@ pub struct SubnetForecast {
     pub est_yield_4w: Option<f64>,
 }
 
-/// Forecast columns, possibly from different runs: each horizon is taken from the
-/// newest run that reached it.
+/// The forecast columns of one run: every horizon and scenario simulated from one block.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Forecast {
     pub horizons: Vec<Horizon>,
-    /// Per horizon: the block its run started from (`None`: not available yet).
+    /// Per horizon: the block its run started from (`None`: not reached).
     pub from_block: Vec<Option<u64>>,
     pub subnets: BTreeMap<u16, SubnetForecast>,
     /// Change of the total TAO locked up to the shortest horizon, per block (root sells).
     pub locked_increase_per_block: Option<f64>,
+    /// The run's time step schedule ([`Steps::label`]).
+    #[serde(default)]
+    pub steps: String,
+    /// Wall-clock seconds the run took.
+    #[serde(default)]
+    pub seconds: f64,
 }
 
 impl Forecast {
-    /// Take over the horizons `newer` has; keep the others.
-    pub fn update(&mut self, newer: &Forecast) {
-        if self.horizons != newer.horizons {
-            *self = newer.clone();
-            return;
-        }
-        // (Overlapping runs: never replace a horizon by one simulated from an older state.)
-        let fresh: Vec<usize> = (0..newer.horizons.len())
-            .filter(|&i| newer.from_block[i].is_some() && newer.from_block[i] >= self.from_block[i])
-            .collect();
-        if fresh.is_empty() {
-            return;
-        }
-        let longest = newer.horizons.len() - 1;
-        let four_weeks = newer.horizons.iter().position(|h| h.blocks == 28 * BLOCKS_PER_DAY);
-        // Subnets come and go: the newer run has the current set.
-        self.subnets.retain(|n, _| newer.subnets.contains_key(n));
-        for (&netuid, new) in &newer.subnets {
-            let old = self.subnets.entry(netuid).or_insert_with(|| SubnetForecast {
-                yield_h: vec![None; newer.horizons.len()],
-                price_drop_h: vec![None; newer.horizons.len()],
-                ..Default::default()
-            });
-            for &i in &fresh {
-                old.yield_h[i] = new.yield_h[i];
-                old.price_drop_h[i] = new.price_drop_h[i];
-            }
-            if fresh.contains(&longest) {
-                old.net_yield = new.net_yield;
-                old.est_yield = new.est_yield;
-                old.price_drop_hold = new.price_drop_hold;
-                old.net_yield_hold = new.net_yield_hold;
-            }
-            if four_weeks.is_some_and(|i| fresh.contains(&i)) {
-                old.est_yield_4w = new.est_yield_4w;
-            }
-        }
-        for &i in &fresh {
-            self.from_block[i] = newer.from_block[i];
-        }
-        if fresh.contains(&0) {
-            self.locked_increase_per_block = newer.locked_increase_per_block;
-        }
+    /// Every horizon reached by every scenario.
+    pub fn complete(&self) -> bool {
+        !self.horizons.is_empty() && self.from_block.iter().all(Option::is_some)
+    }
+
+    /// The block the run started from.
+    pub fn block(&self) -> Option<u64> {
+        self.from_block.iter().flatten().min().copied()
     }
 }
 

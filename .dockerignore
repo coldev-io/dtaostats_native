@@ -4,3 +4,4 @@ out
 .git
 *.snap
 **/__pycache__
+vendor

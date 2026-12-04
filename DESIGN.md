@@ -112,36 +112,30 @@ share of the hotkeys that earned dividends at the last epoch (`TotalHotkeyAlpha 
 TotalHotkeySharesV2`). This includes compounding, validator takes, child/parent splits
 and anything else the epoch does.
 
-#### Publishing: horizons as they complete, overlapping runs
+#### Publishing: one complete forecast per document
 
-A 28-day run takes hours (Timings), however fast a block gets: it is 201,600 blocks of
-the chain's own work, one after the other. Two things keep the columns fresh anyway:
+* **First output at once.** `serve` writes the document as soon as the state is loaded:
+  current metrics, and the forecast columns `null` until the first run has them.
+  `meta.forecast_complete` is `false` then, and `meta.forecast_status` gives each
+  horizon as `done` (with the block its columns were simulated from), `running` (with
+  `eta_seconds` at the run's pace so far) or `waiting`. The first run's horizons appear
+  one by one as all three scenarios reach each (Timings: 1 day after ~3 minutes).
+* **Then only complete forecasts.** Once a run has every horizon, the document shows it
+  (`forecast_complete: true`), all columns from that one run (`forecast_block`,
+  `forecast_steps`, `forecast_age_blocks`). It is kept until the next complete run
+  replaces it in one piece: no column goes back to `null`, and no document mixes runs.
+  `meta.forecast_next` shows the run in flight and its ETA; the log prints the same
+  (`forecast from #N: 3.00 of 28 days simulated after 9.1 min, done in ~52 min`).
+* **Runs back to back.** By default (`DTAOSTATS_FORECAST_EVERY=0`) a new run starts
+  every (last run's duration / `DTAOSTATS_FORECAST_JOBS`), staggered, from the newest
+  imported state; one at a time until the first is done. Each run takes 3 cores.
+  A fixed interval in minutes can be set instead.
+* **Restarts.** The last complete forecast is saved next to the state cache and shown
+  again at once after a restart if it started at most 1800 blocks (6 h) before the
+  loaded state and used the same horizons and time steps.
 
-* **Each horizon is published when it is ready.** The three scenario threads report
-  every horizon (`--horizons`, default 1, 7, 28 days; any list of blocks, minutes,
-  hours, days or weeks, named as in the Python backend); once all three have passed
-  one, its columns are written. The 1-day columns appear ~8 minutes after a run starts, the 1-week columns
-  after ~51 minutes, the 4-week ones after ~3 hours. `meta.forecast_from_block` gives, per horizon, the block it was
-  simulated from (`null` while pending).
-* **Runs overlap.** `serve` starts a new run every `DTAOSTATS_FORECAST_EVERY` minutes
-  (60) from the newest imported state, up to `DTAOSTATS_FORECAST_JOBS` at a time (default: as many as the cores allow,
-  at most 4). Each
-  run takes 3 cores. With 3-4 runs in flight every horizon, the 4-week one
-  included, is replaced hourly; each value is then at most one run old.
-  `meta.forecast_running_from_blocks` lists the runs in flight. A horizon is never
-  replaced by one simulated from an older state.
-
-The published forecast is saved next to the state cache and reloaded on restart if
-less than a day old. So a restart shows the previous forecast at once, not hours of
-`null`. RPC errors (node restarted, connection lost) are retried with a backoff of 2 s
-to 60 s; the forecast runs, which work on their own copy of the state, carry on.
-
-Tested with `serve --days 1 --forecast-every 4 --forecast-jobs 2` against a lite node:
-first output 2 min 20 s after start (full state fetch), the 1-day horizon of the first
-run published after 482 s and then every ~4 minutes from newer states; after a
-restart, current metrics and the saved forecast were written within 14 s; with the node
-stopped for 45 s, `serve` retried, resumed importing, and the run in flight published
-its horizon on time.
+RPC errors (node restarted, connection lost) are retried with a backoff of 2 s to 60 s;
+the forecast runs, which work on their own copy of the state, carry on.
 
 Shared prefixes were considered: the scenarios diverge at the first root sale
 (block 10) and the first miner sale (first epoch), so sharing their common start
@@ -157,6 +151,42 @@ delta map) and runs the runtime through the same `sp_state_machine::Ext` (overla
 storage transactions, iteration). Roots are reported as zero. The test
 `flat_backend_matches_trie_backend` checks that 800 blocks on both backends leave
 identical pallet storage.
+
+#### Time steps
+
+Per block, a 28-day forecast is 201,600 blocks of the runtime's own work one after the
+other, ~3 hours however the blocks are run. The forecast instead produces blocks that
+each stand for `K` chain blocks (`--steps` / `DTAOSTATS_FORECAST_STEPS`: one number, or a
+schedule such as `1@1d,120`, every block for a day and 120-block steps after; `1` is
+per block, exactly the chain). A step is one real block of the runtime, with all its
+hooks, numbered `K` after its parent (slot and timestamp too), and:
+
+* **emission:** the block emission is `K` blocks' worth (step patch, Patched
+  dependencies below), so issuance, the subnets' TAO and alpha injection, chain buys and
+  the pending emissions grow as over `K` blocks;
+* **moving prices:** the slow, fast and gamma price EMAs move `K` updates' worth toward
+  the block's price (`1 - (1 - w)^K`, step patch);
+* **epochs stay real:** every subnet's epoch runs at its own tempo, on the block that
+  holds its due block, with its own Yuma and weights; after the step the scheduler's
+  `LastEpochBlock` is set back to the due block, so the number of epochs over a horizon
+  is the chain's (2,650 in the first simulated day at `K = 120` against 2,663 per
+  block). The per-block epoch cap holds `K` blocks' epochs (step patch for the
+  Null-consensus cap);
+* **basket flush:** the hook flushes one hotkey; the step's other `K - 1` flushes run
+  after the block until the queue has been gone through, half before the step's root
+  sale and half after it (a credit is admitted only while the spot price is near its
+  fast moving price, and the sales open that gap: this way the flushes meet it at its
+  average, as on chain);
+* **sales and actors:** the root sellers sell once per step what was credited, the
+  miners sell after each epoch, the oracle feeds and validators set or commit weights
+  on their own periods (at the first step that reaches them); with the registrations
+  actor, the burn price decays `K` times and registrations come at `K` times the rate;
+* **block-number events:** steps end on multiples of `K`, and `K` divides 360, so every
+  block the runtime acts on by block number (the emission gate's bar every 360 blocks)
+  is still produced.
+
+What a step cannot reproduce is the order of events inside its `K` blocks; the
+measured effect is in Accuracy, "Time steps against per-block".
 
 ### Actors in the forecast
 
@@ -538,6 +568,47 @@ the runs: each scenario is one thread, so a run uses 3 cores and following the c
 less than one; `DTAOSTATS_FORECAST_JOBS=0` sizes the runs to the cores the container
 gets (`available_parallelism`, which honours a `cpus` limit).
 
+## Changes in chain logic
+
+The tool's answer to "the chain changed" is a version bump, not a code change. The
+metrics, the forecast and the block import all call the runtime crate of the deployed
+release (`node-subtensor-runtime` at its tag): every pallet function, storage item and
+hook is subtensor's own code, compiled natively. Nothing here restates chain logic, so
+nothing here can drift from it. A new release is taken in by
+`scripts/bump_subtensor.py vNNN` (below): pins, `[patch]` tables and lock file from the
+release itself, two builds, tests. 497 → 498 took 3 min 26 s on 32 cores, changed four
+generated files and no line of code, and the result re-executed live v498 blocks with
+every state root matching. Code changes are needed only when a release renames or
+removes an item this tool reads, and then the build fails at each such place. Each
+imported block's state-root check then proves that the build and the chain agree.
+
+### Patched dependencies
+
+Two dependencies are built from a checkout with a small patch, both kept in `patches/`
+and applied by `scripts/vendor_patched.sh` (the Dockerfile runs it before the build;
+`.cargo/config.toml` points cargo at `vendor/`, which is not in git). The script fetches
+the pinned commits, checks them and applies the patches; `bump_subtensor.py` moves the
+subtensor pin with the release and stops if a patch no longer applies.
+
+* `pallet-subtensor-step.patch` (4 files, 51 lines added, 6 changed) adds the forecast's time step
+  (Time steps, above): a thread-local `sim_step` that is 1 unless a forecast thread sets
+  it, used at four places: the block emission (`get_block_emission_for_issuance`,
+  times the step), the three price moving averages (`update_moving_price`,
+  `update_fast_moving_price`, `update_gamma_price`: the weight of `step` updates,
+  `1 - (1 - w)^step`), and the per-block epoch cap while a Null-consensus subnet is due
+  (`epoch_schedule_for_block`: at most `step` instead of 1). At step 1 every one of them
+  returns the release's own value, so block import and step-1 forecasts are the release,
+  bit for bit. Proof: the patched build re-executes live blocks with every state root
+  matching (`verify`, and `serve` checks each imported block), and its `report
+  --horizons 1d --steps 1` JSON is byte-identical to that of the unpatched build
+  (Accuracy, "Time steps against per-block").
+* `safe-bigmath-ln2-cache.patch` speeds up the swap's fixed-point power function, which
+  every swap and swap quote calls (53 % of a simulated block): `ln(1/2)` is computed once
+  per precision instead of on every call, and results are memoized per thread (a pure
+  function of its arguments, the cache is cleared at 65,536 entries). Outputs are
+  unchanged: safe-bigmath's own tests pass with the patch, and forecasts with and without
+  it are byte-identical. A simulated block went from 66.7-68.4 ms to 40.9 ms.
+
 ## Merging subtensor upgrades
 
 The crate depends on the release by tag; `scripts/bump_subtensor.py vNNN` derives
@@ -640,6 +711,71 @@ builds of the actor code (commits a43ff5f and b9539e4, which give identical back
 HEAD pins v498.
 
 ## Accuracy
+
+### Time steps against per-block
+
+The default 30-block steps against the same build per block (`--steps 1`), from the same
+state (finney #9650423, full snapshot), every subnet, all three scenarios; absolute
+differences in percentage points (`scripts/forecast_diff.py REF CAND --markdown`).
+
+1 day (per block 354 s, steps 178 s, both runs sharing the machine with others):
+
+| key | subnets | median | p95 | max | largest (per block / steps) |
+| --- | --- | --- | --- | --- | --- |
+| `yield_per_day` | 132 | 0.0003 | 0.0013 | 0.0040 | sn57 0.980/0.984, sn131 0.773/0.777, sn133 1.271/1.274 |
+| `price_drop_one_day` | 132 | 0.0014 | 0.3321 | 3.1523 | sn78 21.174/24.326, sn47 18.869/20.279, sn131 15.971/16.584 |
+| `net_yield_per_day` | 132 | 0.0012 | 0.3335 | 3.1592 | sn78 -20.988/-24.147, sn47 -18.531/-19.946, sn131 -15.321/-15.936 |
+| `est_yield_per_day` | 132 | 0.0033 | 0.4621 | 2.0485 | sn131 -19.168/-17.120, sn78 -20.148/-19.199, sn47 -17.466/-18.340 |
+| `price_drop_one_day_no_root_sell` | 132 | 0.0000 | 0.0001 | 0.0015 | sn76 0.888/0.890, sn97 0.131/0.132, sn80 -1.147/-1.146 |
+| `net_yield_per_day_no_root_sell` | 132 | 0.0003 | 0.0013 | 0.0036 | sn57 0.903/0.907, sn131 0.703/0.706, sn133 1.055/1.058 |
+
+ACCURACY_7D_28D
+
+**Where the steps differ, and why.** The hold scenario (`*_no_root_sell`) and the
+yields agree to hundredths of a point. The differences concentrate on the root-sells
+columns of the few subnets whose price falls ~20 % a day under root selling (sn78,
+sn47, sn131/132). There the root dividends reach the sellers through the basket flush,
+whose credits are admitted only while the spot price is within a band of its fast
+moving price; the sales themselves open that gap. Whether a given credit is admitted is
+a threshold decision, and with steps the gap at each flush is that of the step's
+average rather than of each block. The amount sold over a day is the same within 4 %
+(785 τ with 30-block steps against 759 τ per block), but on those subnets more of it
+comes early, and the one-day drop differs by up to 3 points (sn78: 21.2 % per block,
+24.3 % with steps). The same sensitivity is visible per block: the small change in how
+the sellers count credits (below) moved sn47's one-day drop by 0.37 points.
+
+Larger steps were measured too (1 day, p95 / max of `price_drop_one_day`): 10 blocks
+0.08 / 1.7, 30 blocks 0.33 / 3.2, 120 blocks 0.27 / 3.9, 360 blocks 0.14 / 3.6, and at
+7 days 30 blocks 0.28 / 0.56, 120 blocks 0.36 / 0.70, 360 blocks 0.33 / 2.31. They are
+hardly faster (epochs and basket flushes, which steps do not thin out, are ~90 % of the
+time: 1 day takes 178 s at 30, 162 s at 120, 131 s at 360), so 30 is the default.
+
+**Epoch coarsening, measured and left out.** Running one epoch in three (the others'
+emission carried to it) on top of 120-block steps made a day 38 % faster, but moved
+yields by up to 0.19 points (sn107: 0.200 % → 0.010 % a day) and `est_yield_per_day` by
+up to 5.7 points: not small enough. Epochs stay real.
+
+**Step adaptations that were needed** (each found by this comparison):
+
+* *Epoch cap.* While a Null-consensus subnet is due, the runtime runs one epoch per
+  block. In a 120-block step that let 61 epochs run in a day instead of 2,663 (yields
+  fell to zero on most subnets). The step patch allows `K` (2,650 in a day now).
+* *Basket flush.* One hotkey per block: without the other `K - 1` flushes root dividends
+  sat in the queue (0.3 τ sold in a day instead of 759). With them run after the step's
+  sale, the flushes met the smallest gap and admitted too much (915 τ at 120-block
+  steps); split around the sale, 783 τ (785 τ at 30).
+* *Moving prices.* Running the EMA updates `K` times cost 37 % of the time; the patch
+  moves them `K` updates' worth in one (`1 - (1 - w)^K`), which is exact for a price that
+  does not move inside the step.
+
+**Root sellers counting.** The sellers took what the escrow stake of the watched hotkey
+gained during the block's flush. Two corrections, which change per-block results too:
+the hook's flush runs after the block's epochs, so the escrow stake on every subnet of
+that hotkey is watched (an epoch may queue a new credit and the same flush credit it),
+and a rise in the value of the escrow's existing shares (the hotkey's own dividends from
+an epoch in the same block) is not counted as a credit. Per block, this changed the
+one-day columns by at most 0.37 points (median 0.0003).
+
 
 ### Current metrics against the Python backend (same block)
 

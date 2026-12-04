@@ -1,0 +1,114 @@
+diff --git a/pallets/subtensor/src/coinbase/block_emission.rs b/pallets/subtensor/src/coinbase/block_emission.rs
+index 9d1f72517..3f8c0fcd3 100644
+--- a/pallets/subtensor/src/coinbase/block_emission.rs
++++ b/pallets/subtensor/src/coinbase/block_emission.rs
+@@ -77,6 +77,7 @@ impl<T: Config> Pallet<T> {
+             .saturating_mul(I96F32::saturating_from_num(DefaultBlockEmission::<T>::get()));
+         // Convert to u64
+         let block_emission_u64: u64 = block_emission.saturating_to_num::<u64>();
+-        Ok(block_emission_u64)
++        // dtaostats-native: a forecast block of step K mints K blocks' emission.
++        Ok(block_emission_u64.saturating_mul(crate::sim_step::get()))
+     }
+ }
+diff --git a/pallets/subtensor/src/coinbase/run_coinbase.rs b/pallets/subtensor/src/coinbase/run_coinbase.rs
+index 7c9a2f5dd..8d25041d5 100644
+--- a/pallets/subtensor/src/coinbase/run_coinbase.rs
++++ b/pallets/subtensor/src/coinbase/run_coinbase.rs
+@@ -426,7 +426,9 @@ impl<T: Config> Pallet<T> {
+                 let mut order = Vec::with_capacity(subnets.len());
+                 order.push(due_null);
+                 order.extend(subnets.iter().copied().filter(|netuid| *netuid != due_null));
+-                (configured.min(1), order)
++                // dtaostats-native: a forecast block of step K holds the epochs of K blocks.
++                let blocks = u32::try_from(crate::sim_step::get()).unwrap_or(u32::MAX);
++                (configured.min(blocks), order)
+             }
+             None => (configured, subnets.to_vec()),
+         }
+diff --git a/pallets/subtensor/src/lib.rs b/pallets/subtensor/src/lib.rs
+index 3f46ddb3c..e22ed97db 100644
+--- a/pallets/subtensor/src/lib.rs
++++ b/pallets/subtensor/src/lib.rs
+@@ -45,6 +45,46 @@ pub mod subnets;
+ pub mod swap;
+ pub mod utils;
+ pub mod weights;
++
++/// dtaostats-native forecast time step (not part of subtensor): a simulated block that
++/// stands for `get()` chain blocks gets their block emission, its price EMAs move as far
++/// as `get()` updates at its price would, and it may run the epochs of `get()` blocks.
++/// Always 1 on a node and in block import; with 1 every value is unchanged, bit for bit.
++pub mod sim_step {
++    use substrate_fixed::types::U64F64;
++
++    #[cfg(feature = "std")]
++    std::thread_local! {
++        static STEP: core::cell::Cell<u64> = const { core::cell::Cell::new(1) };
++    }
++    /// Chain blocks per block (1 unless a forecast set it on this thread).
++    pub fn get() -> u64 {
++        #[cfg(feature = "std")]
++        return STEP.with(|s| s.get());
++        #[cfg(not(feature = "std"))]
++        1
++    }
++    /// Set the step on this thread (forecasts only).
++    #[cfg(feature = "std")]
++    pub fn set(step: u64) {
++        STEP.with(|s| s.set(step.max(1)));
++    }
++    /// The weight of `get()` EMA updates toward an unchanged input, 1 - (1 - w)^step
++    /// (`w` itself when the step is 1).
++    pub fn compound(w: U64F64) -> U64F64 {
++        let step = get();
++        if step <= 1 {
++            return w;
++        }
++        let one = U64F64::saturating_from_num(1);
++        let keep = one.saturating_sub(w);
++        let mut left = one;
++        for _ in 0..step {
++            left = left.saturating_mul(keep);
++        }
++        one.saturating_sub(left)
++    }
++}
+ use crate::utils::rate_limiting::{Hyperparameter, TransactionType};
+ use macros::{config, dispatches, errors, events, genesis, hooks};
+ 
+diff --git a/pallets/subtensor/src/staking/stake_utils.rs b/pallets/subtensor/src/staking/stake_utils.rs
+index 280a6aa6f..028dbc24b 100644
+--- a/pallets/subtensor/src/staking/stake_utils.rs
++++ b/pallets/subtensor/src/staking/stake_utils.rs
+@@ -70,8 +70,10 @@ impl<T: Config> Pallet<T> {
+         // by half.
+         let halving_time = EMAPriceHalvingBlocks::<T>::get(netuid);
+         let current_ma_unsigned = U64F64::saturating_from_num(SubnetMovingAlpha::<T>::get());
+-        let alpha: U64F64 = current_ma_unsigned.saturating_mul(blocks_since_start_call.safe_div(
+-            blocks_since_start_call.saturating_add(U64F64::saturating_from_num(halving_time)),
++        let alpha: U64F64 = crate::sim_step::compound(current_ma_unsigned.saturating_mul(
++            blocks_since_start_call.safe_div(
++                blocks_since_start_call.saturating_add(U64F64::saturating_from_num(halving_time)),
++            ),
+         ));
+         // Because alpha = b / (b + h), where b and h > 0, alpha < 1, so 1 - alpha > 0.
+         // We can use unsigned type here: U96F32
+@@ -102,7 +104,7 @@ impl<T: Config> Pallet<T> {
+         let next = match SubnetFastMovingPrice::<T>::get(netuid) {
+             None => spot,
+             Some(fast) => {
+-                let alpha = Self::fast_moving_price_weight();
++                let alpha = crate::sim_step::compound(Self::fast_moving_price_weight());
+                 if spot >= fast {
+                     fast.saturating_add(spot.saturating_sub(fast).saturating_mul(alpha))
+                 } else {
+@@ -125,7 +127,7 @@ impl<T: Config> Pallet<T> {
+     /// at spot.
+     pub fn update_gamma_price(netuid: NetUid) {
+         let spot: U64F64 = T::SwapInterface::current_alpha_price(netuid.into());
+-        let alpha = Self::fast_moving_price_weight();
++        let alpha = crate::sim_step::compound(Self::fast_moving_price_weight());
+         SubnetGammaPrice::<T>::mutate(netuid, |price| {
+             let rise = spot.saturating_sub(*price).min(*price);
+             *price = if *price == U64F64::from_num(0) {

@@ -25,43 +25,70 @@ key list, so the same frontend (dtaostats_frontend) can be pointed at either bac
 
 ## Quick start (Docker)
 
-Requirements: Docker with compose, and for dtaostats the resources below; ~1 GB of disk
-for its state cache (plus ~10 GB if you use the bundled node).
-
-### Next to your own (archive) node
-
-`NODE_URL` points dtaostats at your node; `up -d dtaostats` starts only dtaostats:
+Requirements: Docker with compose, a finney node with RPC on port 9944 of the same
+machine (an archive node is ideal), and the resources below; ~1 GB of disk for the state
+cache.
 
 ```sh
 mkdir -p out
 export DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g)
-NODE_URL=ws://host.docker.internal:9944 docker compose up -d dtaostats   # node on this machine
-NODE_URL=ws://10.0.0.5:9944 docker compose up -d dtaostats               # node on the LAN
+docker compose up -d                  # follows ws://host.docker.internal:9944 (the host's port 9944)
 docker compose logs -f dtaostats
 ```
 
-The node must answer RPC beyond 127.0.0.1 for a container (`--rpc-external`; with
-`network_mode: host` on the dtaostats service, `ws://127.0.0.1:9944` works without it),
-allow `--rpc-methods=safe` calls and large responses (`--rpc-max-response-size=4096` as
-in the bundled node: a full-state page is large), and keep state and bodies for recent
-blocks. An archive node does; a pruned node needs at least the last ~1500 blocks for
-restarts to catch up instead of refetching.
+Other places for the node:
+
+```sh
+NODE_URL=ws://10.0.0.5:9944 docker compose up -d                 # a node on the LAN
+NODE_URL=ws://node:9944 docker compose --profile node up -d      # bundled lite node (below)
+```
+
+The node must accept RPC from the docker bridge: `--rpc-external` (or listening on
+0.0.0.0). A node that listens on 127.0.0.1 only: uncomment `network_mode: host` in
+docker-compose.yml, delete the `extra_hosts` lines below it, and set
+`NODE_URL=ws://127.0.0.1:9944`. It must also allow `--rpc-methods=safe` calls and large
+responses (`--rpc-max-response-size=4096`, as in the bundled node: a full-state page is
+large), and keep state and bodies for recent blocks. An archive node does; a pruned node
+needs at least the last ~1500 blocks for restarts to catch up instead of refetching.
 
 What dtaostats asks of the node: one full-state fetch at start (3.56 M keys, a 1 GB
 state, hex-encoded JSON on the wire; 2.5 min from a local node), then per block its
-header, body and spec version: tens of KB every 12 s. On a neighbour machine 1 Gbit is
-plenty. On the same machine as an archive node, plan for dtaostats itself (Resources,
-below) on top of what the node needs: it uses no node disk, and its CPU load stays
-within the cores it is given (`DTAOSTATS_CPUS`).
+header, body and spec version: tens of KB every 12 s. On the same machine as an archive
+node, plan for dtaostats itself (Resources, below) on top of what the node needs: it uses
+no node disk, and its CPU load stays within the cores it is given (`DTAOSTATS_CPUS`).
 
-### With the bundled lite node
+### Network
 
-Without a node of your own, a plain `up -d` also starts a subtensor lite node (official
-image, warp sync):
+* **Run time:** the dtaostats container opens one connection, to `NODE_URL`. Nothing
+  else: no state service, no metadata download, no price feed, no telemetry. It runs
+  with all other outbound traffic blocked (DESIGN.md, "Locked-down run").
+* **Build time** (`docker compose build`), the domains to allow:
+
+  | what | domains |
+  | --- | --- |
+  | base images `rust:1.89-bookworm`, `debian:bookworm-slim` (and `nginx:stable-alpine` for profile `web`) | `registry-1.docker.io`, `auth.docker.io`, `production.cloudflare.docker.com` |
+  | Debian packages (clang, libclang-dev, protobuf-compiler, ca-certificates) | `deb.debian.org` |
+  | Rust crates | `index.crates.io`, `static.crates.io` |
+  | git dependencies: subtensor, its polkadot-sdk fork, substrate-fixed, safe-bigmath, timelock, zstd-sys/-safe (`Cargo.lock` pins every commit) | `github.com` (and `api.github.com`, which cargo asks first and can do without) |
+  | bundled node image (profile `node` only) | `ghcr.io`, `pkg-containers.githubusercontent.com` |
+
+  The Rust toolchain comes with the base image (`rust-toolchain.toml` names the same
+  1.89), so `static.rust-lang.org` is not needed. To build where even these are closed:
+  `cargo fetch --locked` on a machine with access fills `~/.cargo/registry` and
+  `~/.cargo/git` (about 1.5 GB, every source the lock file names); `cargo vendor` turns
+  them into a directory that `cargo build --offline` uses. The repository does not carry
+  that tree (it is the whole Substrate source).
+* `docker compose run --rm test` compiles the tests in a container at run time, so it
+  needs the build domains too.
+
+### With the bundled lite node (needs internet)
+
+Without a node of your own, the `node` profile starts a subtensor lite node (official
+image, warp sync over p2p) next to dtaostats:
 
 ```sh
 mkdir -p out
-DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g) docker compose up -d   # lite node + dtaostats
+DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g) NODE_URL=ws://node:9944 docker compose --profile node up -d
 docker compose logs -f dtaostats
 ```
 
@@ -124,8 +151,9 @@ there): 1d, 7d and 28d keep the original keys (`yield_per_day`, `price_drop_one_
 `price_drop_12h`). The longest horizon also gets `net_yield_per_<h>`,
 `est_yield_per_<h>`, `price_drop_<h>_no_root_sell` and `net_yield_per_<h>_no_root_sell`;
 `yield_4wpct` exists when 28d is a horizon. `meta.horizons` lists them, and
-`meta.forecast_from_block` gives the start block of each. `none` turns the forecast off.
-A run lasts as long as its longest horizon needs (6.5-8 minutes per simulated day).
+`meta.forecast_status` gives the state of each. `none` turns the forecast off.
+A run lasts as long as its longest horizon needs (about 2.5-3 minutes per simulated day
+with the default 30-block steps, 6 per block).
 
 ### Actors in the forecast
 
@@ -184,9 +212,10 @@ Settings (environment or `.env`):
 
 | variable | default | meaning |
 | --- | --- | --- |
-| `NODE_URL` | `ws://node:9944` (bundled node) | node to follow; must keep state and block bodies for recent blocks |
+| `NODE_URL` | `ws://host.docker.internal:9944` (port 9944 of this machine) | node to follow; must keep state and block bodies for recent blocks; `ws://node:9944` with `--profile node` |
 | `DTAOSTATS_HORIZONS` | `1d,7d,28d` | forecast horizons, `none` = no forecast |
-| `DTAOSTATS_FORECAST_EVERY` | `60` | minutes between forecast starts (runs overlap) |
+| `DTAOSTATS_FORECAST_STEPS` | empty = `30` | forecast time steps: chain blocks per simulated block (a divisor of 360), or a schedule like `1@1d,30`; `1` = every block, exactly as the chain (about 3× slower) |
+| `DTAOSTATS_FORECAST_EVERY` | `0` | minutes between forecast starts (runs overlap); `0` = back to back, staggered over the jobs |
 | `DTAOSTATS_FORECAST_JOBS` | `0` | forecast runs at a time, 3 cores each; `0` = (cores − 2) / 3, 1 to 4 |
 | `DTAOSTATS_PER_BLOCK` | unset | `1`: also `./out/blocks/<block>.json` for every block |
 | `DTAOSTATS_ARCHIVE_KEEP` | `7200` | blocks kept in `./out/blocks` (`0` = all) |
@@ -198,7 +227,7 @@ Settings (environment or `.env`):
 | `DTAOSTATS_CPUS` | `0` (no limit) | cores the container may use |
 | `DTAOSTATS_MEM_LIMIT` | `10g` | memory limit of the container (Resources) |
 | `DTAOSTATS_PORT` | `8083` | nginx port (profile `web`) |
-| `SUBTENSOR_TAG` | `v498` | node image tag; keep it equal to the runtime this tool is built against |
+| `SUBTENSOR_TAG` | `v498` | bundled node image tag (profile `node`); keep it equal to the runtime this tool is built against |
 | `RUST_LOG` | `info,...` | log filter (`debug` for the runtime's own logs) |
 
 The node image `ghcr.io/raofoundation/subtensor` is the one subtensor's own CI
@@ -245,10 +274,31 @@ Please point the tool at your own node: a full-state fetch is millions of reques
 ## Building without Docker
 
 ```sh
-apt install clang libclang-dev protobuf-compiler   # rustup picks the toolchain from rust-toolchain.toml
+apt install clang libclang-dev protobuf-compiler git   # rustup picks the toolchain from rust-toolchain.toml
+scripts/vendor_patched.sh                              # subtensor + safe-bigmath at their pins, patched (DESIGN.md)
 SKIP_WASM_BUILD=1 cargo build --release
 SKIP_WASM_BUILD=1 cargo test --release
 ```
+
+## Changes in chain logic
+
+Every number here comes from the runtime that finney runs, linked as a library: the
+coinbase, epochs, emission split, swaps, basket flush and every hook are subtensor's own
+code at the release tag, not a re-implementation. A change in chain logic therefore needs
+no change here: point the build at the new release and every metric and the forecast
+follow it. Measured for 497 → 498: `bump_subtensor.py v498` took 3 min 26 s with no
+code change, and the new build re-executed live v498 blocks with matching state roots.
+Code here changes only if a release renames a storage item or function this tool reads,
+and then the compiler names each place. (Handling a runtime upgrade while running is a
+separate matter: Runtime upgrades in DESIGN.md.)
+
+Two small patches are applied to the release at build time (`patches/`, DESIGN.md
+"Patched dependencies"): the forecast's time step (block emission, price moving
+averages and epoch cap of a block that stands for several), and a cache in the swap's
+power function. With step 1 the patched runtime is the release bit for bit: the patched
+build re-executes live finney blocks with every state root matching, and its 1-day
+forecast at `--steps 1` is byte-identical to the unpatched build's. `bump_subtensor.py`
+re-applies the patch to each new release and stops if it no longer applies.
 
 ## Moving to a new subtensor release
 
@@ -283,6 +333,9 @@ scripts/compare.py          key-by-key diff of two dtaostats.json files
 scripts/fetch_state.py      past state from an archive node, one request at a time
 scripts/backtest_compare.py backtest against the real chain (DESIGN.md, Accuracy)
 scripts/upgrade_drill.py    proxy that fakes a runtime upgrade (DESIGN.md)
+scripts/vendor_patched.sh   pinned subtensor + safe-bigmath checkouts with patches/ applied
+scripts/forecast_diff.py    forecast columns of two dtaostats.json, per subnet (accuracy tables)
+patches/                    the two dependency patches (DESIGN.md, Patched dependencies)
 ```
 
 ## License

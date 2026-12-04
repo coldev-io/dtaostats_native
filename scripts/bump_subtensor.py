@@ -18,6 +18,11 @@ What it does, all derived from the release's own files so nothing is hand-mainta
      .cargo/config.toml as RUNTIME_METADATA_HASH; the second build only recompiles the
      crates that read it. Then cargo test (all of step 4 skipped with --no-build).
   5. docker-compose.yml: the default node image tag (SUBTENSOR_TAG) is set to the release.
+  6. scripts/vendor_patched.sh: the subtensor pin (tag, commit); the script then checks the
+     release out into vendor/subtensor with patches/pallet-subtensor-step.patch, and
+     .cargo/config.toml points every subtensor crate there. If the release moved its
+     safe-bigmath pin, the script stops: refresh patches/safe-bigmath-ln2-cache.patch
+     (or drop that [patch] entry) first. DESIGN.md, "Patched dependencies".
 
 Only the Python standard library is used.
 """
@@ -74,14 +79,54 @@ def patch_tables(manifest: dict, tag: str) -> str:
             if spec.get("package", name) in NODE_ONLY:
                 continue
             spec = dict(spec)
-            if "path" in spec:  # vendored inside the subtensor tree
-                del spec["path"]
-                spec = {"git": SUBTENSOR_GIT, "tag": tag, **spec}
+            if "path" in spec:  # vendored inside the subtensor tree (vendor/subtensor here)
+                spec["path"] = f"vendor/subtensor/{spec['path']}"
             lines.append(f"{name} = {toml_value(spec)}")
         if lines:
             header = "crates-io" if source == "crates-io" else f'"{source}"'
             out += ["", f"[patch.{header}]", *lines]
     return "\n".join(out) + "\n"
+
+
+VENDOR_SCRIPT = ROOT / "scripts" / "vendor_patched.sh"
+SAFE_BIGMATH_GIT = "https://github.com/sam0x17/safe-bigmath"
+
+
+def tag_commit(tag: str) -> str:
+    out = subprocess.run(["git", "ls-remote", SUBTENSOR_GIT, f"refs/tags/{tag}^{{}}", f"refs/tags/{tag}"],
+                         check=True, capture_output=True, text=True).stdout.split()
+    if not out:
+        sys.exit(f"tag {tag} not found in {SUBTENSOR_GIT}")
+    return out[0]  # the peeled commit comes first when the tag is annotated
+
+
+def vendor_patched(manifest: dict, tag: str) -> str:
+    """Pin and check out the patched dependencies; their [patch] tables (path = vendor/...)."""
+    script = VENDOR_SCRIPT.read_text()
+    script = re.sub(r"SUBTENSOR_TAG=\S+", f"SUBTENSOR_TAG={tag}", script)
+    script = re.sub(r"SUBTENSOR_COMMIT=[0-9a-f]+", f"SUBTENSOR_COMMIT={tag_commit(tag)}", script)
+    VENDOR_SCRIPT.write_text(script)
+    pinned = re.search(r"SAFE_BIGMATH_COMMIT=([0-9a-f]+)", script).group(1)
+    release = manifest["workspace"]["dependencies"].get("safe-bigmath", {}).get("rev")
+    if release != pinned:
+        sys.exit(f"subtensor {tag} pins safe-bigmath {release}, patches/ were made for {pinned}: "
+                 "refresh patches/safe-bigmath-ln2-cache.patch and SAFE_BIGMATH_COMMIT, or drop that patch")
+    subprocess.run([str(VENDOR_SCRIPT)], cwd=ROOT, check=True)
+    crates = []
+    tree = ROOT / "vendor" / "subtensor"
+    members = sorted({d for m in manifest["workspace"]["members"] for d in tree.glob(m)
+                      if (d / "Cargo.toml").is_file()})
+    for member in members:
+        name = tomllib.loads((member / "Cargo.toml").read_text()).get("package", {}).get("name")
+        if name:
+            crates.append(f'{name} = {{ path = "{member.relative_to(ROOT).as_posix()}" }}')
+    return "\n".join([
+        "",
+        "# The release itself and safe-bigmath, from vendor/ (scripts/vendor_patched.sh: pinned",
+        "# commits plus the patches in patches/; DESIGN.md, \"Patched dependencies\").",
+        f'[patch."{SUBTENSOR_GIT}"]', *crates,
+        "", f'[patch."{SAFE_BIGMATH_GIT}"]', 'safe-bigmath = { path = "vendor/safe-bigmath" }',
+    ]) + "\n"
 
 
 def prune_unused_patches() -> None:
@@ -124,7 +169,7 @@ def main() -> None:
     compose.write_text(re.sub(r"(SUBTENSOR_TAG:-)v\d+", rf"\g<1>{args.tag}", compose.read_text()))
 
     (ROOT / ".cargo").mkdir(exist_ok=True)
-    (ROOT / ".cargo" / "config.toml").write_text(patch_tables(upstream, args.tag))
+    (ROOT / ".cargo" / "config.toml").write_text(patch_tables(upstream, args.tag) + vendor_patched(upstream, args.tag))
     (ROOT / "Cargo.lock").write_text(fetch(args.tag, "Cargo.lock"))
     print(f"pinned subtensor {args.tag}, polkadot-sdk {rev[:12]}")
 

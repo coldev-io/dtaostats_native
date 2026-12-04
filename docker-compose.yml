@@ -1,21 +1,28 @@
 # dtaostats computed by the subtensor runtime itself.
 #
-#   docker compose up -d             -> ./out/dtaostats.{json,csv}, rewritten after every finalized block
-#   NODE_URL=ws://my-node:9944 docker compose up -d dtaostats
-#                                    -> the same against your own node; the bundled one is not started
+#   docker compose up -d             -> follows the node at host port 9944 (NODE_URL), writes
+#                                       ./out/dtaostats.{json,csv} after every finalized block
+#   NODE_URL=ws://10.0.0.5:9944 docker compose up -d     -> a node elsewhere
+#   NODE_URL=ws://node:9944 docker compose --profile node up -d
+#                                    -> also start a bundled subtensor lite node (needs p2p internet)
 #   docker compose --profile web up -d   -> also serve ./out on http://localhost:8083
-#   docker compose run --rm test     -> unit tests
+#   docker compose run --rm test     -> unit tests (builds with cargo: needs the build domains)
+#
+# At run time dtaostats talks to NODE_URL and nothing else: no other network access
+# (README, "Network").
 #
 # Services:
-#   node        subtensor lite node (official image, warp sync: a few minutes); optional
 #   dtaostats   follows the node: executes every block natively, writes the output
-#   web         optional nginx serving ./out
+#   node        optional (profile "node"): subtensor lite node, official image, warp sync
+#   web         optional (profile "web"): nginx serving ./out
 #
 # Settings come from the environment or a .env file (see README.md).
 
 services:
   node:
+    # Opt-in: `NODE_URL=ws://node:9944 docker compose --profile node up -d`.
     image: ghcr.io/raofoundation/subtensor:${SUBTENSOR_TAG:-v498}
+    profiles: ["node"]
     restart: unless-stopped
     command:
       - --base-path=/data
@@ -39,19 +46,24 @@ services:
     build: .
     image: dtaostats-native
     restart: unless-stopped
-    # No depends_on: with NODE_URL set, `up -d dtaostats` leaves the bundled node out.
+    # No depends_on: the node is the host's own (default) or the opt-in bundled one.
     # Until a node answers, serve retries with backoff.
     command: ["serve"]
     # The output files belong to this user: DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g).
     user: "${DTAOSTATS_UID:-1000}:${DTAOSTATS_GID:-1000}"
-    # network_mode: host     # then NODE_URL=ws://127.0.0.1:9944 and delete extra_hosts (docker refuses both)
+    # The default NODE_URL reaches a node listening on port 9944 of this machine through the
+    # host gateway; the node must then accept RPC from the docker bridge (--rpc-external,
+    # or bind 0.0.0.0). A node bound to 127.0.0.1 only: uncomment network_mode below,
+    # delete extra_hosts (docker refuses both) and set NODE_URL=ws://127.0.0.1:9944.
+    # network_mode: host
     extra_hosts:
-      - "host.docker.internal:host-gateway"   # NODE_URL=ws://host.docker.internal:9944 for a node on this machine
+      - "host.docker.internal:host-gateway"
     environment:
-      DTAOSTATS_RPC: ${NODE_URL:-ws://node:9944}
+      DTAOSTATS_RPC: ${NODE_URL:-ws://host.docker.internal:9944}
       DTAOSTATS_HORIZONS: ${DTAOSTATS_HORIZONS:-1d,7d,28d}       # forecast horizons; "none": metrics only
       DTAOSTATS_JSON_EXTRAS: ${DTAOSTATS_JSON_EXTRAS:-0}
-      DTAOSTATS_FORECAST_EVERY: ${DTAOSTATS_FORECAST_EVERY:-60}   # minutes between forecast starts
+      DTAOSTATS_FORECAST_STEPS: ${DTAOSTATS_FORECAST_STEPS:-}     # time steps; empty = default, "1" = every block (exact, slow)
+      DTAOSTATS_FORECAST_EVERY: ${DTAOSTATS_FORECAST_EVERY:-0}    # minutes between forecast starts; 0 = back to back, staggered
       DTAOSTATS_FORECAST_JOBS: ${DTAOSTATS_FORECAST_JOBS:-0}      # overlapping runs, 3 cores each; 0 = fit the CPU limit
       DTAOSTATS_ARCHIVE_DIR: ${DTAOSTATS_PER_BLOCK:+/out/blocks}  # DTAOSTATS_PER_BLOCK=1: also ./out/blocks/<block>.json
       DTAOSTATS_ARCHIVE_KEEP: ${DTAOSTATS_ARCHIVE_KEEP:-7200}    # blocks kept there (0 = all)
@@ -94,7 +106,7 @@ services:
     working_dir: /src
     environment:
       CARGO_TARGET_DIR: /target
-    command: ["cargo", "test", "--release", "--locked"]
+    command: ["sh", "-c", "scripts/vendor_patched.sh && cargo test --release --locked"]
     volumes:
       - .:/src
       - cargo:/usr/local/cargo/registry

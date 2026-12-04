@@ -2,8 +2,8 @@
 # Do not edit by hand: re-run the script instead.
 
 [patch.crates-io]
-evm-gasometer = { git = "https://github.com/opentensor/subtensor", tag = "v498" }
-w3f-bls = { git = "https://github.com/opentensor/subtensor", tag = "v498" }
+evm-gasometer = { path = "vendor/subtensor/vendor/evm-gasometer" }
+w3f-bls = { path = "vendor/subtensor/vendor/w3f-bls" }
 zstd-sys = { git = "https://github.com/gztensor/zstd-sys" }
 zstd-safe = { git = "https://github.com/gztensor/zstd-safe", rev = "42cc34ef6abe5d35d982f6afefb5d7e4e69f5f18" }
 
@@ -85,6 +85,36 @@ staging-xcm = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev =
 substrate-bip39 = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
 substrate-prometheus-endpoint = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
 xcm-procedural = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+
+# The release itself and safe-bigmath, from vendor/ (scripts/vendor_patched.sh: pinned
+# commits plus the patches in patches/; DESIGN.md, "Patched dependencies").
+[patch."https://github.com/opentensor/subtensor"]
+subtensor-chain-extensions = { path = "vendor/subtensor/chain-extensions" }
+subtensor-runtime-common = { path = "vendor/subtensor/common" }
+pallet-admin-utils = { path = "vendor/subtensor/pallets/admin-utils" }
+pallet-alpha-assets = { path = "vendor/subtensor/pallets/alpha-assets" }
+pallet-commitments = { path = "vendor/subtensor/pallets/commitments" }
+pallet-crowdloan = { path = "vendor/subtensor/pallets/crowdloan" }
+pallet-drand = { path = "vendor/subtensor/pallets/drand" }
+pallet-hashed-accounts = { path = "vendor/subtensor/pallets/hashed-accounts" }
+pallet-limit-orders = { path = "vendor/subtensor/pallets/limit-orders" }
+pallet-multisig = { path = "vendor/subtensor/pallets/multisig" }
+pallet-subtensor-proxy = { path = "vendor/subtensor/pallets/proxy" }
+pallet-shield = { path = "vendor/subtensor/pallets/shield" }
+pallet-subtensor = { path = "vendor/subtensor/pallets/subtensor" }
+pallet-subtensor-swap = { path = "vendor/subtensor/pallets/swap" }
+subtensor-transaction-fee = { path = "vendor/subtensor/pallets/transaction-fee" }
+pallet-subtensor-utility = { path = "vendor/subtensor/pallets/utility" }
+subtensor-precompiles = { path = "vendor/subtensor/precompiles" }
+subtensor-hashed = { path = "vendor/subtensor/primitives/hashed" }
+safe-math = { path = "vendor/subtensor/primitives/safe-math" }
+share-pool = { path = "vendor/subtensor/primitives/share-pool" }
+subtensor-swap-interface = { path = "vendor/subtensor/primitives/swap-interface" }
+node-subtensor-runtime = { path = "vendor/subtensor/runtime" }
+subtensor-macros = { path = "vendor/subtensor/support/macros" }
+
+[patch."https://github.com/sam0x17/safe-bigmath"]
+safe-bigmath = { path = "vendor/safe-bigmath" }
 
 [env]
 # Hash of the runtime metadata, needed by CheckMetadataHash (see src/metadata_hash.rs).

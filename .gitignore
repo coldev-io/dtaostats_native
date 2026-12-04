@@ -3,3 +3,4 @@
 /out
 *.snap
 __pycache__/
+/vendor
