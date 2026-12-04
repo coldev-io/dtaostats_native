@@ -12,7 +12,7 @@ empty value.)
                        that port. The host 0 or 0.0.0.0 (a listen address) means this machine,
                        127.0.0.1.
   REQUEST_SPACING      seconds between two HTTP posts to the node. Default 0. A known public
-                       endpoint (PUBLIC_HOSTS, matched by exact host name) gets at least
+                       endpoint (any host under PUBLIC_DOMAIN) gets at least
                        PUBLIC_SPACING_FLOOR seconds whatever this says; a lower value is raised and
                        one WARN line says so. Loopback, private addresses and local names such as
                        host.docker.internal or a compose service name use the value as given.
@@ -64,10 +64,11 @@ import urllib.parse
 # The local node on loopback: the one deploy default, and the only node address in this repository.
 DEFAULT_NODE_URL = "http://127.0.0.1:9944"
 
-# Known public endpoints: the main network's entrypoint and its archive host, by exact host name.
-# This list only ever slows the loop down; it is never a default. The repository test that bans
-# public node names everywhere allows this one line, here, and nothing else.
-PUBLIC_HOSTS = frozenset({"entrypoint-finney.opentensor.ai", "archive.chain.opentensor.ai"})
+# Known public endpoints: every host under the main network's public domain (its entrypoint, its
+# archive host and any other), matched by suffix, so that this repository names no node host. This
+# only ever slows the loop down; it is never a default. The repository test that bans public node
+# names everywhere allows this one line, here, and nothing else.
+PUBLIC_DOMAIN = "opentensor.ai"
 PUBLIC_SPACING_FLOOR = 2.0
 
 DEFAULTS = {
@@ -195,10 +196,16 @@ def node_url(raw):
     return urllib.parse.urlunsplit((scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
+def is_public_host(host):
+    """True for PUBLIC_DOMAIN and any host under it (host as url_host gives it: lower case, no
+    trailing dot); a look-alike such as x<domain> or <domain>.example is not."""
+    return host == PUBLIC_DOMAIN or host.endswith("." + PUBLIC_DOMAIN)
+
+
 def spacing_for(url, requested):
-    """(spacing in force, warning or None): the floor for a listed public host, else the value given."""
+    """(spacing in force, warning or None): the floor for a public host, else the value given."""
     host = url_host(url)
-    if host in PUBLIC_HOSTS and requested < PUBLIC_SPACING_FLOOR:
+    if is_public_host(host) and requested < PUBLIC_SPACING_FLOOR:
         return PUBLIC_SPACING_FLOOR, (
             f"REQUEST_SPACING {requested:g} s is below the {PUBLIC_SPACING_FLOOR:g} s floor of the public "
             f"endpoint {host}; using {PUBLIC_SPACING_FLOOR:g} s")

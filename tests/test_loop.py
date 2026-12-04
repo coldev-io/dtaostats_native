@@ -58,9 +58,9 @@ FAKE_SIM = os.path.join(TESTS, "fake_sim.py")
 REAL_BIN = os.environ.get("LOOP_TEST_REAL_BIN")
 needs_bin = unittest.skipUnless(REAL_BIN and os.access(REAL_BIN, os.X_OK), "LOOP_TEST_REAL_BIN names no binary")
 GOLDEN = {"golden1": 9632036, "golden2": 9631888}
-# sha256 of the sorted public host names joined by commas: the test pins config.PUBLIC_HOSTS without
-# naming a public host in this file.
-PUBLIC_HOSTS_SHA256 = "283a718a5e8e77a8a5bcad3c189fa7bde9e035b095213f81d9229f2947b1d304"
+# sha256 of the main network's public domain: the test pins config.PUBLIC_DOMAIN without naming it in
+# this file.
+PUBLIC_DOMAIN_SHA256 = "c89ea5765f1f372bdae0358d63dfdb2430932c4a2c3953cd7929174e44f6ef7b"
 SIM_CMD = f"{sys.executable} -I -B {FAKE_SIM}"
 
 
@@ -302,15 +302,20 @@ class Settings(unittest.TestCase):
                 self.assertEqual(len(lines), 1, lines)
                 self.assertRegex(lines[0], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ERROR STOP BAD_SETTING: " + name + "\\b")
 
-    def test_the_public_endpoint_list_and_floor_are_pinned(self):
-        names = ",".join(sorted(config.PUBLIC_HOSTS))
-        self.assertEqual(hashlib.sha256(names.encode()).hexdigest(), PUBLIC_HOSTS_SHA256)
-        self.assertEqual((len(config.PUBLIC_HOSTS), config.PUBLIC_SPACING_FLOOR), (2, 2.0))
+    def test_the_public_domain_and_floor_are_pinned(self):
+        self.assertEqual(hashlib.sha256(config.PUBLIC_DOMAIN.encode()).hexdigest(), PUBLIC_DOMAIN_SHA256)
+        self.assertEqual(config.PUBLIC_SPACING_FLOOR, 2.0)
         with open(os.path.join(LOOP_DIR, "config.py")) as f:  # one literal line, the only place
-            self.assertEqual(sum(ln.startswith("PUBLIC_HOSTS = frozenset({") for ln in f), 1)
+            self.assertEqual(sum(ln.startswith("PUBLIC_DOMAIN = ") for ln in f), 1)
+
+    def test_a_look_alike_of_the_public_domain_uses_the_setting_as_given(self):
+        for host in ("x" + config.PUBLIC_DOMAIN, config.PUBLIC_DOMAIN + ".example", "node.example"):
+            cfg = config.load({"NODE_URL": https_url(host), "REQUEST_SPACING": "0"})
+            self.assertEqual((cfg.request_spacing, cfg.warnings), (0.0, ()), host)
 
     def test_a_public_endpoint_gets_the_floor_with_one_warning(self):
-        for host in sorted(config.PUBLIC_HOSTS):
+        # the domain itself and hosts under it (example names, built here, never contacted)
+        for host in (config.PUBLIC_DOMAIN, "node-1." + config.PUBLIC_DOMAIN, "a.b." + config.PUBLIC_DOMAIN):
             for given in ("0", "1.5"):
                 cfg = config.load({"NODE_URL": https_url(host.upper() + "."), "REQUEST_SPACING": given})
                 self.assertEqual(cfg.request_spacing, 2.0)
@@ -325,7 +330,7 @@ class Settings(unittest.TestCase):
             self.assertEqual((cfg.request_spacing, cfg.warnings), (0.0, ()), host)
 
     def test_the_floor_spaces_posts_on_a_fake_clock_with_no_connection(self):
-        host = sorted(config.PUBLIC_HOSTS)[0]
+        host = "node-1." + config.PUBLIC_DOMAIN
         cfg = config.load({"NODE_URL": https_url(host), "REQUEST_SPACING": "0", "OUT_DIR": "/nowhere"})
         now, waits = [100.0], []
 

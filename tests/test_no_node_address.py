@@ -8,7 +8,10 @@ Every file that `git ls-files` lists is read and fails the test if it holds:
 Exceptions, each with its reason, and nothing broader:
   - FIXTURE_ENDPOINT: in a .json file under tests/fixtures/, the value of the top-level
     "endpoint" key records where the fixture was read. The file is parsed (a duplicate key
-    anywhere cancels the exception) and only that one key is dropped before the scan.
+    anywhere cancels the exception) and only that one key is dropped before the scan. Its value
+    must be one of FIXTURE_ENDPOINTS: the main network's public entrypoint, where the first
+    fixtures were read, or FIXTURE_PLACEHOLDER, which stands for a node this repository does not
+    name. Any other value is a finding, which does not print the value.
   - SUBMIT_WORK_LINE: submit_work.py is an upstream file that must stay byte-identical; the
     default of its --network option names a network, not an address. That one exact line, once,
     is left out of the name check; URLs are still checked on it, and the rest of the file is
@@ -16,11 +19,12 @@ Exceptions, each with its reason, and nothing broader:
   - LOOPBACK_DEFAULT: tools/loop/config.py holds the block loop's default node URL, the local node
     on loopback. That exact URL, once, in that one file, is the only node address allowed. A second
     copy, another port, host or scheme, or the same URL in any other file is a finding.
-  - PUBLIC_HOSTS_LINE: tools/loop/config.py names the main network's two public node hosts in one
-    constant, written out in one line, so that the loop can slow its requests when pointed at one
-    (they are never a default). That one exact line, once, in that one file, is left out of the name
-    check; it is pinned here by its sha256, so this file does not name the hosts. URLs are still
-    checked on it. A second copy, any change to the line, or the line in any other file is a finding.
+  - PUBLIC_HOSTS_LINE: tools/loop/config.py names the main network's public domain in one
+    constant, written out in one line, so that the loop can slow its requests when pointed at a
+    host under it (it is never a default). That one exact line, once, in that one file, is left out
+    of the name check; it is pinned here by its sha256, so this file does not name the domain. URLs
+    are still checked on it. A second copy, any change to the line, or the line in any other file is
+    a finding.
 The self-tests build a temp git repo with planted addresses and show that the check fails on
 each one, and that the exceptions reach no further than stated.
 
@@ -51,7 +55,9 @@ SUBMIT_WORK_LINE = '    parser.add_argument("--network", default="' + NAMES[1] +
 LOOPBACK_DEFAULT_FILE = "tools/loop/config.py"
 LOOPBACK_DEFAULT = "http" + SEP + "127.0.0.1:9944"
 PUBLIC_HOSTS_FILE = "tools/loop/config.py"
-PUBLIC_HOSTS_LINE_SHA256 = "5d2f525f7f531635a969e406b64dc5832e63a36ae255ae17a8d14f91779c5041"
+PUBLIC_HOSTS_LINE_SHA256 = "6146baedfc21e3df97ba03b515e192a1d7a372863047d3f9f2f02f6d99f7e2f2"
+FIXTURE_PLACEHOLDER = "archive-node-redacted"
+FIXTURE_ENDPOINTS = frozenset({"https" + SEP + "entrypoint-" + NAMES[1] + "." + NAMES[0] + ":443", FIXTURE_PLACEHOLDER})
 
 
 def line_sha256(line):
@@ -69,8 +75,9 @@ def url_host(authority):
 
 
 def fixture_text(data):
-    """FIXTURE_ENDPOINT: the parsed file without its top-level "endpoint" key, as text; None if
-    the file is not one JSON object with no duplicate key (then the raw text is scanned)."""
+    """FIXTURE_ENDPOINT: (the parsed file without its top-level "endpoint" key, as text, and True
+    when that key held a value that is not in FIXTURE_ENDPOINTS); (None, False) if the file is not
+    one JSON object with no duplicate key (then the raw text is scanned)."""
     dup = []
 
     def pairs(items):
@@ -82,18 +89,19 @@ def fixture_text(data):
     try:
         doc = json.loads(data.decode("utf-8"), object_pairs_hook=pairs)
     except ValueError:
-        return None
+        return None, False
     if dup or not isinstance(doc, dict):
-        return None
+        return None, False
+    bad = "endpoint" in doc and doc["endpoint"] not in FIXTURE_ENDPOINTS
     doc.pop("endpoint", None)
-    return json.dumps(doc, ensure_ascii=False, indent=0)
+    return json.dumps(doc, ensure_ascii=False, indent=0), bad
 
 
 def findings_in(path, data):
     """Every node address in one tracked file, as 'path:line: what'."""
-    text, where = None, path
+    text, where, bad_endpoint = None, path, False
     if path.startswith(FIXTURE_DIR) and path.endswith(".json"):
-        text = fixture_text(data)
+        text, bad_endpoint = fixture_text(data)
         if text is not None:  # line numbers below count lines of the re-serialized file
             where = f"{path} (parsed, top-level endpoint dropped)"
     if text is None:
@@ -107,6 +115,8 @@ def findings_in(path, data):
         exempt = next((i for i, ln in name_lines if line_sha256(ln) == PUBLIC_HOSTS_LINE_SHA256), None)
         name_lines = [(i, ln) for i, ln in name_lines if i != exempt]
     out = []
+    if bad_endpoint:
+        out.append(f"{path}: the top-level endpoint is neither the public entrypoint nor {FIXTURE_PLACEHOLDER!r}")
     loopback_left = 1 if path == LOOPBACK_DEFAULT_FILE else 0
     for i, ln in enumerate(lines, 1):
         if WS_URL.search(ln):
@@ -208,11 +218,23 @@ class SelfTest(unittest.TestCase):
         check_repo(self, self.root)
 
     def test_fixture_endpoint_dropped_only_at_top_level(self):
-        addr = "ws" + "s" + SEP + "node-1.chain.org:443"
-        self.put("tests/fixtures/g/seed.json", json.dumps({"endpoint": addr, "kv": {}}))
+        for i, allowed in enumerate(sorted(FIXTURE_ENDPOINTS)):
+            self.put(f"tests/fixtures/g/seed{i}.json", json.dumps({"endpoint": allowed, "kv": {}}))
         check_repo(self, self.root)
+        addr = "ws" + "s" + SEP + "node-1.chain.org:443"
         self.put("tests/fixtures/g/nested.json", json.dumps({"meta": {"endpoint": addr}}))
         self.assert_check_fails("tests/fixtures/g/nested.json")
+
+    def test_fixture_endpoint_must_be_an_allowed_value(self):
+        for i, value in enumerate(("ws" + "s" + SEP + "node-1.chain.org:443", "my-archive.example:9944",
+                                   FIXTURE_PLACEHOLDER + " ", "", None)):
+            with self.subTest(i=i):
+                self.put("tests/fixtures/g/seed.json", json.dumps({"endpoint": value, "kv": {}}))
+                found = self.found()
+                self.assertEqual(found, ["tests/fixtures/g/seed.json: the top-level endpoint is neither the "
+                                         f"public entrypoint nor {FIXTURE_PLACEHOLDER!r}"])
+        self.put("tests/fixtures/g/seed.json", json.dumps({"kv": {}}))  # no endpoint key: nothing to check
+        check_repo(self, self.root)
 
     def test_fixture_exception_needs_the_fixture_path_and_json(self):
         addr = "wss" + SEP + "node-1.chain.org:443"
@@ -256,7 +278,7 @@ class SelfTest(unittest.TestCase):
         with open(os.path.join(REPO, PUBLIC_HOSTS_FILE)) as f:
             hits = [ln for ln in f.read().split("\n") if line_sha256(ln) == PUBLIC_HOSTS_LINE_SHA256]
         self.assertEqual(len(hits), 1)
-        self.assertEqual(len(NAME_RE.findall(hits[0])), 3)  # the network name once, the domain twice
+        self.assertEqual(len(NAME_RE.findall(hits[0])), 1)  # the domain once
         return hits[0] + "\n"
 
     def test_the_public_hosts_line_is_allowed_once_in_its_one_file(self):
@@ -266,8 +288,8 @@ class SelfTest(unittest.TestCase):
         self.put(PUBLIC_HOSTS_FILE, line + line)
         found = self.found()
         self.assertEqual(sorted({f.split(": the string")[0] for f in found}), [PUBLIC_HOSTS_FILE + ":2"])
-        self.assertEqual(len(found), 3)
-        for changed in (line.replace(" = ", "  = "), line.replace("})", ', "node.example"})'), "# " + line):
+        self.assertEqual(len(found), 1)
+        for changed in (line.replace(" = ", "  = "), line.replace('"', "'"), "# " + line):
             with self.subTest(changed=line_sha256(changed)[:12]):
                 self.put(PUBLIC_HOSTS_FILE, changed)
                 self.assert_check_fails(PUBLIC_HOSTS_FILE + ":1: the string")
