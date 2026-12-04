@@ -8,7 +8,10 @@
 //!    the block emission (calculate_block_emission), its split across subnets
 //!    (get_subnet_block_emissions: the moving-price shares) and each subnet's TAO in, alpha in,
 //!    alpha out and excess TAO (get_subnet_terms, which caps alpha in at one block's emission).
-//!    Each term is then scaled by the number of blocks it covers.
+//!    Each term is then scaled by the number of blocks it covers. The terms are read at the
+//!    step's first block, or at the first block of the step on the emission gate bar's grid
+//!    (a multiple of EMISSION_BAR_UPDATE_INTERVAL) when there is one, so that the shares refresh
+//!    the bar as the chain refreshes it.
 //! 2. Per subnet, the accrual of those blocks: the TAO and alpha injection and the chain buy by
 //!    the chain's own inject_and_maybe_swap with a credit minted for exactly that TAO, then the
 //!    alpha-out split of emit_to_subnets (run_coinbase.rs:289-410) into burn, recycle, owner,
@@ -62,6 +65,7 @@ struct Fast {
     epochs: u64,
     epochs_merged: u64,
     inject_calls: u64,
+    gate_bar_reads: u64,
     gamma_pending_left: u64,
     gamma_converted: u64,
     gamma_failed: u64,
@@ -371,7 +375,19 @@ impl FastRun<'_> {
         frame_system::Pallet::<Runtime>::set_block_number(u32::try_from(t + 1).unwrap_or(u32::MAX));
         let spot: BTreeMap<NetUid, f64> =
             self.non_root.iter().map(|d| (*d, node_subtensor_runtime::Swap::current_price(*d).to_num::<f64>())).collect();
+        // The emission gate bar (EmissionGateBar): the chain's get_shares refreshes it only at a block
+        // that is a multiple of EMISSION_BAR_UPDATE_INTERVAL (subnet_emissions.rs:415-450). Read at
+        // block t + 1 alone, the terms would never meet such a block when t + 1 is off that grid,
+        // and the bar would stay at the seed's value. So when the step holds one, the terms are read
+        // at the first of them: the bar is refreshed once per step, from the step-start state.
+        let iv = SubtensorModule::EMISSION_BAR_UPDATE_INTERVAL.max(1);
+        let bar_block = (t + 1).div_ceil(iv) * iv;
+        if bar_block <= t + n {
+            frame_system::Pallet::<Runtime>::set_block_number(u32::try_from(bar_block).unwrap_or(u32::MAX));
+            self.f.gate_bar_reads += 1;
+        }
         let tm = self.terms();
+        frame_system::Pallet::<Runtime>::set_block_number(u32::try_from(t + 1).unwrap_or(u32::MAX));
         let end = t + n;
         let subnets = self.non_root.clone();
         for d in subnets {
@@ -443,6 +459,7 @@ fn meta(a: &SimArgs, p: &Plan, f: &Fast, hs: &[u32], complete: bool, blocks_run:
             "epochs_drained": f.epochs,
             "epoch_blocks_merged": f.epochs_merged,
             "inject_calls": f.inject_calls,
+            "gate_bar_reads": f.gate_bar_reads,
             "gamma_pending_left": f.gamma_pending_left,
             "gamma_shares_converted": f.gamma_converted,
             "gamma_shares_failed": f.gamma_failed,

@@ -3,7 +3,10 @@
 //! - at --step 1 it follows the exact engine (the runtime's whole block hook, every block) within
 //!   a stated tolerance, for both forecast scenarios, over 720 blocks;
 //! - at its default step it writes a complete file: every subnet row carries the scenario's cells
-//!   at every horizon, and the meta names the engine and the step.
+//!   at every horizon, and the meta names the engine and the step;
+//! - every step that holds a block of the emission gate bar's grid (a multiple of 360) reads its
+//!   terms there, so the bar is refreshed as the chain refreshes it, also when the steps start off
+//!   that grid (golden-2's block + 1 is 89 past a multiple of 360).
 //! Writes only under cargo's temporary directory for tests.
 
 use std::fs;
@@ -53,6 +56,8 @@ fn k1_follows_exact(scenario: &str) {
     fast_args.extend_from_slice(&["--engine", "fast", "--step", "1"]);
     let (fast, out) = run(&d.join("fast"), &fast_args);
     assert!(out.contains("engine=fast"), "{out}");
+    // At step 1 every block is its own step: the bar's grid blocks in (9631888, 9632608] are 2.
+    assert_eq!(fast["meta"]["fast"]["gate_bar_reads"].as_u64(), Some(2), "{}", fast["meta"]["fast"]);
     assert_eq!((fast["meta"]["engine"].as_str(), fast["meta"]["step_k"].as_u64()), (Some("fast"), Some(1)));
     let (es, fs_) = (exact["subnets"].as_object().unwrap(), fast["subnets"].as_object().unwrap());
     assert_eq!(es.len(), fs_.len());
@@ -99,6 +104,8 @@ fn fast_default_step_writes_every_cell_at_every_horizon() {
     assert_eq!((m["engine"].as_str(), m["step_k"].as_u64(), m["complete"].as_bool()), (Some("fast"), Some(360), Some(true)), "{m}");
     let f = &m["fast"];
     assert_eq!(f["steps"].as_u64(), Some(20), "{f}");
+    // 20 steps of 360 blocks from block 9631889: each holds exactly one multiple of 360.
+    assert_eq!(f["gate_bar_reads"].as_u64(), Some(20), "{f}");
     assert!(f["epochs_drained"].as_u64().unwrap() > 0, "{f}");
     assert!(f["miner_lots_sold"].as_u64().unwrap() > 0 && f["root_lots_sold"].as_u64().unwrap() > 0, "{f}");
     let subnets = v["subnets"].as_object().unwrap();
