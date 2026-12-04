@@ -451,9 +451,10 @@ fn run(inputs: &Inputs, scenario: Scenario, step: u64, horizons: &[u64]) -> BTre
             } else {
                 s.burned += withheld;
             }
-            if let Scenario::SellPressure { root_sell_share } = scenario {
+            if let Some((miners_sell, root_sell_share)) = scenario.sales() {
                 let root_sold = if root_paid { root_alpha * kf * root_sell_share } else { 0.0 };
-                let sold = ae * w_miner * (1.0 - s.miner_burned) * kf + root_sold;
+                let miners = if miners_sell { ae * w_miner * (1.0 - s.miner_burned) * kf } else { 0.0 };
+                let sold = miners + root_sold;
                 let w = s.quote_weight;
                 let out = Pool { tao: &mut s.tao_in, alpha: &mut s.alpha_in, w }.sell(sold);
                 s.alpha_out -= sold;

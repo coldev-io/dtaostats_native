@@ -216,20 +216,20 @@ pub fn probe(snap: &Snapshot) -> Gaps {
 }
 
 /// The projected columns of one subnet: yields and price drops per horizon
-/// (`no_trade`), and the four-week combinations with the sell-pressure run.
+/// (`miners_hold`), and the four-week combinations with the `miners_sell` run.
 fn projected(p: &Projections, horizons: &[(String, u64)], id: u16, free: f64) -> serde_json::Map<String, Json> {
     let change = |scenario: &str, horizon: &str| p.get(scenario, horizon)?.changes.get(&id).copied();
     let mut yields = serde_json::Map::new();
     let mut drops = serde_json::Map::new();
     for (name, _) in horizons {
-        let c = change("no_trade", name);
+        let c = change("miners_hold", name);
         yields.insert(name.clone(), pct(c.filter(|_| free > 0.0).map(|c| c.growth)));
         drops.insert(name.clone(), pct(c.map(|c| 1.0 - c.price_ratio)));
     }
-    let fpy = change("no_trade", "four_weeks").filter(|_| free > 0.0).map(|c| c.growth);
+    let fpy = change("miners_hold", "four_weeks").filter(|_| free > 0.0).map(|c| c.growth);
     yields.insert("year".into(), pct(fpy.map(|y| y * 365.25 / 28.0)));
-    let d28 = change("no_trade", "four_weeks").map(|c| 1.0 - c.price_ratio);
-    let d28_pressure = change("sell_pressure", "four_weeks").map(|c| 1.0 - c.price_ratio);
+    let d28 = change("miners_hold", "four_weeks").map(|c| 1.0 - c.price_ratio);
+    let d28_pressure = change("miners_sell", "four_weeks").map(|c| 1.0 - c.price_ratio);
     let combine = |d: Option<f64>| fpy.zip(d).map(|(y, d)| (1.0 + y) * (1.0 - d) - 1.0);
     let mut out = serde_json::Map::new();
     out.insert("yield".into(), Json::Object(yields));

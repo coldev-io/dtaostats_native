@@ -19,7 +19,7 @@ reads.
   block through every horizon on background threads and reports it next to
   the fast projections (`exact`), so the fast model is checked against the
   runtime continuously.
-- **Not a void**: nobody trades, but the chain's actors keep acting - the
+- **Not a void**: no user trades, but the chain's actors keep acting - the
   TAO/USD oracle keeps feeding (gamma conversions need it) and validators
   keep their weights and cadence (otherwise epochs, `MinerBurned` and with
   them the emission shares drift within a day). The choices and their
@@ -97,7 +97,7 @@ target/release/dtaostats-native --out data --loop    # one per block
 | `--horizons` | `DTAOSTATS_HORIZONS` | `1,7,28` | projection horizons in days (1, 7 and 28 fill the page's columns) |
 | `--step` | `DTAOSTATS_STEP` | `20` | blocks per step of the fast projections (`1` = block by block) |
 | `--exact` | `DTAOSTATS_EXACT=1` | off | also run the runtime's `block_step` through every horizon in the background |
-| `--root-sell-share` | | `1.0` | share of root dividends sold in the sell-pressure scenario |
+| `--root-sell-share` | | `1.0` | share of root dividends claimed and sold as they accrue (both scenarios) |
 | `--plan` | `DTAOSTATS_PLAN` | `data/state-plan.json` | learned list of state to load (exact runs add `projection-plan.json` next to it) |
 | `--block` | | finalized head | snapshot at an older block (needs an archive node) |
 | `--verify N` | | | check N one-block predictions against the chain and exit |
@@ -112,11 +112,13 @@ the exact runs' daily progress).
 `dtaostats.json` follows schema 2
 ([format](https://github.com/coldev-io/dtaostats_frontend/blob/main/docs/schema.md)),
 the same document the Python backend writes, so the frontend shows either.
-Projections come in two scenarios:
+Projections come in two scenarios. In both, no user trades and root
+dividends are claimed and sold as they accrue (while root is paid), as the
+current site's price drops assume; they are the two ends of what miners do:
 
-- `no_trade`: nobody trades; gives the price drops and nominator yields.
-- `sell_pressure`: miners sell their liquid incentive and root dividends are
-  sold as they accrue; gives `4w est`.
+- `miners_hold`: miners keep their incentive; gives the price drops, the
+  nominator yields and `4w yld`.
+- `miners_sell`: miners also sell their liquid incentive; gives `4w est`.
 
 The usual columns hold the fast projections of the report's block. With
 `--exact`, each subnet also has an `exact` object with the same fields from
@@ -165,7 +167,7 @@ chain buys to 1 rao, dereg markers exactly), and so do the fast projections
 (every horizon within 0.001 percentage points; both implement the same
 model, here with the runtime's limits on gamma conversions). How far the
 fast model is from the runtime over a horizon is what `--exact` shows.
-Measured on mainnet, one day, `no_trade`:
+Measured on mainnet, one day, root dividends held (the comparison was made before both scenarios sold them; selling them goes through the same runtime swap in both engines):
 
 | | fast vs exact (`block_step`) |
 |---|---|

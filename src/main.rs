@@ -69,7 +69,7 @@ struct Args {
     /// `exact` next to the fast projections.
     #[arg(long, env = "DTAOSTATS_EXACT", value_parser = clap::builder::BoolishValueParser::new())]
     exact: bool,
-    /// Share of root dividends sold in the sell-pressure scenario.
+    /// Share of root dividends claimed and sold as they accrue (both scenarios).
     #[arg(long, default_value_t = 1.0)]
     root_sell_share: f64,
     /// Compare N one-block predictions with the chain and exit.
@@ -150,7 +150,7 @@ fn current(
     let started = Instant::now();
     let calls_before = rpc.stats.calls;
     let snap = snapshot(rpc, plan, &args.plan, block)?;
-    let mut run = Run::new(&snap, Scenario::NoTrade);
+    let mut run = Run::new(&snap, Scenario::Chain);
     run.next_block_only();
     run.fetch_from(snap.source(rpc));
     run.advance_to(1).map_err(|e| anyhow::anyhow!("the runtime failed on block {}: {e}", snap.block + 1))?;
@@ -174,7 +174,8 @@ fn current(
 }
 
 fn scenarios(args: &Args) -> [Scenario; 2] {
-    [Scenario::NoTrade, Scenario::SellPressure { root_sell_share: args.root_sell_share }]
+    let root_sell_share = args.root_sell_share;
+    [Scenario::MinersHold { root_sell_share }, Scenario::MinersSell { root_sell_share }]
 }
 
 /// State only long runs need (every epoch's inputs, the basket queue), kept
@@ -189,7 +190,7 @@ fn settings(args: &Args, horizons: &[(String, u64)]) -> Json {
         "step_blocks": args.step,
         "horizon_blocks": horizons.last().map_or(0, |(_, b)| *b),
         "horizons": horizons.iter().map(|(name, b)| (name.clone(), json!(b))).collect::<serde_json::Map<_, _>>(),
-        "scenarios": ["no_trade", "sell_pressure"],
+        "scenarios": scenarios(args).iter().map(|s| s.name()).collect::<Vec<_>>(),
         "root_sell_share": args.root_sell_share,
     })
 }
@@ -321,7 +322,7 @@ fn verify(rpc: &mut Rpc, args: &Args, plan: &mut Plan, count: u64) -> Result<boo
             snap.load(rpc, &gaps.missing, &gaps.iterated)?;
         }
         extra.save(&extra_path)?;
-        let mut run = Run::new(&snap, Scenario::NoTrade);
+        let mut run = Run::new(&snap, Scenario::Chain);
         run.fetch_from(snap.source(rpc));
         run.advance_to(1).map_err(|e| anyhow::anyhow!("the runtime failed on block {}: {e}", b + 1))?;
         if extra.absorb(&run.take_gaps()) > 0 {

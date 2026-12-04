@@ -119,10 +119,10 @@ as possible, every block. Two engines share the same loaded state:
    It is the Python backend's model (the two agree to 0.001 percentage
    points at the same block) with the runtime's gamma limits.
 
-5. **Exact projections (`--exact`).** Two worker threads (`no_trade`, and
-   `sell_pressure`, which after every block sells the miners' liquid
-   incentive and root's dividends through the runtime's own
-   `swap_alpha_for_tao`) call `pallet_subtensor::Pallet::block_step()` - the
+5. **Exact projections (`--exact`).** Two worker threads (`miners_hold`,
+   which after every block sells root's dividends through the runtime's own
+   `swap_alpha_for_tao`, and `miners_sell`, which sells the miners' liquid
+   incentive with them) call `pallet_subtensor::Pallet::block_step()` - the
    body of the pallet's `on_initialize` - for every block, with the block
    number set and events reset each block. Each horizon is published the
    moment it is reached, labelled with the block the run started from
@@ -206,8 +206,9 @@ the alpha-out split by emission weights, epochs (Yuma or Null) with all
 their recycling and burning, owner cut, root dividends to baskets,
 gamma conversions, moving prices, root proportion.
 
-Not run: other pallets' hooks (no effect on pools), extrinsics (no trading
-is the premise; the sell-pressure scenario is the only exception),
+Not run: other pallets' hooks (no effect on pools), extrinsics (no user
+trading is the premise; root stakers' claims and, in `miners_sell`, miners'
+sales are the exceptions, made through the runtime's own swap),
 `on_idle` subnet dissolution, new subnet registrations, the drand pulses
 for commit-reveal weights (not fetched: weights stay as they are) and the
 root claimant index walk (see *Skipped walks*). The oracle's feeds and the
@@ -246,8 +247,9 @@ the same effect on epochs as keeping `LastUpdate` fresh); leaving the void
 (numbers that describe a chain nobody runs).
 
 Owners change nothing (burn, weights, gamma shares, emission split), no
-subnets register or dissolve, and root stakers either never claim
-(`no_trade`) or claim and sell as dividends accrue (`sell_pressure`). The
+subnets register or dissolve, root stakers claim and sell their dividends
+as they accrue (both scenarios), and miners either hold (`miners_hold`) or
+sell (`miners_sell`) their incentive. The
 fast model makes the same assumptions implicitly: `MinerBurned` and the
 emission weights stay as they are, and gamma converts within the runtime's
 limits.

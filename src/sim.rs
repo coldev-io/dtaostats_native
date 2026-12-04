@@ -3,9 +3,10 @@
 //! Every block calls `pallet_subtensor::Pallet::block_step()` - the code the
 //! chain runs in `on_initialize` - so emission shares, the emission gate,
 //! injection, chain buys, epochs, gamma conversions and moving prices follow
-//! the runtime exactly. Nothing else happens on the simulated chain unless the
-//! scenario adds it: `SellPressure` sells the miners' liquid incentive and the
-//! root dividends of each block through the runtime's own swap.
+//! the runtime exactly. In the projections, root dividends are claimed and
+//! sold every block through the runtime's own swap, and `MinersSell` also
+//! sells the miners' liquid incentive; `Chain` (the next-block report and
+//! `--verify`) adds nothing.
 
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -78,15 +79,30 @@ pub fn externalities(snap: &Snapshot) -> MemExt {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scenario {
-    NoTrade,
-    SellPressure { root_sell_share: f64 },
+    /// The chain as it is: nothing is sold (next-block report, `--verify`).
+    Chain,
+    /// No user trades; root dividends are claimed and sold as they accrue
+    /// (`root_sell_share` of them) and miners keep their incentive.
+    MinersHold { root_sell_share: f64 },
+    /// As `MinersHold`, and miners sell their liquid incentive.
+    MinersSell { root_sell_share: f64 },
 }
 
 impl Scenario {
     pub fn name(&self) -> &'static str {
         match self {
-            Self::NoTrade => "no_trade",
-            Self::SellPressure { .. } => "sell_pressure",
+            Self::Chain => "chain",
+            Self::MinersHold { .. } => "miners_hold",
+            Self::MinersSell { .. } => "miners_sell",
+        }
+    }
+
+    /// What is sold each block: (miners sell, share of root dividends sold).
+    pub fn sales(&self) -> Option<(bool, f64)> {
+        match *self {
+            Self::Chain => None,
+            Self::MinersHold { root_sell_share } => Some((false, root_sell_share)),
+            Self::MinersSell { root_sell_share } => Some((true, root_sell_share)),
         }
     }
 }
@@ -205,9 +221,10 @@ fn epoch_growth(netuid: NetUid) -> f64 {
     if staked == 0 { 0.0 } else { (dividends / staked as f64).ln_1p() }
 }
 
-/// Holders sell this block's miner incentive (the part the owner does not
-/// withhold) and, if paid, root's dividends; claimed TAO is restaked on root.
-fn apply_sell_pressure(nets: &[NetUid], root_sell_share: f64) {
+/// Root stakers sell this block's root dividends (if root is paid), and with
+/// `miners_sell` miners sell their incentive (the part the owner does not
+/// withhold); claimed TAO is restaked on root.
+fn apply_sales(nets: &[NetUid], miners_sell: bool, root_sell_share: f64) {
     let root_paid = Subtensor::get_network_root_sell_flag(nets);
     for &n in nets {
         let alpha_out = SubnetAlphaOutEmission::<Runtime>::get(n).to_u64() as f64;
@@ -217,7 +234,7 @@ fn apply_sell_pressure(nets: &[NetUid], root_sell_share: f64) {
         let w = Subtensor::get_subnet_emission_weights(n);
         let miner_share = Subtensor::emission_weight_to_fixed(w[EmissionIndex::Miner.position()]).to_num::<f64>();
         let withheld = MinerBurned::<Runtime>::get(n).to_num::<f64>().min(1.0);
-        let miners = alpha_out * miner_share * (1.0 - withheld);
+        let miners = if miners_sell { alpha_out * miner_share * (1.0 - withheld) } else { 0.0 };
         let root = if root_paid {
             alpha_out * Subtensor::get_root_emission_share(n).to_num::<f64>() * root_sell_share
         } else {
@@ -446,8 +463,8 @@ impl Progress {
                 log::warn!("block_step at {n}: {e}");
             }
             let step = step.elapsed().as_secs_f64();
-            if let Scenario::SellPressure { root_sell_share } = self.scenario {
-                apply_sell_pressure(&self.nets, root_sell_share);
+            if let Some((miners_sell, root_sell_share)) = self.scenario.sales() {
+                apply_sales(&self.nets, miners_sell, root_sell_share);
             }
             let mut epochs = 0;
             for &net in &self.nets {
@@ -493,7 +510,7 @@ fn probe_with(ext: &mut MemExt, f: impl FnOnce()) -> Gaps {
 }
 
 /// For discovery of the per-block state: the next block, a block that
-/// updates the emission gate, the sell-pressure swaps and the sampling reads.
+/// updates the emission gate, the scenarios' swaps and the sampling reads.
 /// Its results are discarded. Unless `whole_block`, epochs and the basket
 /// flush are left out (see `next_block_only`); what they need is learned
 /// for projections (`horizon_probe`) and for `--verify`.
@@ -512,7 +529,7 @@ pub fn probe(snap: &Snapshot, whole_block: bool) -> Gaps {
             System::reset_events();
             let _ = Subtensor::block_step();
             let _ = with_transaction(|| -> TransactionOutcome<Result<(), DispatchError>> {
-                apply_sell_pressure(&nets, 1.0);
+                apply_sales(&nets, true, 1.0);
                 TransactionOutcome::Rollback(Ok(()))
             });
             for &net in &nets {
