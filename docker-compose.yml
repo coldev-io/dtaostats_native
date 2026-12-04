@@ -1,0 +1,16 @@
+services:
+  native:
+    build:
+      context: .
+      args:
+        # Leave empty to build the release in SUBTENSOR_REF; set to follow a runtime upgrade.
+        SUBTENSOR_REF_OVERRIDE: "${SUBTENSOR_REF:-}"
+    restart: unless-stopped
+    environment:
+      DTAOSTATS_NODE: "${DTAOSTATS_NODE:-http://host.docker.internal:9944}"
+      DTAOSTATS_HISTORY: "${DTAOSTATS_HISTORY:-0}"
+      DTAOSTATS_HORIZONS: "${DTAOSTATS_HORIZONS:-day=7200,week=50400,4week=201600}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ${DATA_DIR:-./data}:/data

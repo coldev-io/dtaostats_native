@@ -1,0 +1,33 @@
+[package]
+name = "dtaostats-native"
+version = "0.1.0"
+edition = "2021"
+description = "dtaostats figures computed by running the subtensor runtime itself"
+license = "MIT-0"
+publish = false
+
+# Built as a member of a subtensor checkout (see build.sh), so the runtime, the
+# polkadot-sdk crates and their versions are exactly those of the chain.
+[dependencies]
+node-subtensor-runtime = { path = "../runtime", default-features = false, features = ["std"] }
+pallet-subtensor = { path = "../pallets/subtensor", default-features = false, features = ["std"] }
+pallet-subtensor-swap = { path = "../pallets/swap", default-features = false, features = ["std"] }
+frame-support = { workspace = true, features = ["std"] }
+frame-system = { workspace = true, features = ["std"] }
+sp-core = { workspace = true, features = ["std"] }
+sp-io = { workspace = true, features = ["std"] }
+sp-runtime = { workspace = true, features = ["std"] }
+sp-externalities = { workspace = true, features = ["std"] }
+sp-storage = { workspace = true, features = ["std"] }
+codec = { workspace = true, features = ["std"] }
+subtensor-runtime-common = { workspace = true, features = ["std"] }
+subtensor-swap-interface = { workspace = true, features = ["std"] }
+pallet-timestamp = { workspace = true, features = ["std"] }
+pallet-aura = { workspace = true, features = ["std"] }
+substrate-fixed = { workspace = true, features = ["std"] }
+hex = { workspace = true, features = ["std"] }
+log = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+clap = { workspace = true, features = ["derive", "env"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+env_logger = "0.10"
