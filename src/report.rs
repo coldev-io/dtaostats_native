@@ -3,7 +3,10 @@
 //!
 //! Must run inside `Ext::execute` on the block's state.
 
+use std::collections::BTreeMap;
+
 use frame_support::storage::{TransactionOutcome, with_transaction};
+use frame_support::traits::Imbalance;
 use pallet_subtensor as st;
 use pallet_subtensor_swap as swap;
 use sp_runtime::DispatchError;
@@ -126,41 +129,56 @@ fn subnet(netuid: NetUid, block: u64, immunity_period: u64, refund_block: u64) -
     }
 }
 
-/// The next block's emission, from the coinbase's own functions, rolled back afterwards.
+/// The next block's emission: the coinbase of the next block runs as `run_coinbase` starts
+/// it, through `emit_to_subnets` (injection, chain buys, alpha out, the validator, root and
+/// miner pots), and is rolled back. The flows are what the chain records in that block.
 fn next_block_flows(block: u64, subnets: &mut [Subnet]) -> (f64, bool) {
     let outcome = with_transaction(|| -> TransactionOutcome<Result<(f64, bool, Vec<(u16, Flows)>), DispatchError>> {
         frame_system::Pallet::<R>::set_block_number((block + 1) as u32);
-        let all: Vec<NetUid> = crate::chain::subnets();
-        let to_emit = Subtensor::get_subnets_to_emit_to(&all);
-        let emission = Subtensor::calculate_block_emission().map(|t| t.to_u64()).unwrap_or(0);
-        let shares = Subtensor::get_subnet_block_emissions(&to_emit, U96F32::saturating_from_num(emission));
+        let credit = Subtensor::get_block_emission();
+        let emission = U96F32::saturating_from_num(credit.peek());
+        let _ = st::SubnetRootSellTao::<R>::clear(u32::MAX, None);
+        let to_emit = Subtensor::get_subnets_to_emit_to(&crate::chain::subnets());
+        let shares = Subtensor::get_subnet_block_emissions(&to_emit, emission);
         let root_paid = Subtensor::get_network_root_sell_flag(&to_emit);
         let (tao_in, alpha_in, alpha_out, excess) = Subtensor::get_subnet_terms(&shares);
+        // the pots the coinbase adds to, before and after it runs
+        let pots = |n: NetUid| (st::PendingRootAlphaDivs::<R>::get(n).to_u64(), st::PendingValidatorEmission::<R>::get(n).to_u64());
+        let before: BTreeMap<NetUid, (u64, u64)> = to_emit.iter().map(|&n| (n, pots(n))).collect();
+        Subtensor::emit_to_subnets(&to_emit, &shares, credit, root_paid);
+        let total = f(emission);
         let flows = to_emit
             .iter()
             .map(|n| {
-                let get = |m: &std::collections::BTreeMap<NetUid, U96F32>| m.get(n).map(|v| f(*v) / RAO).unwrap_or(0.0);
+                let get = |m: &BTreeMap<NetUid, U96F32>| m.get(n).map(|v| f(*v) / RAO).unwrap_or(0.0);
                 let alpha = get(&alpha_out);
                 let w = Subtensor::get_subnet_emission_weights(*n).map(|w| f(Subtensor::emission_weight_to_fixed(w)));
-                let validator_slot = alpha * w[3];
-                let root = (alpha * f(Subtensor::get_root_emission_share(*n))).min(validator_slot);
+                let (root_before, stakers_before) = before.get(n).copied().unwrap_or_default();
+                let (root_after, stakers_after) = pots(*n);
+                let stakers = stakers_after.saturating_sub(stakers_before) as f64 / RAO;
+                // without root selling the chain recycles root's part instead of queueing it
+                let root = if root_paid {
+                    root_after.saturating_sub(root_before) as f64 / RAO
+                } else {
+                    (alpha * w[3] - stakers).max(0.0)
+                };
                 let withheld = alpha * w[4] * f(st::MinerBurned::<R>::get(*n));
                 let burn_withheld = !matches!(st::RecycleOrBurn::<R>::get(*n), st::RecycleOrBurnEnum::Recycle);
                 let flows = Flows {
-                    emission_share: if emission > 0 { get(&shares) * RAO / emission as f64 } else { 0.0 },
+                    emission_share: if total > 0.0 { get(&shares) * RAO / total } else { 0.0 },
                     tao_emission: get(&shares),
                     tao_injected: get(&tao_in),
                     alpha_injected: get(&alpha_in),
                     chain_buy_tao: get(&excess),
                     alpha_emission: alpha,
                     root_alpha: root,
-                    staker_alpha: validator_slot - root,
+                    staker_alpha: stakers,
                     alpha_burned: alpha * w[0] + if burn_withheld { withheld } else { 0.0 },
                 };
                 (u16::from(*n), flows)
             })
             .collect();
-        TransactionOutcome::Rollback(Ok((emission as f64 / RAO, root_paid, flows)))
+        TransactionOutcome::Rollback(Ok((total / RAO, root_paid, flows)))
     });
     let (emission, root_paid, flows) = outcome.unwrap_or_default();
     for (netuid, next) in flows {
