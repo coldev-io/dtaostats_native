@@ -2,7 +2,7 @@
 //! default; or `root-basket` or `root`, below).
 //!
 //! `simulate <seed.json> <decls.txt> <out_dir> --label L --blocks N [--horizons h1,h2,...]
-//! [--scenario none|root-basket|root|root-miner] [--oracle maintained|frozen] [--corrections on|off] [--state-dump <file>]
+//! [--scenario none|root-basket|root|root-miner] [--engine exact|fast] [--step <k>] [--oracle maintained|frozen] [--corrections on|off] [--state-dump <file>]
 //! [--unseeded-log <file>]`
 //!
 //! It runs blocks B+1 .. B+N with the per-block path of `run` in its default store (the flat
@@ -99,6 +99,9 @@ use std::time::Instant;
 use substrate_fixed::types::U96F32;
 use subtensor_runtime_common::{AlphaBalance, NetUid};
 
+#[path = "ff.rs"]
+mod ff;
+
 /// The default horizons: one day, one week and four weeks of 12-second blocks.
 pub const DEFAULT_HORIZONS: &str = "7200,50400,201600";
 
@@ -127,6 +130,10 @@ pub struct SimArgs {
     pub scenario: Scenario,
     pub state_dump: Option<String>,
     pub unseeded_log: Option<String>,
+    /// `--engine fast` (ff.rs): the step engine; `exact` (the default): the block hook every block.
+    pub fast: bool,
+    /// `--step k`: the fast engine's step in blocks (default 360); the exact engine takes only 1.
+    pub step: u32,
 }
 
 /// `--scenario`: none (the default: root dividends held), root-basket (root dividends paid into
@@ -186,6 +193,7 @@ pub fn parse_args(a: &[String]) -> Result<SimArgs, String> {
     let (mut oracle, mut corrections) = (Oracle::Maintained, true);
     let mut scenario = Scenario::None;
     let (mut state_dump, mut unseeded_log) = (None, None);
+    let (mut fast, mut step) = (false, None);
     let mut i = 3;
     while i < a.len() {
         let v = a.get(i + 1).cloned().ok_or_else(|| format!("{} needs a value", a[i]))?;
@@ -225,10 +233,30 @@ pub fn parse_args(a: &[String]) -> Result<SimArgs, String> {
             }
             "--state-dump" => state_dump = Some(v),
             "--unseeded-log" => unseeded_log = Some(v),
+            "--engine" => {
+                fast = match v.as_str() {
+                    "exact" => false,
+                    "fast" => true,
+                    other => return Err(format!("--engine takes exact|fast, not {other}")),
+                }
+            }
+            "--step" => {
+                step = Some(v.parse::<u32>().ok().filter(|k| *k >= 1).ok_or_else(|| format!("--step {v} is not a positive block count"))?)
+            }
             other => return Err(format!("unknown simulate option {other}")),
         }
         i += 2;
     }
+    if !fast && step.is_some_and(|k| k != 1) {
+        return Err("--step above 1 needs --engine fast; the exact engine steps one block at a time".into());
+    }
+    if fast && scenario == Scenario::RootBasket {
+        return Err("--engine fast does not build the root-basket scenario; use --engine exact".into());
+    }
+    if fast && !corrections {
+        return Err("--engine fast runs with the corrections only; leave --corrections on".into());
+    }
+    let step = step.unwrap_or(if fast { 360 } else { 1 });
     let label: String = label.ok_or("simulate needs --label")?;
     if label.is_empty() || !label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
         return Err("--label takes letters, digits, - and _ only".into());
@@ -250,6 +278,8 @@ pub fn parse_args(a: &[String]) -> Result<SimArgs, String> {
         scenario,
         state_dump,
         unseeded_log,
+        fast,
+        step,
     })
 }
 
@@ -1615,6 +1645,9 @@ pub fn cmd_simulate(argv: &[String]) {
     for n in &p.paged_notes {
         debug(n);
     }
+    if a.fast {
+        ff::run(&a, &p, &mut ext, &label, &outd, shas, t_all, &non_root);
+    }
 
     // The observer: the three pendings and the three alpha counters, keys checked against the
     // runtime's typed keys.
@@ -2080,6 +2113,27 @@ mod tests {
         assert!(parse_args(&args(&["s.json", "d.txt", "o", "--label", "x", "--blocks", "720"])).is_err());
         let a = parse_args(&args(&["s.json", "d.txt", "o", "--label", "x", "--blocks", "720", "--horizons", "360,720"])).unwrap();
         assert_eq!((a.horizons, a.oracle, a.corrections), (vec![360, 720], Oracle::Maintained, true));
+    }
+
+    #[test]
+    fn the_fast_engine_is_opt_in_and_only_it_steps() {
+        let base = ["s.json", "d.txt", "o", "--label", "x", "--blocks", "720", "--horizons", "720"];
+        let with = |extra: &[&str]| {
+            let mut v = base.to_vec();
+            v.extend_from_slice(extra);
+            parse_args(&args(&v))
+        };
+        let a = with(&[]).unwrap();
+        assert_eq!((a.fast, a.step), (false, 1));
+        let a = with(&["--engine", "fast"]).unwrap();
+        assert_eq!((a.fast, a.step), (true, 360));
+        let a = with(&["--engine", "fast", "--step", "1800"]).unwrap();
+        assert_eq!((a.fast, a.step), (true, 1800));
+        assert_eq!(with(&["--engine", "exact", "--step", "1"]).unwrap().step, 1);
+        assert!(with(&["--step", "360"]).unwrap_err().contains("needs --engine fast"));
+        assert!(with(&["--engine", "fast", "--step", "0"]).unwrap_err().contains("not a positive block count"));
+        assert!(with(&["--engine", "quick"]).unwrap_err().contains("exact|fast"));
+        assert!(with(&["--engine", "fast", "--scenario", "root-basket"]).unwrap_err().contains("root-basket"));
     }
 
     #[test]
