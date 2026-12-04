@@ -902,13 +902,18 @@ impl MinerSellers {
 
 /// Root dividends sold as they reach the beta baskets. The basket flush credits one
 /// hotkey's queued dividends per block (`flush_pending_basket_deposits_block`) to the
-/// basket escrow account's stake; whatever that stake gained is taken out of it, as an
-/// unstake would, and sold on its subnet every [`ROOT_SELL_EVERY`] blocks in one swap
-/// per subnet (one swap per credited hotkey and subnet would cost ~100 swaps a block).
+/// basket escrow account's stake; whatever that stake gained in new shares is taken out of
+/// it, as an unstake would, and sold on its subnet every [`ROOT_SELL_EVERY`] blocks in one
+/// swap per subnet (one swap per credited hotkey and subnet would cost ~100 swaps a block).
 #[derive(Default)]
 struct RootSellers {
     escrow: Option<AccountId>,
-    watched: Vec<(AccountId, NetUid, u64)>,
+    /// Every subnet but root (the hook's flush may credit what the block's epochs queued).
+    netuids: Vec<NetUid>,
+    /// Before the flush: (hotkey, subnet, escrow stake, value of one share of the hotkey).
+    watched: Vec<(AccountId, NetUid, u64, f64)>,
+    /// The watched hotkey had queued dividends.
+    watched_queued: bool,
     owed: BTreeMap<NetUid, u64>,
     sold_tao: f64,
     /// Last block: alpha taken out of the baskets, and (alpha, TAO) sold, per subnet.
@@ -940,16 +945,24 @@ impl RootSellers {
         u64::from(SubtensorModule::get_stake_for_hotkey_and_coldkey_on_subnet(hotkey, escrow, netuid))
     }
 
-    /// Before a block: remember the escrow stake of the hotkey its flush will process.
+    /// Before a block: remember the escrow stake of the hotkey its flush will process, on
+    /// every subnet (the block's epochs, which run before the flush, may queue new credits).
     fn before_block(&mut self) {
         self.last_taken.clear();
         self.last_sold.clear();
-        self.before_flush();
+        if self.netuids.is_empty() {
+            self.netuids = SubtensorModule::get_all_subnet_netuids().into_iter().filter(|n| !n.is_root()).collect();
+        }
+        self.watch(true);
     }
 
     /// Remember the escrow stake of the hotkey the next flush will process (same cursor
-    /// walk as the pallet).
+    /// walk as the pallet), on the subnets it has queued credits on.
     fn before_flush(&mut self) {
+        self.watch(false);
+    }
+
+    fn watch(&mut self, every_subnet: bool) {
         self.escrow.get_or_insert_with(SubtensorModule::get_beta_escrow_account_id);
         let mut keys = match st::PendingBasketFlushCursor::<Runtime>::get() {
             Some(raw) => st::PendingBasketDeposits::<Runtime>::iter_keys_from(raw),
@@ -957,35 +970,43 @@ impl RootSellers {
         };
         let Some((hotkey, _)) = keys.next() else { return };
         drop(keys);
-        self.watched = st::PendingBasketDeposits::<Runtime>::iter_key_prefix(&hotkey)
-            .map(|netuid| (hotkey.clone(), netuid, 0))
+        self.watched_queued = true;
+        let netuids: Vec<NetUid> = if every_subnet {
+            self.netuids.clone()
+        } else {
+            st::PendingBasketDeposits::<Runtime>::iter_key_prefix(&hotkey).collect()
+        };
+        self.watched = netuids
+            .into_iter()
+            .map(|n| (hotkey.clone(), n, self.escrow_stake(&hotkey, n), share_value(&hotkey, n)))
             .collect();
-        for i in 0..self.watched.len() {
-            let (hk, n, _) = &self.watched[i];
-            self.watched[i].2 = self.escrow_stake(hk, *n);
-        }
     }
 
     /// Take out of the escrow what the flush credited to the watched hotkey.
     fn after_flush(&mut self) {
-        if !self.watched.is_empty() {
+        if std::mem::take(&mut self.watched_queued) {
             self.flushes += 1;
         }
-        for (hotkey, netuid, before) in std::mem::take(&mut self.watched) {
+        let mut credited = false;
+        for (hotkey, netuid, before, value) in std::mem::take(&mut self.watched) {
             let now = self.escrow_stake(&hotkey, netuid);
-            if now > before {
+            // An epoch in the same block raises the value of the escrow's shares (the
+            // hotkey's dividends): only what new shares hold is a credit.
+            let kept = if value > 0.0 { (before as f64 * (share_value(&hotkey, netuid) / value)) as u64 } else { before };
+            if now > kept {
                 let escrow = self.escrow.as_ref().expect("set before use");
                 let taken = SubtensorModule::decrease_stake_for_hotkey_and_coldkey_on_subnet(
                     &hotkey,
                     escrow,
                     netuid,
-                    (now - before).into(),
+                    (now - kept).into(),
                 );
                 *self.owed.entry(netuid).or_default() += u64::from(taken);
                 *self.last_taken.entry(netuid).or_default() += u64::from(taken);
+                credited = true;
             }
         }
-        if !self.last_taken.is_empty() {
+        if credited {
             self.credited_flushes += 1;
         }
         if self.stalled() && !self.warned {
