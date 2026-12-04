@@ -124,7 +124,9 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
 }
@@ -209,7 +211,8 @@ fn write_report(args: &Args, horizons: &[(String, u64)], now: &Current, shared: 
     );
     let path = args.out.join("dtaostats.json");
     write_atomic(&path, &serde_json::to_vec(&doc)?)?;
-    log::debug!("wrote {}", path.display());
+    write_atomic(&args.out.join("dtaostats.csv"), report::csv(&doc).as_bytes())?;
+    log::debug!("wrote {} and dtaostats.csv", path.display());
     Ok(())
 }
 

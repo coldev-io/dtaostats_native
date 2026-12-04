@@ -56,8 +56,8 @@ Building the image downloads from these domains:
 - GitHub, for the subtensor source and its git dependencies (mostly `RaoFoundation/polkadot-sdk`): `github.com` (cargo also tries `api.github.com` and does without it)
 - crates.io: `index.crates.io`, `static.crates.io`
 
-`./data/dtaostats.json` is rewritten (atomically) for every new finalized
-block. The tool runs as uid 1000 (`DTAOSTATS_UID`) when it can write
+`./data/dtaostats.json` and `./data/dtaostats.csv` are rewritten
+(atomically) for every new finalized block. The tool runs as uid 1000 (`DTAOSTATS_UID`) when it can write
 `./data`, otherwise as root, so `./data` needs no setup.
 
 To serve it with the frontend, point it at the frontend's data directory:
@@ -112,6 +112,8 @@ the exact runs' daily progress).
 `dtaostats.json` follows schema 2
 ([format](https://github.com/coldev-io/dtaostats_frontend/blob/main/docs/schema.md)),
 the same document the Python backend writes, so the frontend shows either.
+`dtaostats.csv` holds the same subnets, one row each, nested fields
+flattened with dots (`price_drop.week`), the block in the first column.
 Projections come in two scenarios. In both, no user trades and root
 dividends are claimed and sold as they accrue (while root is paid), as the
 current site's price drops assume; they are the two ends of what miners do:

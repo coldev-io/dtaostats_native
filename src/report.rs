@@ -395,3 +395,83 @@ mod tests {
         assert!(pool.dereg_excess(10.0, false) > 0.0);
     }
 }
+
+/// `dtaostats.json`'s subnets as CSV: one row per subnet, nested fields
+/// flattened with dots (`price_drop.week`), the block in the first column,
+/// then `netuid` and `name`, then every other field in name order. Missing
+/// values are empty.
+pub fn csv(doc: &Json) -> String {
+    fn flatten(prefix: &str, value: &Json, out: &mut BTreeMap<String, Json>) {
+        match value {
+            Json::Object(map) => {
+                for (k, v) in map {
+                    let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                    flatten(&key, v, out);
+                }
+            }
+            other => {
+                out.insert(prefix.to_string(), other.clone());
+            }
+        }
+    }
+    fn cell(value: Option<&Json>) -> String {
+        match value {
+            None | Some(Json::Null) => String::new(),
+            Some(Json::String(s)) if s.contains([',', '"', '\n', '\r']) => format!("\"{}\"", s.replace('"', "\"\"")),
+            Some(Json::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+        }
+    }
+    let rows: Vec<BTreeMap<String, Json>> = doc["subnets"]
+        .as_array()
+        .map(|subnets| {
+            subnets
+                .iter()
+                .map(|s| {
+                    let mut row = BTreeMap::new();
+                    flatten("", s, &mut row);
+                    row
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut columns: Vec<String> = vec!["netuid".into(), "name".into()];
+    let rest: std::collections::BTreeSet<&String> =
+        rows.iter().flat_map(|r| r.keys()).filter(|k| *k != "netuid" && *k != "name").collect();
+    columns.extend(rest.into_iter().cloned());
+    let block = cell(doc.get("block"));
+    let mut out = String::from("block,");
+    out.push_str(&columns.join(","));
+    out.push('\n');
+    for row in &rows {
+        out.push_str(&block);
+        for c in &columns {
+            out.push(',');
+            out.push_str(&cell(row.get(c)));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod csv_tests {
+    use super::*;
+
+    #[test]
+    fn csv_flattens_quotes_and_leaves_missing_cells_empty() {
+        let doc = json!({
+            "block": 7,
+            "subnets": [
+                {"netuid": 1, "name": "a,b", "price": 0.5, "price_drop": {"day": 1.25, "week": null}},
+                {"netuid": 2, "name": "say \"hi\"", "price": 2, "exact": {"price_drop": {"day": 3}}},
+            ]
+        });
+        assert_eq!(
+            csv(&doc),
+            "block,netuid,name,exact.price_drop.day,price,price_drop.day,price_drop.week\n\
+             7,1,\"a,b\",,0.5,1.25,\n\
+             7,2,\"say \"\"hi\"\"\",3,2,,\n"
+        );
+    }
+}
