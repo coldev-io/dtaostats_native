@@ -26,7 +26,6 @@ pub fn utc(seconds: u64) -> String {
 
 impl log::Log for Logger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        // the runtime logs a lot at debug level; only its warnings and errors are shown
         let ours = metadata.target().starts_with("dtaostats");
         // the runtime logs a lot at debug level: its debug lines only with DTAOSTATS_LOG=trace
         metadata.level() <= self.level && (ours || metadata.level() <= log::Level::Warn || self.level == log::LevelFilter::Trace)
@@ -55,7 +54,7 @@ mod tests {
     #[test]
     fn utc_dates() {
         assert_eq!(super::utc(0), "1970-01-01T00:00:00Z");
-        assert_eq!(super::utc(1_796_400_000), "2026-12-04T18:40:00Z");
+        assert_eq!(super::utc(1_796_400_000), "2026-12-04T16:00:00Z");
         assert_eq!(super::utc(951_782_400), "2000-02-29T00:00:00Z");
     }
 }
