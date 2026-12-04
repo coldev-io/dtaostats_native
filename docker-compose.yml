@@ -6,7 +6,8 @@ services:
     environment:
       # A subtensor node with RPC on port 9944; host.docker.internal is the machine running Docker.
       # The node must accept RPC from containers (e.g. --rpc-external) and keep the state of
-      # recent blocks for as long as a forecast reads it (an archive node, or --state-pruning 1200).
+      # recent blocks for longer than the longest forecast runs (an archive node, or
+      # --state-pruning 2400).
       DTAOSTATS_NODE: ${DTAOSTATS_NODE:-http://host.docker.internal:9944}
       DTAOSTATS_DAYS: ${DTAOSTATS_DAYS:-1,7,28}
       DTAOSTATS_ROOT_SELLING: ${DTAOSTATS_ROOT_SELLING:-1}

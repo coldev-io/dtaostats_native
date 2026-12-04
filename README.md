@@ -8,16 +8,23 @@ The program links the runtime of the subtensor release named in
 runs the runtime's own code on the state of a block, read from a node:
 
 - **The figures of each block** come from the runtime's getters, and the next
-  block's emission (TAO injected, chain buys, alpha emitted, root's share) from
-  the coinbase's own functions. About 0.2 s a block on a local node.
+  block's emission (TAO injected, chain buys, alpha emitted, root's and the
+  stakers' alpha) from the next block's own coinbase, run and rolled back: what
+  the chain then records, to the rao. 0.1 to 0.3 s a block on a local node.
 - **The forecasts** (1, 7 and 28 days by default) run the subtensor block step
   forward, block by block, from a real block's state: coinbase, emission gate,
   epochs, root's dividend queue, gamma conversions, moving prices. Nothing of the
-  chain's economics is written a second time here.
+  chain's economics is written a second time here. Each horizon is renewed on a
+  worker of its own: the 1-day figures every 6 to 8 minutes.
 - **`verify`** starts real blocks from their parents' state and compares what
-  the runtime writes with what the chain stored: identical, value for value.
+  the runtime writes with what the chain stored (identical, value for value), and
+  the files' next-block flows with what the chain then recorded.
 - **A subtensor upgrade is a one-line change**: put the new tag in
   `SUBTENSOR_TAG`, rebuild, run `verify` (see [Upgrading](#upgrading-subtensor)).
+- **Only the node.** At runtime the program connects to the node it is given
+  and to nothing else, so it runs on a machine without internet access. One
+  container, a healthcheck, and it drops root to the owner of the data
+  directory.
 
 The files have the format of dtaostats.io and of the Python backend
 (dtaostats_python): the original JSON keys and the 48 original CSV columns in
@@ -35,9 +42,15 @@ locks, the beta index) keep reaching keys that the first blocks did not read.
 docker compose up -d
 ```
 
-The first build compiles the runtime: about 5 minutes on 8 cores, 4 GB of
-memory. Then `./data/dtaostats.json` and `./data/dtaostats.csv` are written for
-every finalized block; `docker compose logs -f` shows one line per block.
+With a node that listens only on 127.0.0.1, give the service
+`network_mode: host` and `DTAOSTATS_NODE=http://127.0.0.1:9944`.
+
+The first build downloads subtensor at the tag with its crates and compiles the
+runtime. That took 4 minutes with empty caches and 6 build jobs
+(`docker compose build --build-arg CARGO_BUILD_JOBS=6`; without the argument,
+cargo uses every core). Then `./data/dtaostats.json` and `./data/dtaostats.csv`
+are written for every finalized block; `docker compose logs -f` shows one line
+per block.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -85,13 +98,14 @@ transactions it opens and rolls back. Nothing is ever written to the node.
 
 `src/report.rs` reads each subnet with the runtime's types and getters: pool
 reserves, the swap pallet's price and weights, `root_proportion`, emission
-weights, `MinerBurned`, registration and immunity. For the next block it calls the
-coinbase's functions in a transaction that is rolled back:
+weights, `MinerBurned`, registration and immunity. For the next block it runs the
+coinbase as `run_coinbase` does, in a transaction that is rolled back:
 `get_subnets_to_emit_to`, `get_subnet_block_emissions` (emission shares from
-moving prices, the gate and miner burn) and `get_subnet_terms` (injection, the
-injection cap and chain buys). `src/output.rs` then derives the dtaostats
-columns (low price, equilibrium price, locked TAO, liquidation price) with the
-original's definitions, on the pool's own weights.
+moving prices, the gate and miner burn), `get_subnet_terms` (injection, the
+injection cap and chain buys) and `emit_to_subnets`, whose writes give root's
+and the stakers' alpha exactly as the chain will queue them. `src/output.rs`
+then derives the dtaostats columns (low price, equilibrium price, locked TAO,
+liquidation price) with the original's definitions, on the pool's own weights.
 
 ### Forecasts
 
@@ -130,12 +144,15 @@ lower priority (nice +10), so they never delay a block's files.
 ## Checked against the chain
 
 `verify` runs a real block's hooks from its parent's state as a node does
-(`Executive::initialize_block`) and compares what they wrote with the chain.
-`verify --blocks 5` on blocks 9,649,671 to 9,649,675 found every hook record of
-every subnet identical in all five; the last one:
+(`Executive::initialize_block`) and compares what they wrote with the chain. It
+also computes the parent's files the way `once` and `run` do, and compares
+their next-block flows with what the chain recorded in the block.
+`verify --blocks 5` on blocks 9,649,853 to 9,649,857 found every hook record of
+every subnet identical, and every predicted flow equal to the chain's record to
+the rao, in all five. The last one:
 
 ```
-verify block 9649675: hooks run in 9.1s on 308474 values read from the node: every hook record identical
+verify block 9649857: hooks run in 8.9s on 544176 values read from the node (1618 requests, 1870 calls, 221.77 MB, 7.38s): every hook record identical
   LastEpochBlock             133/133 subnets identical
   MinerBurned                133/133 subnets identical
   PendingGammaEmission       133/133 subnets identical
@@ -151,10 +168,18 @@ verify block 9649675: hooks run in 9.1s on 308474 values read from the node: eve
   SubnetGammaPrice           133/133 subnets identical
   SubnetMovingPrice          133/133 subnets identical
   SubnetTaoInEmission        133/133 subnets identical
-  all subtensor and swap values the hooks wrote: 2694/2702 equal the chain's after the whole block
-    SubtensorModule::SubnetAlphaIn: 2 of 110 differ (also changed by the block's extrinsics)
-    SubtensorModule::SubnetAlphaOut: 2 of 132 differ (also changed by the block's extrinsics)
-    SubtensorModule::SubnetTAO: 2 of 108 differ (also changed by the block's extrinsics)
+  next-block flows the files give at block 9649856 (subnets with an epoch here skip the pots): every one equals the chain's record to the rao
+    alpha_emission           132/132 subnets
+    alpha_injected           132/132 subnets
+    root_alpha               131/131 subnets
+    staker_alpha             131/131 subnets
+    tao_injected             132/132 subnets
+  all subtensor and swap values the hooks wrote: 4215/4231 equal the chain's after the whole block
+    SubtensorModule::DeferredBasketRates: 1 of 46 differ (also changed by the block's extrinsics)
+    SubtensorModule::SubnetAlphaIn: 3 of 111 differ (also changed by the block's extrinsics)
+    SubtensorModule::SubnetAlphaOut: 4 of 132 differ (also changed by the block's extrinsics)
+    SubtensorModule::SubnetTAO: 3 of 109 differ (also changed by the block's extrinsics)
+    SubtensorModule::SubnetVolume: 3 of 45 differ (also changed by the block's extrinsics)
     SubtensorModule::TotalIssuance: 1 of 1 differ (also changed by the block's extrinsics)
     SubtensorModule::TotalStake: 1 of 1 differ (also changed by the block's extrinsics)
 ```
@@ -164,18 +189,23 @@ transactions (stakes, unstakes) changed after the hooks ran.
 
 ## Speed and load
 
-Measured on this machine against a local lite node:
+Measured on a 32-core server that was running other jobs too, against a local
+lite node limited to 2 CPUs, with the default settings (three horizons, both
+scenarios):
 
 | | |
 |---|---|
-| a block's files, forecasts aside | 0.2-0.4 s, 18 requests (one batch of the keys the last block read, plus the listings it iterates) |
-| a forecast, 1 day (7,200 blocks) | about 6 minutes, of which 3 reading the start block's state (860k values, 420 MB, 59k requests) |
-| a forecast, 28 days | about 2.5 hours |
-| memory | about 400 MB per forecast worker |
+| a block's files, forecasts aside | 0.1 s median, 26 requests (0.5 MB): one batch of the keys the last block read, plus the listings it iterates. Over the 32 blocks while the three workers started, 90% took under 0.3 s and none over 1.2 s |
+| 1-day forecast, both scenarios | renewed every 6 to 8 minutes (342-479 s, the start state's read included); the first after a start takes 6 to 9 minutes (380-559 s) |
+| 7-day forecast, both scenarios | 31 minutes (1,846 s) |
+| 28-day forecast | 1 h 22 min (4,891 s) for one scenario from a cold start, with the other measurements running beside it; the worker runs the two scenarios side by side |
+| memory | 2.8 GB with the three horizons (about 0.9 GB per horizon: two copies of the state it read) |
+| node | a run's start state is about 860,000 values (420 MB), fetched in about 18 requests from the keys the previous run read; during a worker's first run, 1,600-3,900 single reads per 1,000 blocks as the chain's sweeps reach new keys, a few dozen in later runs |
 
 A forecast is sequential: each block depends on the one before. Most of its
 time is the runtime's own pool maths (big-integer powers for every injection and
-swap) and its storage reads.
+swap) and its storage reads. To spare a small machine, forecast fewer horizons
+(`DTAOSTATS_DAYS=1,7`) or none (`DTAOSTATS_FORECAST=0`).
 
 ## Upgrading subtensor
 
@@ -192,16 +222,19 @@ swap) and its storage reads.
 
 Same as the Python backend's. `dtaostats.json` has `time` (the block's
 timestamp), `block`, one `sn<N>` object per subnet, `summary` (per-block network
-totals), `network_immunity_period` and `meta` (block hash, runtime spec, the
-forecast runs behind the horizon fields, node usage).
+totals), `network_immunity_period` and `meta` (block hash, runtime spec, node
+usage, and in `simulation.runs` the start block and run time behind each
+scenario's horizon fields).
 
 Per subnet, the original keys first: `price`, `trading_price`, `low_price`,
 `tao_in`, `alpha_in`, `alpha_out`, `alpha_held`, `alpha_burned`, `alpha_ratio`,
 `tao_locked`, `tao_dereg_excess`, `liq_price`, `root_prop`, `yield_4wpct`,
 `burnpct`. Then `name`, `moving_price`, `eq_price`, `alpha_staked`,
 `alpha_protocol`, `registered_at`, `immunity_left_blocks`, `dereg_unfavorable`,
-`dereg_rank`, the ratio and horizon percentages, `emission_split`,
-`root_share`, `takeover` (the original CSV's takeover scenario) and the next
+`dereg_rank`, the ratio and horizon percentages, `miner_burn_pct`,
+`withheld_alpha` (whether the miner alpha an owner withholds is recycled or
+burned), `fee_pct` (the pool's swap fee), `emission_split`, `root_share`,
+`takeover` (the original CSV's takeover scenario) and the next
 block's flows (`emission_share`, `tao_emission`, `tao_injected`,
 `alpha_injected`, `chain_buy_tao`, `alpha_emission`, `root_alpha`,
 `staker_alpha`).
@@ -232,16 +265,22 @@ SUBTENSOR_TAG     the subtensor release linked
 
 ## Logs
 
-One line per block, and one when a forecast reaches a horizon:
+One line per block, and one when a forecast reaches a horizon (here with
+`--days 1,2 --out run-test3`):
 
 ```
-2026-12-04T15:31:51Z INFO block 9649507: 132 subnets | chain 0.3s (18 requests, 19 calls, 0.34 MB, 0.30s) | forecasts from block 9649415 / from block 9649415 | wrote data/dtaostats.json, data/dtaostats.csv
-2026-12-04T15:31:24Z INFO forecast from block 9649415 (root sells 100%): 1 days reached in 370s
+2026-12-04T16:11:08Z INFO forecast from block 9649669 (root sells 100%, miners sell): 1 days reached in 428s
+2026-12-04T16:13:53Z INFO block 9649719: 132 subnets | chain 0.1s (18 requests, 19 calls, 0.34 MB, 0.13s) | forecasts from 1d 9649669, 2d -/- | wrote run-test3/dtaostats.json, run-test3/dtaostats.csv
 ```
+
+`1d 9649669` is the block the newest 1-day figures start from (`base/est` when
+the two scenarios' runs differ, `-` while none has finished). `DTAOSTATS_LOG=debug`
+adds a line every 1,000 forecast blocks with what the node was asked for them.
 
 ## Tests
 
 ```sh
+scripts/build.sh    # once, to set up .subtensor/
 cd .subtensor && SKIP_WASM_BUILD=1 cargo test -p dtaostats-native
 ```
 
