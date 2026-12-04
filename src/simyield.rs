@@ -1,4 +1,4 @@
-//! The alpha_yield_pct read-out (cm C0049 + C0050, the ruled formula). Integers in rao, sums u128.
+//! The alpha_yield_pct read-out (the agreed formula). Integers in rao, sums u128.
 //!
 //! S0 at block B, per netuid n, from the seed of B:
 //!   S0 = SubnetAlphaOut[n]

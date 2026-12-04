@@ -33,8 +33,9 @@
 //!
 //! What it leaves out, listed in meta.fast.left_out: the per-block cap on epochs (an epoch the
 //! chain defers by a block or more is drained at its scheduled block), the gamma conversion's sale
-//! floor, purchase ceiling and fee settlement, and the hook's other per-block work (registration
-//! prices, the basket flush, the root maps), which moves no forecast value.
+//! floor, purchase ceiling and fee settlement, the hook's other per-block work (registration
+//! prices, the basket flush, the root maps), which moves no forecast value, and the epoch
+//! consensus: a subnet on Null consensus is drained by the same rule as a Yuma subnet.
 
 use super::*;
 use pallet_subtensor::subnets::emission_weights::EmissionIndex;
@@ -480,7 +481,8 @@ fn meta(a: &SimArgs, p: &Plan, f: &Fast, hs: &[u32], complete: bool, blocks_run:
             "left_out": [
                 "the per-block cap on epochs: a deferred epoch is drained at its scheduled block",
                 "in the gamma conversion: the sale floor, the purchase ceiling and the author fee settlement",
-                "the block hook's other work (registration prices, the basket flush, the root maps), which moves no forecast value"
+                "the block hook's other work (registration prices, the basket flush, the root maps), which moves no forecast value",
+                "the epoch consensus: a subnet on Null consensus (SubnetEpochConsensus) is drained by the same rule as a Yuma subnet; the chain's non-Yuma epoch rules are not modelled"
             ],
         },
     })

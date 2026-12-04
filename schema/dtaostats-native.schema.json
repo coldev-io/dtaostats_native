@@ -715,7 +715,7 @@
             "yield_4wpct": "root_miner",
             "new_default": "none"
           },
-          "description": "The fixed object the shared schema pins (schema/dtaostats.schema.json), written in the Python program's words for that shape only. This program does not model it: its yield_4wpct is null and its simulation runs the nobody-sells scenario (none) only, whatever ROOT_SELL and MINER_SELL say; meta.model_pending always lists sell_scenario, and yield_4wpct while it is null."
+          "description": "The fixed object the shared schema pins (schema/dtaostats.schema.json), written in the Python program's words for that shape only. This program does not run that object: its forecast always runs both sell cases (sim.miners_hold and sim.miners_sell), and ROOT_SELL and MINER_SELL only pick the forecast that fills yield_4wpct (see yield_4wpct). meta.model_pending always lists sell_scenario, and yield_4wpct while some row has it null."
         },
         "oracle": {
           "type": [

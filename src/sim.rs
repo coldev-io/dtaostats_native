@@ -517,7 +517,11 @@ fn item_names() -> BTreeMap<Vec<u8>, String> {
 fn assumptions(oracle: Oracle, corrections: bool, scenario: Scenario) -> Vec<&'static str> {
     let mut a = vec![
         "every value names its phase: start prices are read on the seeded state before any step, later prices after the block's subtensor hook and the harness writes",
-        "no discretionary sales: miners and validators keep their alpha, root dividends stay unsold",
+        match scenario {
+            Scenario::None | Scenario::RootBasket => "no discretionary sales: miners and validators keep their alpha, root dividends stay unsold",
+            Scenario::Root => "no discretionary sales but root's: miners and validators keep their alpha; root's dividends are sold as the scenario line says",
+            Scenario::RootMiner => "no discretionary sales but root's and the miners': validators keep their alpha; root's dividends and the miners' held alpha are sold as the scenario line says",
+        },
         "a fixed stand-in block author receives the pool fees",
         "no user extrinsics; governance and owner parameters stay as at the start block; queued scheduler and encrypted calls are logged, never run",
         "the chain's own epoch schedule runs as seeded, with its per-block cap and deferral; every epoch slot is taken as consistent",

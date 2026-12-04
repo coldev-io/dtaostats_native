@@ -31,8 +31,8 @@ empty value.)
                        names; for tests and checks).
   FORECAST_STEP        the forecast's step in blocks. Default 1800: the fast engine (--engine fast
                        --step 1800), both scenarios in about 10 s on one core. 1 = the exact engine
-                       (the runtime's whole block hook every block, about 75 minutes per scenario for
-                       four weeks): the verify mode.
+                       (the runtime's whole block hook every block; one scenario of four weeks took
+                       1 h 46 min on one core): the verify mode.
   SIM_MAX_SECONDS      the wall-clock limit of one simulation run: a run still going after this many
                        seconds is stopped and counts as failed. Default 21600 (6 hours).
   POLL_SECONDS         seconds between two reads of the finalized head. Default 3.
