@@ -1,0 +1,7 @@
+target*
+data
+out
+.git
+*.snap
+**/__pycache__
+vendor

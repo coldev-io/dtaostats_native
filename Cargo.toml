@@ -1,0 +1,55 @@
+[package]
+name = "dtaostats-native"
+version = "0.1.0"
+edition = "2024"
+license = "MIT-0"
+description = "dtaostats computed by the subtensor runtime itself: live finney state, native runtime, forward simulation"
+publish = false
+
+# ---------------------------------------------------------------------------------------
+# The subtensor release this tool is built against. `scripts/bump_subtensor.py <tag>`
+# rewrites every `tag`/`rev` below and regenerates .cargo/config.toml from that release.
+# ---------------------------------------------------------------------------------------
+[dependencies]
+node-subtensor-runtime = { git = "https://github.com/opentensor/subtensor", tag = "v498", features = ["std"] }
+pallet-alpha-assets = { git = "https://github.com/opentensor/subtensor", tag = "v498", features = ["std"] }
+pallet-subtensor = { git = "https://github.com/opentensor/subtensor", tag = "v498", features = ["std"] }
+pallet-subtensor-swap = { git = "https://github.com/opentensor/subtensor", tag = "v498", features = ["std"] }
+subtensor-runtime-common = { git = "https://github.com/opentensor/subtensor", tag = "v498", features = ["std"] }
+subtensor-swap-interface = { git = "https://github.com/opentensor/subtensor", tag = "v498", features = ["std"] }
+
+frame-remote-externalities = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+frame-support = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+frame-system = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+pallet-aura = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+pallet-timestamp = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+sp-consensus-aura = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+sp-core = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+sp-externalities = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+sp-io = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+sp-runtime = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+sp-state-machine = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+sp-trie = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+substrate-rpc-client = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+
+frame-metadata = { version = "23.0.0", features = ["current"] }
+merkleized-metadata = "0.5.0"
+codec = { package = "parity-scale-codec", version = "3.7.5", features = ["derive"] }
+substrate-fixed = { git = "https://github.com/encointer/substrate-fixed.git", tag = "v0.6.0" }
+
+clap = { version = "4.5.4", features = ["derive", "env"] }
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+log = "0.4.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1.0.141", features = ["preserve_order"] }
+tokio = { version = "1.38", features = ["macros", "rt-multi-thread", "time"] }
+# The runtime's fixed-point math allocates big integers all the time: mimalloc makes a
+# simulated block ~25 % faster than the system allocator (DESIGN.md, Timings).
+mimalloc = { version = "0.1", default-features = false }
+
+[profile.release]
+# Matches subtensor: the runtime relies on unwinding panics in a few defensive paths.
+panic = "unwind"
+# ~5 % faster simulated blocks for about the same build time (fat LTO: no faster, twice
+# the build time).
+lto = "thin"
