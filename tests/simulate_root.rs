@@ -68,8 +68,9 @@ fn root_sells_the_drained_root_alpha_within_eight_blocks() {
 }
 
 /// root-miner on the same 8 blocks: root sells as under root (the same root lots), and the miners'
-/// held server alpha is sold too, so some subnet's price falls further than under root. (A sale is
-/// a TAO outflow, which moves the emission shares, so another subnet's price can also fall less.)
+/// held server alpha is sold too, so some subnet's price falls further than under root. (A sale
+/// lowers that subnet's moving price and so its emission share, which the other subnets gain, so
+/// another subnet's price can also fall less.)
 #[test]
 fn root_miner_sells_the_miners_held_alpha_too() {
     let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("simulate-root-miner");

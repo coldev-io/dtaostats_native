@@ -513,7 +513,7 @@ fn assumptions(oracle: Oracle, corrections: bool, scenario: Scenario) -> Vec<&'s
                     "root sell: at each drain the whole root bucket (no validator take), with any lot carried from the subnet's earlier drain, is sold into that subnet's pool as the root claim sells basket alpha: the runtime's swap_alpha_for_tao, fee-free, at the swap's minimum price, in chunks of at most 1000 x SubnetAlphaIn; the TAO goes to the root subnet account and root reserves, with no per-hotkey root stake; a ReservesTooLow failure writes the lot off (burned), any other failure carries it to the next drain"
                 }
                 Scenario::RootMiner => {
-                    "root and miner sell: root sells as in the root scenario (the whole root bucket and any carried lot, fee-free, at the swap's minimum price, in chunks of at most 1000 x SubnetAlphaIn, the TAO to the root subnet account; a ReservesTooLow failure writes the lot off, any other failure carries it); then, at the same drain, the miners' server alpha that is held (the server bucket less the withheld share), with any lot carried from the subnet's earlier drain, is sold into that subnet's pool as an unstake sells: the same swap and chunks, fee-free, at the swap's minimum price; the TAO leaves the subnet to a stand-in miner account (32 bytes of 8, no secret) and is recorded as a TAO outflow, as remove_stake records it; any failure carries the lot to the next drain"
+                    "root and miner sell: root sells as in the root scenario (the whole root bucket and any carried lot, fee-free, at the swap's minimum price, in chunks of at most 1000 x SubnetAlphaIn, the TAO to the root subnet account; a ReservesTooLow failure writes the lot off, any other failure carries it); then, at the same drain, the miners' server alpha that is held (the server bucket less the withheld share), with any lot carried from the subnet's earlier drain, is sold into that subnet's pool as remove_stake sells it: one swap with the swap fee, at the swap's minimum price; the TAO leaves the subnet to a stand-in miner account (32 bytes of 8, no secret) and is recorded as a TAO outflow; the block author's share of the alpha fee is burned, as the chain burns it when a block has no author (a forecast block has none); alpha the price limit leaves unsold, and any lot whose sale fails, is carried to the next drain"
                 }
             },
             "after a drain correction the stored root proportion is recomputed from the corrected alpha outstanding",
@@ -1463,10 +1463,15 @@ impl Run<'_> {
             if lot > 0 {
                 let lot64 = u64::try_from(lot).unwrap_or(u64::MAX);
                 match miner_sell(dn, lot64) {
-                    Ok(tao) => {
-                        *self.sold_s.entry(d).or_default() += lot;
+                    Ok((tao, sold)) => {
+                        let sold = u128::from(sold);
+                        *self.sold_s.entry(d).or_default() += sold;
+                        if lot > sold {
+                            *self.unsold_s.entry(d).or_default() += lot - sold;
+                            self.corr.miner_carried += 1;
+                        }
                         self.corr.miner_sold += 1;
-                        self.corr.miner_sold_rao += lot;
+                        self.corr.miner_sold_rao += sold;
                         self.corr.miner_sold_tao_rao += u128::from(tao);
                     }
                     Err(e) => {
@@ -1757,9 +1762,9 @@ fn root_sell(dn: NetUid, alpha: u64) -> Result<u64, sp_runtime::DispatchError> {
     })
 }
 
-/// The swap of root_sell, shared by miner_sell: swap_alpha_for_tao fee-free at the swap's minimum
-/// price, in chunks of at most the alpha reserve x 1000 on a dynamic subnet. Returns the TAO paid
-/// out. The caller holds the transaction.
+/// The swap of root_sell: swap_alpha_for_tao fee-free at the swap's minimum price, in chunks of at
+/// most the alpha reserve x 1000 on a dynamic subnet. Returns the TAO paid out. The caller holds
+/// the transaction.
 fn swap_alpha_chunks(dn: NetUid, alpha: u64) -> Result<u64, sp_runtime::DispatchError> {
     use subtensor_runtime_common::TaoBalance;
     const MIN_PRICE: u64 = 1_000;
@@ -1783,25 +1788,49 @@ fn swap_alpha_chunks(dn: NetUid, alpha: u64) -> Result<u64, sp_runtime::Dispatch
     Ok(total)
 }
 
-/// The miners' sale of their held server alpha (--scenario root-miner), as remove_stake sells
-/// (stake_utils.rs unstake_from_subnet_with_flush_work), built from the runtime's pub pieces: the
-/// swap of root_sell (fee-free, so there is no block author fee to settle; that settlement is
-/// crate-private), the TAO from the subnet account to a stand-in miner account (32 bytes of 8, no
-/// secret), then record_tao_outflow (subnet_emissions.rs:83), the flow record a remove_stake makes
-/// and the emission shares read. All or nothing: a failure rolls every chunk back. Returns the TAO
-/// received.
-fn miner_sell(dn: NetUid, alpha: u64) -> Result<u64, sp_runtime::DispatchError> {
+/// The miners' sale of their held server alpha (--scenario root-miner), as remove_stake sells it
+/// (stake_utils.rs unstake_from_subnet_with_flush_work), built from the runtime's pub pieces:
+/// - ONE swap_alpha_for_tao with the swap fee, at the swap's minimum price (a user unstake: no
+///   chunks, those belong to the root claim);
+/// - the TAO from the subnet account to a stand-in miner account (32 bytes of 8, no secret);
+/// - the block author's alpha fee settled as settle_alpha_fee_to_author settles it (crate-private,
+///   so rebuilt here): sold fee-free and paid to the author, or burned when the block has no
+///   author, as in this forecast;
+/// - record_tao_outflow of the TAO that left the pool. In v498 no forecast value reads that
+///   record: the emission shares follow the moving price.
+/// All or nothing: a failure rolls the sale back. Returns (TAO received, alpha sold); alpha the
+/// price limit leaves unsold stays with the miners.
+fn miner_sell(dn: NetUid, alpha: u64) -> Result<(u64, u64), sp_runtime::DispatchError> {
     use frame_support::storage::{TransactionOutcome, with_transaction};
-    use subtensor_runtime_common::TaoBalance;
+    use subtensor_runtime_common::{AuthorshipInfo, TaoBalance};
+    const MIN_PRICE: u64 = 1_000;
     with_transaction(|| {
-        let r = (|| -> Result<u64, sp_runtime::DispatchError> {
+        let r = (|| -> Result<(u64, u64), sp_runtime::DispatchError> {
             if alpha == 0 {
-                return Ok(0);
+                return Ok((0, 0));
             }
-            let total = swap_alpha_chunks(dn, alpha)?;
-            SubtensorModule::transfer_tao_from_subnet(dn, &sp_runtime::AccountId32::new([8u8; 32]), total.into())?;
-            SubtensorModule::record_tao_outflow(dn, TaoBalance::from(total));
-            Ok(total)
+            let min_price = TaoBalance::from(MIN_PRICE);
+            let out = SubtensorModule::swap_alpha_for_tao(dn, AlphaBalance::from(alpha), min_price, false)?;
+            let sold = alpha_u64(out.amount_paid_in).saturating_add(alpha_u64(out.fee_paid)).min(alpha);
+            if sold == 0 {
+                return Err(pallet_subtensor::Error::<Runtime>::AmountTooLow.into());
+            }
+            let tao = u64::from(out.amount_paid_out);
+            SubtensorModule::transfer_tao_from_subnet(dn, &sp_runtime::AccountId32::new([8u8; 32]), tao.into())?;
+            let author = <<Runtime as pallet_subtensor::Config>::AuthorshipProvider as AuthorshipInfo<sp_runtime::AccountId32>>::author();
+            let fee_tao = match author {
+                Some(author) => {
+                    let s = SubtensorModule::swap_alpha_for_tao(dn, out.fee_to_block_author, min_price, true)?;
+                    SubtensorModule::transfer_tao_from_subnet(dn, &author, s.amount_paid_out.into())?;
+                    u64::from(s.amount_paid_out)
+                }
+                None => {
+                    SubtensorModule::burn_subnet_alpha(dn, out.fee_to_block_author);
+                    0
+                }
+            };
+            SubtensorModule::record_tao_outflow(dn, TaoBalance::from(tao.saturating_add(fee_tao)));
+            Ok((tao, sold))
         })();
         match r {
             Ok(t) => TransactionOutcome::Commit(Ok(t)),
