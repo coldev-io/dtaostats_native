@@ -729,7 +729,14 @@ differences in percentage points (`scripts/forecast_diff.py REF CAND --markdown`
 | `price_drop_one_day_no_root_sell` | 132 | 0.0000 | 0.0001 | 0.0015 | sn76 0.888/0.890, sn97 0.131/0.132, sn80 -1.147/-1.146 |
 | `net_yield_per_day_no_root_sell` | 132 | 0.0003 | 0.0013 | 0.0036 | sn57 0.903/0.907, sn131 0.703/0.706, sn133 1.055/1.058 |
 
-ACCURACY_7D_28D
+7 days, against the previous commit's per-block run (its root sellers count credits
+slightly differently, below; the per-block run of this code for 7 and 28 days and all
+columns follows in the next table):
+
+| key | subnets | median | p95 | max | largest (per block / steps) |
+| --- | --- | --- | --- | --- | --- |
+| `yield_per_week` | 132 | 0.0003 | 0.0060 | 0.0553 | sn133 8.742/8.798, sn57 7.072/7.103, sn131 5.573/5.590 |
+| `price_drop_one_week` | 132 | 0.0040 | 0.2834 | 0.5603 | sn113 43.024/43.584, sn26 30.758/31.192, sn132 68.753/69.124 |
 
 **Where the steps differ, and why.** The hold scenario (`*_no_root_sell`) and the
 yields agree to hundredths of a point. The differences concentrate on the root-sells

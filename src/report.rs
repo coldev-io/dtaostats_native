@@ -53,11 +53,16 @@ pub fn eta_seconds(elapsed: f64, simulated: u32, target: u32) -> Option<f64> {
     (simulated > 0).then(|| (elapsed / f64::from(simulated) * f64::from(target - simulated)).round())
 }
 
+/// The run in flight that is furthest on: the next to complete.
+fn leading_run(meta: &Meta) -> Option<&RunProgress> {
+    meta.forecast_runs.iter().max_by_key(|r| (r.simulated, std::cmp::Reverse(r.from_block)))
+}
+
 /// Per horizon of the document: `done` (its columns are filled, from `from_block`), or
-/// `running` (the newest run in flight is simulating it; `eta_seconds` until its columns
+/// `running` (the leading run in flight is simulating it; `eta_seconds` until its columns
 /// can be shown, `null` until the run's first progress report), or `waiting` (no run).
 fn forecast_status(forecast: Option<&Forecast>, meta: &Meta) -> Value {
-    let newest = meta.forecast_runs.iter().max_by_key(|r| r.from_block);
+    let newest = leading_run(meta);
     meta.horizons
         .iter()
         .enumerate()
@@ -77,10 +82,10 @@ fn forecast_status(forecast: Option<&Forecast>, meta: &Meta) -> Value {
         .into()
 }
 
-/// The newest run in flight: the next forecast to be shown.
+/// The leading run in flight: the next complete forecast to be shown.
 fn forecast_next(meta: &Meta) -> Value {
     let longest = meta.horizons.last().map_or(0, |h| h.blocks);
-    match meta.forecast_runs.iter().max_by_key(|r| r.from_block) {
+    match leading_run(meta) {
         Some(r) => json!({
             "from_block": r.from_block,
             "steps": r.steps,

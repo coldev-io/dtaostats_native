@@ -191,8 +191,10 @@ fn start_forecast(
         let longest = horizons.last().map_or(0, |h| h.blocks);
         let progress = |simulated: u32| {
             let mut slot = slot.lock().expect("not poisoned");
-            if let Some(run) = slot.runs.get_mut(&from) {
-                run.simulated = simulated;
+            match slot.runs.get_mut(&from) {
+                // each scenario reports when the slowest one passes a mark: log it once
+                Some(run) if run.simulated < simulated => run.simulated = simulated,
+                _ => return,
             }
             let eta = report::eta_seconds(t.elapsed().as_secs_f64(), simulated, longest);
             log::info!(
@@ -208,9 +210,14 @@ fn start_forecast(
             let name = horizons.iter().find(|h| h.blocks == reached).map_or("?", |h| h.label.as_str());
             log::info!("forecast from #{from}: {name} reached after {:.0?}", t.elapsed());
             let mut slot = slot.lock().expect("not poisoned");
-            // Before the first complete forecast: show the horizons of the newest run.
-            if slot.forecast.is_none() && slot.partial.as_ref().is_none_or(|p| p.block() <= Some(from)) {
-                let mut f = sim::forecast(from, &horizons, runs);
+            // Before the first complete forecast: show the run with the most horizons
+            // done (the newer one when tied), so no column goes back to null.
+            let mut f = sim::forecast(from, &horizons, runs);
+            let filled = |f: &Forecast| f.from_block.iter().flatten().count();
+            let newer = slot.partial.as_ref().is_none_or(|p| {
+                (filled(&f), f.block()) >= (filled(p), p.block())
+            });
+            if slot.forecast.is_none() && newer {
                 f.steps = label.clone();
                 f.seconds = t.elapsed().as_secs_f64();
                 slot.partial = Some(f);
@@ -509,8 +516,8 @@ fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, output: 
 /// When forecasts start: a new run every `every` (from the newest imported state),
 /// at most `jobs` at a time. Runs overlap, so a forecast that takes longer than `every`
 /// to simulate is still refreshed every `every`; each run needs 3 cores and up to ~1.2 GB
-/// (DESIGN.md, Resources). `every` = None: the last run's duration / `jobs` (staggered
-/// runs back to back), one run at a time until the first is done.
+/// (DESIGN.md, Resources). `every` = None: a run's duration / `jobs` (staggered runs
+/// back to back; before the first run is done, its duration as estimated from its pace).
 pub struct Schedule {
     pub every: Option<Duration>,
     pub jobs: usize,
@@ -579,7 +586,15 @@ async fn follow(
         jobs.retain(|j| !j.is_finished());
         let interval = schedule.every.or_else(|| {
             let slot = slot.lock().expect("not poisoned");
-            slot.forecast.as_ref().map(|f| Duration::from_secs_f64(f.seconds / schedule.jobs.max(1) as f64))
+            // A run's duration: the last complete one's, or before it, that of the run in
+            // flight at its pace so far (once it has simulated a day).
+            let longest = f64::from(horizons.last().map_or(0, |h| h.blocks));
+            let seconds = slot.forecast.as_ref().map(|f| f.seconds).or_else(|| {
+                let run = slot.runs.values().max_by_key(|r| r.from_block)?;
+                (f64::from(run.simulated) >= sim::BLOCKS_PER_DAY as f64)
+                    .then(|| run.started.elapsed().as_secs_f64() * longest / f64::from(run.simulated))
+            })?;
+            Some(Duration::from_secs_f64(seconds / schedule.jobs.max(1) as f64))
         });
         let due = match (*last, interval) {
             (None, _) => true,

@@ -3,7 +3,8 @@
 # and apply the patches in patches/ (DESIGN.md, "Patched dependencies"):
 #
 #   vendor/subtensor     subtensor release (the runtime); patches/pallet-subtensor-step.patch
-#                        adds the forecast's time step to the block emission (1 = unchanged)
+#                        adds the forecast's time step: block emission, price moving
+#                        averages and Null epoch cap of a block standing for K (1 = unchanged)
 #   vendor/safe-bigmath  the swap's fixed-point pow; patches/safe-bigmath-ln2-cache.patch
 #                        computes ln 2 once per precision and memoizes results (bit-identical)
 #
