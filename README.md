@@ -41,16 +41,20 @@ How it works, and why: [docs/design.md](docs/design.md).
 ## Quick start
 
 ```sh
-DTAOSTATS_NODE=ws://your-node:9944 docker compose up -d --build   # first build: 30-60 min (see Building)
+docker compose up -d --build      # first build: 30-60 min (see Building)
 docker compose logs -f
 ```
 
-The node is the only thing the container contacts at runtime; it needs no
-other network access (building the image needs the public `rust` and
-`debian` base images, the subtensor source from GitHub and crates from
-crates.io). For a node on the same host use
-`DTAOSTATS_NODE=ws://host.docker.internal:9944`; without `DTAOSTATS_NODE`
-the public endpoint `wss://entrypoint-finney.opentensor.ai:443` is used.
+It reads from a subtensor node on this host at port 9944 (reached from the
+container as `host.docker.internal:9944`); set `DTAOSTATS_NODE` for another
+one, for example `DTAOSTATS_NODE=wss://entrypoint-finney.opentensor.ai:443`.
+The node is the only thing the container contacts at runtime.
+
+Building the image downloads from these domains:
+
+- Docker Hub, for the `rust:1.89.0-bookworm` and `debian:bookworm-slim` base images: `registry-1.docker.io`, `auth.docker.io`, `production.cloudflare.docker.com`
+- GitHub, for the subtensor source and its git dependencies (mostly `RaoFoundation/polkadot-sdk`): `github.com` (cargo also tries `api.github.com` and does without it)
+- crates.io: `index.crates.io`, `static.crates.io`
 
 `./data/dtaostats.json` is rewritten (atomically) for every new finalized
 block. The tool runs as uid 1000 (`DTAOSTATS_UID`) when it can write
@@ -86,7 +90,7 @@ target/release/dtaostats-native --out data --loop    # one per block
 
 | option | env | default | |
 |---|---|---|---|
-| `--node` | `DTAOSTATS_NODE` | `wss://entrypoint-finney.opentensor.ai:443` | RPC endpoint (`ws`, `wss`, `http`, `https`) |
+| `--node` | `DTAOSTATS_NODE` | `wss://entrypoint-finney.opentensor.ai:443` (compose: `ws://host.docker.internal:9944`) | RPC endpoint (`ws`, `wss`, `http`, `https`) |
 | `--out` | `DTAOSTATS_OUT` | `data` | output directory |
 | `--loop` | `DTAOSTATS_LOOP=1` | off (on in compose) | a report for every new finalized block |
 | `--interval` | `DTAOSTATS_INTERVAL` | `12` | seconds between checks for a new block |

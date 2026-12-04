@@ -7,9 +7,10 @@ services:
     environment:
       # Runs as this uid when it can write ./data, otherwise as root.
       DTAOSTATS_UID: "${DTAOSTATS_UID:-1000}"
-      # Your own node is best: ws://host.docker.internal:9944 for a node on
-      # this host (see extra_hosts below).
-      DTAOSTATS_NODE: "${DTAOSTATS_NODE:-wss://entrypoint-finney.opentensor.ai:443}"
+      # The subtensor node (an archive node for best results). The default is
+      # a node on this host listening on port 9944 (see extra_hosts below);
+      # the public endpoint is wss://entrypoint-finney.opentensor.ai:443.
+      DTAOSTATS_NODE: "${DTAOSTATS_NODE:-ws://host.docker.internal:9944}"
       DTAOSTATS_LOOP: "1"
       DTAOSTATS_INTERVAL: "${DTAOSTATS_INTERVAL:-12}"
       DTAOSTATS_HORIZONS: "${DTAOSTATS_HORIZONS:-1,7,28}"
