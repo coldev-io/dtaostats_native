@@ -1093,8 +1093,7 @@ class RecordGolden(unittest.TestCase):
             golden = f.read()
         with open(os.path.join(REPO, "tests/golden.sh"), encoding="utf-8") as f:
             before = f.read()
-        self.assertEqual(golden, before.replace('(emit set 128, drained 0)"\n\ntotal=0',
-                                                f'(emit set 128, drained 0)\n{line}"\n\ntotal=0', 1))
+        self.assertEqual(golden, before.replace('drained 0)"\n\ntotal=0', f'drained 0)\n{line}"\n\ntotal=0', 1))
         fx = os.path.join(self.root, "tests/fixtures/golden3")
         self.assertEqual(sorted(os.listdir(fx)), ["child-501.json", "decls-counters.txt", "decls.txt", "seed-500.json"])
         for f in ("decls.txt", "decls-counters.txt"):
@@ -1105,7 +1104,7 @@ class RecordGolden(unittest.TestCase):
         self.assertIn("exists already", r2.stdout)
 
     def test_a_pinned_name_is_matched_as_text(self):
-        for name in ("golden1", "golden2"):
+        for name in ("golden1", "golden2", "golden498"):
             with self.subTest(name=name):
                 r = self.record("--name", name, "--decls-from", self.decls)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)

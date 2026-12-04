@@ -21,8 +21,11 @@ from test_loop import FIX, GOLDEN, Harness, fake_node, golden_seed, legacy, need
 
 import terms  # noqa: E402  (tools/loop is on the path through test_loop)
 
-# The candidate pins of tests/golden.sh: the terms must not move them.
-PINS = {"golden1": "6a52e26f4cc1", "golden2": "028e3f96d663"}
+# The golden fixtures of tests/golden.sh (the loop tests' two blocks at spec 497, and one at spec 498),
+# the size of each one's emit set, and their candidate pins: the terms must not move them.
+FIXTURES = dict(GOLDEN, golden498=9650300)
+EMIT_SET = {"golden1": 128, "golden2": 128, "golden498": 132}
+PINS = {"golden1": "6a52e26f4cc1", "golden2": "028e3f96d663", "golden498": "d8bdc491ea65"}
 P2_FILE = os.environ.get("P2_GOLDEN2_JSON")
 P2_SHA12 = "f82439ca9add"  # the Python program's file on the golden-2 block, at its commit 8c40dc8c0c49
 needs_p2 = unittest.skipUnless(P2_FILE and os.path.isfile(P2_FILE), "P2_GOLDEN2_JSON names no file")
@@ -185,7 +188,7 @@ def step(name):
     if name not in _STEPS:
         out = tempfile.mkdtemp(prefix=f"terms-{name}-", dir=os.environ.get("TMPDIR"))
         atexit.register(shutil.rmtree, out, True)
-        seed = os.path.join(FIX, name, f"seed-{GOLDEN[name]}.json")
+        seed = os.path.join(FIX, name, f"seed-{FIXTURES[name]}.json")
         # the seed's own spec, named as the node's (NATIVE_NODE_SPEC): the binary then takes a fixture
         # recorded before its runtime bump, as tests/golden.sh runs it
         env = dict(os.environ, NATIVE_NODE_SPEC=str(read_json(seed)["spec_version"]))
@@ -203,22 +206,23 @@ def step(name):
 
 @needs_bin
 class Step(unittest.TestCase):
-    def test_every_guard_holds_on_both_golden_blocks_and_the_candidate_pins_hold(self):
-        for name in GOLDEN:
+    def test_every_guard_holds_on_every_golden_block_and_the_candidate_pins_hold(self):
+        for name in FIXTURES:
             with self.subTest(name=name):
                 doc, sha, meta, cand = step(name)
+                k = EMIT_SET[name]
                 self.assertEqual(cand, PINS[name])
                 self.assertEqual(meta["terms_sha12"], sha)
-                self.assertEqual((doc["block_b"], doc["block_b1"]), (GOLDEN[name], GOLDEN[name] + 1))
+                self.assertEqual((doc["block_b"], doc["block_b1"]), (FIXTURES[name], FIXTURES[name] + 1))
                 self.assertEqual(doc["guards"]["hook_lines"], {"Running coinbase for block": "equal",
                                                                "Subnets to emit to": "equal",
                                                                "Subnet emissions": "equal"})
                 aoe = doc["guards"]["alpha_out_emission"]
-                self.assertEqual((aoe["checked"], aoe["equal"], aoe["differ"]), (128, 128, []))
+                self.assertEqual((aoe["checked"], aoe["equal"], aoe["differ"]), (k, k, []))
                 parts = doc["guards"]["etao_parts"]
-                self.assertEqual((parts["checked"], parts["equal"], parts["differ"]), (128, 128, []))
+                self.assertEqual((parts["checked"], parts["equal"], parts["differ"]), (k, k, []))
                 pva = doc["guards"]["pending_validator_alpha"]
-                self.assertEqual((pva["checked"], pva["equal"], pva["differ"]), (128, 128, []))
+                self.assertEqual((pva["checked"], pva["equal"], pva["differ"]), (k, k, []))
                 self.assertEqual(doc["guards"]["emission_shares"], {"hook_line": "equal", "emissions": "equal"})
                 # the only nulls: the gate of a row the hook gates no subnet
                 self.assertEqual(list(doc["null_reasons"]), ["gate_bits"])
@@ -233,13 +237,13 @@ class Step(unittest.TestCase):
                     self.assertLessEqual(int(r["validator_pending_rao"]), int(r["etao_rao"]["validator"]), n)
                     self.assertIsInstance(int(r["stake_base_rao"]), int)
                 self.assertTrue(any(int(r["validator_pending_rao"]) > 0 for r in doc["per_netuid"].values()))
-                # a row for every subnet of the seed but root; the 128 of the emit set are the ones
+                # a row for every subnet of the seed but root; the k of the emit set are the ones
                 # the hook pays, every other row is 0
-                seed = golden_seed(name)
+                seed = read_json(os.path.join(FIX, name, f"seed-{FIXTURES[name]}.json"))
                 self.assertEqual(sorted(map(int, doc["per_netuid"])), sorted(n for n in seed["netuids"] if n != 0))
-                self.assertEqual(len(doc["emit_set"]), 128)
+                self.assertEqual(len(doc["emit_set"]), k)
                 outside = {n: r for n, r in doc["per_netuid"].items() if int(n) not in doc["emit_set"]}
-                self.assertEqual(len(outside), len(doc["per_netuid"]) - 128)
+                self.assertEqual(len(outside), len(doc["per_netuid"]) - k)
                 for n, r in outside.items():
                     self.assertEqual((r["in_emit_set"], r["tao_emission_rao"], set(r["etao_rao"].values()),
                                       r["validator_pending_rao"]), (False, "0", {"0"}, "0"), n)

@@ -54,11 +54,13 @@ seed_spec() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])
 # values with no outside file; the log pin checks that the terms leave the runtime log as it was
 # (they run with the log off). A fixture with no line here is checked without them.
 STEP_PINS="golden1|1383b7a6933f|b3f44125af2b
-golden2|58cffabfb73f|d512f5ef15cf"
+golden2|58cffabfb73f|d512f5ef15cf
+golden498|2075b8a7db69|b61f169f77e2"
 
 # fixture | seed block B | candidate pin (sha12) | expected last line of verify.py
 FIXTURES="golden1|9632036|6a52e26f4cc1|PAIR B=9632036 128 of 128 subnets bit-equal on the 13 counters (emit set 128, drained 0)
-golden2|9631888|028e3f96d663|PAIR B=9631888 128 of 128 subnets bit-equal on the 13 counters (emit set 128, drained 0)"
+golden2|9631888|028e3f96d663|PAIR B=9631888 128 of 128 subnets bit-equal on the 13 counters (emit set 128, drained 0)
+golden498|9650300|d8bdc491ea65|PAIR B=9650300 132 of 132 subnets bit-equal on the 13 counters (emit set 132, drained 0)"
 
 total=0; passed=0
 while IFS='|' read -r name b pin want; do
