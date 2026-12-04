@@ -34,7 +34,7 @@ services:
       OUT_DIR: ${OUT_DIR:-/data}
       BIN: ${BIN:-/app/bin/dtaostats-native-s3}
       SIM_CMD:
-      # The forecast's step in blocks (default 1800; 1 = the exact engine, the verify mode).
+      # The forecast's step in blocks (default 360; 1 = the exact engine, the verify mode).
       FORECAST_STEP:
       SIM_MAX_SECONDS:
       POLL_SECONDS:

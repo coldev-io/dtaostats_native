@@ -29,8 +29,8 @@ empty value.)
                        simulation. Any other value = that command prefix, given the arguments a
                        simulate command takes, with --scenario none (one run, no forecast group
                        names; for tests and checks).
-  FORECAST_STEP        the forecast's step in blocks. Default 1800: the fast engine (--engine fast
-                       --step 1800), both scenarios in about 10 s on one core. 1 = the exact engine
+  FORECAST_STEP        the forecast's step in blocks. Default 360: the fast engine (--engine fast
+                       --step 360), both scenarios in about 60 s on one core. 1 = the exact engine
                        (the runtime's whole block hook every block; one scenario of four weeks took
                        1 h 46 min on one core): the verify mode.
   SIM_MAX_SECONDS      the wall-clock limit of one simulation run: a run still going after this many
@@ -96,7 +96,7 @@ DEFAULTS = {
     "OUT_DIR": "/data",
     "BIN": "/usr/local/bin/dtaostats-native-s3",
     "SIM_CMD": "",
-    "FORECAST_STEP": "1800",
+    "FORECAST_STEP": "360",
     "SIM_MAX_SECONDS": "21600",
     "POLL_SECONDS": "3",
     "MAX_CALLS_PER_BLOCK": "10",
@@ -146,7 +146,7 @@ class Config:
     max_calls: int = 0
     catchup_max_blocks: int = 100
     sim_max_seconds: int = 21600
-    forecast_step: int = 1800  # FORECAST_STEP: the forecast's step (1 = the exact engine)
+    forecast_step: int = 360  # FORECAST_STEP: the forecast's step (1 = the exact engine)
     forecast: bool = False  # True when SIM_CMD is empty: the simulation is the two-scenario forecast
     warnings: tuple = ()  # WARN lines the loop prints once at start
     choices: tuple = DEFAULT_CHOICES  # ((setting, value), ...) in CHOICES order
