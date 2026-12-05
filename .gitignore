@@ -1,0 +1,5 @@
+/.subtensor/
+/target/
+/data/*
+!/data/.gitkeep
+*.log
