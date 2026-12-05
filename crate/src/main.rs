@@ -274,13 +274,33 @@ fn main() {
         pallet_subtensor::Pallet::<Runtime>::block_step().expect("block_step failed");
         let mut rows = Vec::new();
         for (nu, _) in pallet_subtensor::SubnetAlphaOut::<Runtime>::iter() {
-            let tao_in = pallet_subtensor::SubnetTaoInEmission::<Runtime>::get(nu);
-            let alpha_in = pallet_subtensor::SubnetAlphaInEmission::<Runtime>::get(nu);
-            let alpha_out = pallet_subtensor::SubnetAlphaOutEmission::<Runtime>::get(nu);
-            let excess = pallet_subtensor::SubnetExcessTao::<Runtime>::get(nu);
-            let moving = pallet_subtensor::SubnetMovingPrice::<Runtime>::get(nu);
-            rows.push(format!(r#"{{"nu":{},"tao_in":{},"alpha_in":{},"alpha_out":{},"excess":{},"moving":{}}}"#,
-                u16::from(nu), u64::from(tao_in), u64::from(alpha_in), u64::from(alpha_out), u64::from(excess), moving.to_bits()));
+            // per-block emission that block_step produced (exact rao)
+            let te = u64::from(pallet_subtensor::SubnetTaoInEmission::<Runtime>::get(nu));
+            let aie = u64::from(pallet_subtensor::SubnetAlphaInEmission::<Runtime>::get(nu));
+            let aoe = u64::from(pallet_subtensor::SubnetAlphaOutEmission::<Runtime>::get(nu));
+            let ex = u64::from(pallet_subtensor::SubnetExcessTao::<Runtime>::get(nu));
+            // post-step pool state
+            let tao = u64::from(pallet_subtensor::SubnetTAO::<Runtime>::get(nu));
+            let ai = u64::from(pallet_subtensor::SubnetAlphaIn::<Runtime>::get(nu));
+            let ao = u64::from(pallet_subtensor::SubnetAlphaOut::<Runtime>::get(nu));
+            let mv = pallet_subtensor::SubnetMovingPrice::<Runtime>::get(nu);
+            let mv_bits = mv.to_bits();
+            let mv_f = { let x = mv.to_num::<f64>(); if x < 0.0 { 0.0 } else { x } };
+            // spot price via the swap pallet's own getter (native, exact)
+            let price = pallet_subtensor_swap::Pallet::<Runtime>::current_price(nu);
+            let px_bits = price.to_bits();
+            let px_f = price.to_num::<f64>();
+            let mech = pallet_subtensor::SubnetMechanism::<Runtime>::get(nu);
+            let elig = pallet_subtensor::FirstEmissionBlockNumber::<Runtime>::get(nu).is_some()
+                && pallet_subtensor::SubtokenEnabled::<Runtime>::get(nu)
+                && pallet_subtensor::NetworkRegistrationAllowed::<Runtime>::get(nu);
+            rows.push(format!(
+                r#"{{"nu":{},"price":{},"moving_price":{},"tao_in":{},"alpha_in":{},"alpha_out":{},"tao_in_emission":{},"alpha_in_emission":{},"alpha_out_emission":{},"chain_buy":{},"mechanism":{},"eligible":{},"raw":{{"te":{},"aie":{},"aoe":{},"ex":{},"mv_bits":{},"px_bits":{}}}}}"#,
+                u16::from(nu), px_f, mv_f,
+                tao as f64 / 1e9, ai as f64 / 1e9, ao as f64 / 1e9,
+                te as f64 / 1e9, aie as f64 / 1e9, aoe as f64 / 1e9, ex as f64 / 1e9,
+                mech, elig,
+                te, aie, aoe, ex, mv_bits, px_bits));
         }
         rows
     });

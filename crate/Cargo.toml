@@ -15,6 +15,7 @@ path = "src/main.rs"
 node-subtensor-runtime = { path = "../runtime", features = ["std"] }
 pallet-subtensor = { path = "../pallets/subtensor", features = ["std"] }
 subtensor-runtime-common = { path = "../common" }
+pallet-subtensor-swap = { path = "../pallets/swap", features = ["std"] }
 # Substrate primitives for the Externalities + storage.
 frame-system = { workspace = true, features = ["std"] }
 sp-core = { workspace = true, features = ["std"] }
