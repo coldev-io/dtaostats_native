@@ -46,6 +46,10 @@ mkdir -p out
 DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g) docker compose up -d
 ```
 
+(After a run as root, `./out` belongs to root: `sudo chown -R $(id -u):$(id -g) out`
+first. Until then the log says that the directory is not writable, every block; once it
+is, the files are written again without a restart.)
+
 Other places for the node:
 
 ```sh
