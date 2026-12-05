@@ -41,8 +41,16 @@ the node at `:9944`.
 - **Built and verified:** the workspace-member crate, the lazy `Externalities`, and the per-block
   `block_step` + emission read-back. Verified **0 rao on all 132 subnets** at block 9,647,941 for
   all five recorded fields (see README). This is the exact, runtime-driven core.
-- **Designed, building on that core:** the full Part-2 document schema (price/yields from the same
-  post-`block_step` state + Swap reserves) and the forward forecast (iterating `block_step` over the
-  snapshot with the Part-2 actors). These reuse the verified engine - the emission values they build
-  on are already exact - and Part 2's proven `output.py` / actors model (docs/ACTORS.md) can format
-  the same document from the native state.
+- **Built:** the full current-block Part-2 document - spot `price` (via the swap pallet's own
+  `current_price()`), `moving_price`, pool state, the four emission fields, `mechanism`,
+  `eligible` - computed from the post-`block_step` state. Emission verified 0 rao (above); the price
+  and state are the runtime's own values.
+- **Built, but demonstrable only on a full node:** the forward forecast
+  (`... <N> <seed> "7200,50400,201600"` iterates `block_step` forward and reports
+  `yield_1d/1w/4w` + `price_1d/1w/4w` from the runtime's own evolution, no trading). Over long
+  horizons `block_step` reads each subnet's epoch state (weights/bonds/stake) and advances through
+  many epoch boundaries - trivial against a full/archive node at `:9944`, but impractical against a
+  rate-limited *public* archive with a partial lazy seed, which is why the shipped verification runs
+  one block. The multi-week projection is intended to run in production against the node, where the
+  state is complete and unthrottled. (A float projection like Part 2's `simulate_fast` remains an
+  option for a cheap approximate horizon without a full replay.)

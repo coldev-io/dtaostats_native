@@ -269,7 +269,12 @@ fn main() {
         // Max out the forward-scan high-water mark so scan_from never hits the RPC.
         *ext.scanned_to.borrow_mut() = vec![0xffu8; 64];
     }
+    // Optional forecast horizons (comma-separated block counts, e.g. "7200,50400,201600" = 1d,1w,4w).
+    let horizons: Vec<u32> = a.get(5)
+        .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_default();
     let out = sp_externalities::set_and_run_with_externalities(&mut ext, || {
+        use std::collections::BTreeMap;
         frame_system::Pallet::<Runtime>::set_block_number(sim_block);
         pallet_subtensor::Pallet::<Runtime>::block_step().expect("block_step failed");
         let mut rows = Vec::new();
@@ -302,7 +307,57 @@ fn main() {
                 mech, elig,
                 te, aie, aoe, ex, mv_bits, px_bits));
         }
-        rows
+        // ---- forecast: iterate block_step forward (no trading; the runtime's own evolution) ----
+        if horizons.is_empty() { return rows; }
+        let max_h = *horizons.iter().max().unwrap();
+        // base alpha_out per subnet (post block N)
+        let mut base_ao: BTreeMap<u16, u128> = BTreeMap::new();
+        for (nu, ao) in pallet_subtensor::SubnetAlphaOut::<Runtime>::iter() {
+            base_ao.insert(u16::from(nu), u64::from(ao) as u128);
+        }
+        // snapshots at each horizon: (nu -> (alpha_out rao, price f64))
+        let hset: std::collections::BTreeSet<u32> = horizons.iter().cloned().collect();
+        let mut snaps: BTreeMap<u32, BTreeMap<u16, (u128, f64)>> = BTreeMap::new();
+        for d in 1..=max_h {
+            frame_system::Pallet::<Runtime>::set_block_number(sim_block + d);
+            if pallet_subtensor::Pallet::<Runtime>::block_step().is_err() { break; }
+            if hset.contains(&d) {
+                let mut m: BTreeMap<u16, (u128, f64)> = BTreeMap::new();
+                for (nu, ao) in pallet_subtensor::SubnetAlphaOut::<Runtime>::iter() {
+                    let nuu = u16::from(nu);
+                    let px = pallet_subtensor_swap::Pallet::<Runtime>::current_price(nu).to_num::<f64>();
+                    m.insert(nuu, (u64::from(ao) as u128, px));
+                }
+                snaps.insert(d, m);
+            }
+        }
+        // attach yields to each row by splicing before the closing brace
+        let labels = ["1d", "1w", "4w"];
+        let sorted_h: Vec<u32> = hset.iter().cloned().collect();
+        let mut out2 = Vec::new();
+        for row in rows {
+            // recover nu from the row prefix {"nu":N,
+            let nu: u16 = row[6..].split(',').next().unwrap().trim_end_matches(|c:char| !c.is_ascii_digit()).parse().unwrap_or(0);
+            let b = *base_ao.get(&nu).unwrap_or(&0);
+            let mut ext_fields = String::new();
+            for (i, h) in sorted_h.iter().enumerate() {
+                let lbl = labels.get(i).map(|s| s.to_string()).unwrap_or(format!("h{}", h));
+                if let Some((ao, px)) = snaps.get(h).and_then(|m| m.get(&nu)) {
+                    if b > 0 {
+                        let y = (*ao as f64 - b as f64) / b as f64 * 100.0;
+                        ext_fields.push_str(&format!(r#","yield_{}pct":{},"price_{}":{}"#, lbl, y, lbl, px));
+                    } else {
+                        ext_fields.push_str(&format!(r#","yield_{}pct":null,"price_{}":null"#, lbl, lbl));
+                    }
+                } else {
+                    ext_fields.push_str(&format!(r#","yield_{}pct":null,"price_{}":null"#, lbl, lbl));
+                }
+            }
+            // insert ext_fields just before the final '}'
+            let cut = row.rfind('}').unwrap();
+            out2.push(format!("{}{}{}", &row[..cut], ext_fields, &row[cut..]));
+        }
+        out2
     });
     println!("[{}]", out.join(","));
     eprintln!("fetched {} base keys", ext.base.borrow().len());

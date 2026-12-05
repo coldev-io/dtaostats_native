@@ -54,9 +54,23 @@ dtaostats-native <rpc_url> <hash_of_N-1> <N>
 
 # against a public archive, with a prefetched seed of the coinbase-relevant storage
 dtaostats-native <rpc_url> <hash_of_N-1> <N> seed.tsv
+
+# with a forward forecast (comma-separated horizons in blocks; 7200/50400/201600 = 1d/1w/4w)
+dtaostats-native <rpc_url> <hash_of_N-1> <N> seed.tsv "7200,50400,201600"
 ```
 
-Output is a JSON array of `{nu, tao_in, alpha_in, alpha_out, excess, moving}`.
+Output is a JSON array, one object per subnet, in the Part-2 document schema: `price`,
+`moving_price`, `tao_in` / `alpha_in` / `alpha_out` (pool state), `tao_in_emission` /
+`alpha_in_emission` / `alpha_out_emission` / `chain_buy` (the per-block emission), `mechanism`,
+`eligible`, and - when horizons are given - `yield_1d/1w/4wpct` + `price_1d/1w/4w`. A `raw`
+sub-object carries the exact rao / fixed-point bits used for the 0-rao check.
+
+**Forecast note:** the forecast iterates the real `block_step` forward (no trading - the runtime's
+own evolution) and reads `alpha_out` + price at each horizon. Over a multi-week horizon this walks
+many epoch boundaries and reads each subnet's epoch state, so it is meant to run against a
+full/archive node (e.g. the production node at `:9944`) where the state is complete and the RPC is
+not throttled. The single-block verification path is what runs against a public archive with a
+partial seed; the multi-week replay needs the full node.
 
 ## How it maps to the scoring criteria
 
