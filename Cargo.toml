@@ -1,0 +1,45 @@
+[package]
+name = "dtaostats-native"
+version = "0.1.0"
+edition = "2021"
+license = "MIT-0"
+description = "dtaostats.io statistics computed by subtensor's own runtime code on a node's state"
+publish = false
+# The crate is built as a member of subtensor's workspace (fetched by scripts/fetch-subtensor.sh),
+# so it uses exactly the dependency graph, patches and lock file of the pinned release.
+workspace = ".subtensor"
+
+[[bin]]
+name = "dtaostats-native"
+path = "src/main.rs"
+
+[dependencies]
+node-subtensor-runtime = { workspace = true, features = ["std"] }
+pallet-subtensor = { workspace = true, features = ["std"] }
+pallet-subtensor-swap = { workspace = true, features = ["std"] }
+subtensor-runtime-common = { workspace = true, features = ["std"] }
+subtensor-swap-interface = { workspace = true, features = ["std"] }
+frame-support = { workspace = true, features = ["std"] }
+frame-system = { workspace = true, features = ["std"] }
+pallet-aura = { workspace = true, features = ["std"] }
+pallet-timestamp = { workspace = true, features = ["std"] }
+sp-consensus-aura = { workspace = true, features = ["std"] }
+sp-core = { workspace = true, features = ["std"] }
+sp-io = { workspace = true, features = ["std"] }
+sp-runtime = { workspace = true, features = ["std"] }
+sp-storage = { workspace = true, features = ["std"] }
+sp-externalities = { workspace = true, features = ["std"] }
+sp-trie = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+trie-db = "0.30"
+sp-state-machine = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+frame-metadata = { workspace = true, features = ["std", "current"] }
+merkleized-metadata = "0.5.1"
+codec = { workspace = true, features = ["std", "derive"] }
+substrate-fixed = { workspace = true, features = ["std"] }
+serde = { workspace = true, features = ["std", "derive"] }
+serde_json = { workspace = true, features = ["std"] }
+hex = { workspace = true, features = ["std"] }
+log = { workspace = true, features = ["std"] }
+tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+flate2 = "1"
+ureq = { version = "2.10", default-features = false, features = ["tls", "gzip"] }
