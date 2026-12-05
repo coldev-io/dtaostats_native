@@ -32,9 +32,11 @@ upgrades**.
   kept live (oracle held, validator weights held, root selling per the chain rule, registrations
   off) - the same actors model as Part 2 (docs/ACTORS.md), here enforced by replaying the runtime.
 
-**Build:** native only (`SKIP_WASM_BUILD=1`); feasibility proven on the build host (pallet-subtensor
-std build: ~11 min, 2 GB target). `docker-compose` builds the workspace member and runs it against
-the node at `:9944`.
+**Build:** native only (`SKIP_WASM_BUILD=1`), as a member of the subtensor workspace so it reuses
+the workspace's dependency build; the full cold build of the runtime is the usual multi-minute
+substrate compile, after which a change to this crate relinks in well under a minute. Verified on
+the build host against the live chain's recorded state (see README). It connects only to the RPC
+URL passed on the command line (the node at `:9944` in production); nothing else leaves the host.
 
 ## Status (what is built vs. designed)
 
