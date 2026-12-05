@@ -33,10 +33,17 @@ machine (an archive node is ideal), and the resources below; ~1 GB of disk for t
 cache.
 
 ```sh
-mkdir -p out
-export DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g)
 docker compose up -d                  # follows ws://host.docker.internal:9944 (the host's port 9944)
 docker compose logs -f dtaostats
+```
+
+That is all it needs. By default the container runs as root, so `./out` (which docker
+creates, owned by root) is writable, and the output files belong to root. To run it
+unprivileged, with the files owned by you:
+
+```sh
+mkdir -p out
+DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g) docker compose up -d
 ```
 
 Other places for the node:
@@ -91,8 +98,7 @@ Without a node of your own, the `node` profile starts a subtensor lite node (off
 image, warp sync over p2p) next to dtaostats:
 
 ```sh
-mkdir -p out
-DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g) NODE_URL=ws://node:9944 docker compose --profile node up -d
+NODE_URL=ws://node:9944 docker compose --profile node up -d
 docker compose logs -f dtaostats
 ```
 
@@ -244,7 +250,7 @@ Settings (environment or `.env`):
 | `DTAOSTATS_ACTORS` | `oracle,weights` | non-trading actors that keep acting in the forecast (Actors in the forecast); `all` adds registrations, `none` = runtime hooks only |
 | `DTAOSTATS_TAO_USD` | empty (last feed) | TAO/USD price the simulated oracle feeds, in US dollars |
 | `DTAOSTATS_OUT_DIR` | `./out` | where the JSON/CSV are written on the host |
-| `DTAOSTATS_UID` / `DTAOSTATS_GID` | `1000` | user the container runs as; the output files belong to it |
+| `DTAOSTATS_UID` / `DTAOSTATS_GID` | `0` (root) | user the container runs as; the output files belong to it. Set both (`id -u`, `id -g`) to run unprivileged, after `mkdir -p out` |
 | `DTAOSTATS_CPUS` | `0` (no limit) | cores the container may use |
 | `DTAOSTATS_MEM_LIMIT` | `10g` | memory limit of the container (Resources) |
 | `DTAOSTATS_PORT` | `8083` | nginx port (profile `web`) |

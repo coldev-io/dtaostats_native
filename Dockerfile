@@ -25,8 +25,8 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/dtaostats-native /usr/local/bin/
-# Compose runs the container as the host user (DTAOSTATS_UID): the state cache volume,
-# created from this directory, must be writable for any uid.
+# Compose runs the container as root or, with DTAOSTATS_UID set, as that user: the state
+# cache volume, created from this directory, must be writable for any uid.
 RUN mkdir -p /cache && chmod 1777 /cache
 WORKDIR /work
 ENTRYPOINT ["dtaostats-native"]

@@ -49,8 +49,10 @@ services:
     # No depends_on: the node is the host's own (default) or the opt-in bundled one.
     # Until a node answers, serve retries with backoff.
     command: ["serve"]
-    # The output files belong to this user: DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g).
-    user: "${DTAOSTATS_UID:-1000}:${DTAOSTATS_GID:-1000}"
+    # Root inside the container by default, so that ./out (created by docker, owned by
+    # root) is writable after a bare `docker compose up -d`. To run unprivileged and own
+    # the files: mkdir -p out, then set DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g).
+    user: "${DTAOSTATS_UID:-0}:${DTAOSTATS_GID:-0}"
     # The default NODE_URL reaches a node listening on port 9944 of this machine through the
     # host gateway; the node must then accept RPC from the docker bridge (--rpc-external,
     # or bind 0.0.0.0). A node bound to 127.0.0.1 only: uncomment network_mode below,

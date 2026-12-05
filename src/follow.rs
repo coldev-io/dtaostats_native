@@ -504,8 +504,9 @@ fn publish(ext: &mut Ext, block_hash: H256, slot: &Mutex<ForecastSlot>, output: 
     match output.write(&doc) {
         Ok(()) => log::info!("#{}: metrics in {:.0?}", snapshot.block, t.elapsed()),
         Err(e) if e.contains("Permission denied") => log::error!(
-            "#{}: {e}: the output directory must be writable for uid {} (docker compose: run with \
-             DTAOSTATS_UID=$(id -u) DTAOSTATS_GID=$(id -g), see README)",
+            "#{}: {e}: the output directory must be writable for uid {} (docker compose: \
+             DTAOSTATS_UID and DTAOSTATS_GID must name a user that may write there, or leave \
+             both unset to run as root; see README)",
             snapshot.block,
             current_uid()
         ),
