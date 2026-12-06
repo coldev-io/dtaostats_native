@@ -1,0 +1,26 @@
+# docker compose up -d     -> builds the image (first time ~5-10 min) and follows your node.
+services:
+  dtaostats-native:
+    build:
+      context: .
+      args:
+        SUBTENSOR_TAG: ${SUBTENSOR_TAG:-}
+    image: dtaostats-native:local
+    container_name: dtaostats-native
+    restart: unless-stopped
+    # The node on the Docker host (it must listen on an address the container can reach, e.g.
+    # --rpc-external, or use `network_mode: host` below with NODE_URL=ws://127.0.0.1:9944).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # network_mode: host
+    environment:
+      NODE_URL: ${NODE_URL:-ws://host.docker.internal:9944}
+      OUT_DIR: /data
+      HORIZON_DAYS: ${HORIZON_DAYS:-1,7,28}
+      ALPHA_OUT: ${ALPHA_OUT:-site}
+      FORECAST: ${FORECAST:-on}
+      KEEP_BLOCKS: ${KEEP_BLOCKS:-7200}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    user: "${UID:-1000}:${GID:-1000}"
+    volumes:
+      - ${DATA_DIR:-./data}:/data
