@@ -1,0 +1,270 @@
+{
+  "spec_version": 498,
+  "runtime_source": "https://github.com/RaoFoundation/subtensor/tree/24df82f16984c684f0380344c27c3715995cb1dd",
+  "globals": {
+    "timestamp": {
+      "pallet": "Timestamp",
+      "storage": "Now",
+      "codec": "u64",
+      "default": 0
+    },
+    "root_tao": {
+      "pallet": "SubtensorModule",
+      "storage": "SubnetTAO",
+      "codec": "token",
+      "default": 0,
+      "map": "Identity",
+      "arg": 0
+    },
+    "total_issuance": {
+      "pallet": "SubtensorModule",
+      "storage": "TotalIssuance",
+      "codec": "token"
+    },
+    "tao_weight": {
+      "pallet": "SubtensorModule",
+      "storage": "TaoWeight",
+      "codec": "weight",
+      "default": 0.05267697438728329
+    },
+    "moving_alpha": {
+      "pallet": "SubtensorModule",
+      "storage": "SubnetMovingAlpha",
+      "codec": "i96f32",
+      "default": 2.9997900128364563e-06
+    },
+    "gate_rank": {
+      "pallet": "SubtensorModule",
+      "storage": "EmissionBarRank",
+      "codec": "u16",
+      "default": 32
+    },
+    "gate_bar": {
+      "pallet": "SubtensorModule",
+      "storage": "EmissionGateBar",
+      "codec": "u64f64",
+      "default": 0
+    },
+    "gate_quantile": {
+      "pallet": "SubtensorModule",
+      "storage": "EmissionBarQuantile",
+      "codec": "u64f64",
+      "default": 0.8
+    },
+    "gate_exponent": {
+      "pallet": "SubtensorModule",
+      "storage": "EmissionGateExponent",
+      "codec": "u64f64",
+      "default": 3
+    },
+    "default_block_emission": {
+      "pallet": "SubtensorModule",
+      "storage": "_DefaultBlockEmissionConstant",
+      "codec": "token",
+      "default": 1,
+      "constant": true
+    },
+    "default_validator_share": {
+      "pallet": "SubtensorModule",
+      "storage": "_DefaultValidatorShareConstant",
+      "codec": "u64f64",
+      "default": 0.4100022888532845,
+      "constant": true
+    },
+    "gamma_enabled": {
+      "pallet": "SubtensorModule",
+      "storage": "GammaEnabled",
+      "codec": "bool",
+      "default": false
+    },
+    "oracle_valid": {
+      "pallet": "SubtensorModule",
+      "storage": "TaoUsdPrice",
+      "codec": "oracle",
+      "default": null
+    }
+  },
+  "subnets": {
+    "tao": {
+      "pallet": "SubtensorModule",
+      "storage": "SubnetTAO",
+      "codec": "token",
+      "default": 0,
+      "map": "Identity"
+    },
+    "alpha_in": {
+      "pallet": "SubtensorModule",
+      "storage": "SubnetAlphaIn",
+      "codec": "token",
+      "default": 0,
+      "map": "Identity"
+    },
+    "alpha_out": {
+      "pallet": "SubtensorModule",
+      "storage": "SubnetAlphaOut",
+      "codec": "token",
+      "default": 0,
+      "map": "Identity"
+    },
+    "protocol_alpha": {
+      "pallet": "SubtensorModule",
+      "storage": "SubnetProtocolAlpha",
+      "codec": "token",
+      "default": 0,
+      "map": "Identity"
+    },
+    "total_staked": {
+      "pallet": "SubtensorModule",
+      "storage": "TotalAlphaStaked",
+      "codec": "token",
+      "default": 0,
+      "map": "Identity"
+    },
+    "moving_price": {
+      "pallet": "SubtensorModule",
+      "storage": "SubnetMovingPrice",
+      "codec": "i96f32",
+      "default": 0,
+      "map": "Identity"
+    },
+    "miner_burned": {
+      "pallet": "SubtensorModule",
+      "storage": "MinerBurned",
+      "codec": "u96f32",
+      "default": 0,
+      "map": "Identity"
+    },
+    "first_emission": {
+      "pallet": "SubtensorModule",
+      "storage": "FirstEmissionBlockNumber",
+      "codec": "u64",
+      "default": null,
+      "map": "Identity"
+    },
+    "mechanism": {
+      "pallet": "SubtensorModule",
+      "storage": "SubnetMechanism",
+      "codec": "u16",
+      "default": 0,
+      "map": "Identity"
+    },
+    "subtoken_enabled": {
+      "pallet": "SubtensorModule",
+      "storage": "SubtokenEnabled",
+      "codec": "bool",
+      "default": false,
+      "map": "Identity"
+    },
+    "registration_allowed": {
+      "pallet": "SubtensorModule",
+      "storage": "NetworkRegistrationAllowed",
+      "codec": "bool",
+      "default": true,
+      "map": "Identity"
+    },
+    "emission_enabled": {
+      "pallet": "SubtensorModule",
+      "storage": "SubnetEmissionEnabled",
+      "codec": "bool",
+      "default": true,
+      "map": "Identity"
+    },
+    "weights": {
+      "pallet": "SubtensorModule",
+      "storage": "SubnetEmissionWeights",
+      "codec": "weights",
+      "default": [
+        0,
+        0,
+        0.179995422293431,
+        0.4100022888532845,
+        0.4100022888532845
+      ],
+      "map": "Identity"
+    },
+    "gamma_shares": {
+      "pallet": "SubtensorModule",
+      "storage": "SubnetGammaEmission",
+      "codec": "gamma",
+      "default": [],
+      "map": "Identity"
+    },
+    "pending_gamma": {
+      "pallet": "SubtensorModule",
+      "storage": "PendingGammaEmission",
+      "codec": "token",
+      "default": 0,
+      "map": "Identity"
+    },
+    "gamma_enabled": {
+      "pallet": "SubtensorModule",
+      "storage": "SubnetGammaEnabled",
+      "codec": "bool",
+      "default": false,
+      "map": "Identity"
+    },
+    "ema_halving_blocks": {
+      "pallet": "SubtensorModule",
+      "storage": "EMAPriceHalvingBlocks",
+      "codec": "u64",
+      "default": 201600,
+      "map": "Identity"
+    },
+    "recycle_or_burn": {
+      "pallet": "SubtensorModule",
+      "storage": "RecycleOrBurn",
+      "codec": "bool",
+      "default": false,
+      "map": "Identity"
+    },
+    "tempo": {
+      "pallet": "SubtensorModule",
+      "storage": "Tempo",
+      "codec": "u16",
+      "default": 360,
+      "map": "Identity"
+    },
+    "quote_weight": {
+      "pallet": "Swap",
+      "storage": "SwapBalancer",
+      "codec": "perquintill",
+      "default": 0.5,
+      "map": "Twox64Concat"
+    },
+    "tao_reservoir": {
+      "pallet": "Swap",
+      "storage": "BalancerTaoReservoir",
+      "codec": "token",
+      "default": 0,
+      "map": "Twox64Concat"
+    },
+    "alpha_reservoir": {
+      "pallet": "Swap",
+      "storage": "BalancerAlphaReservoir",
+      "codec": "token",
+      "default": 0,
+      "map": "Twox64Concat"
+    },
+    "fee_rate": {
+      "pallet": "Swap",
+      "storage": "FeeRate",
+      "codec": "u16",
+      "default": 33,
+      "map": "Twox64Concat"
+    },
+    "alpha_burned": {
+      "pallet": "AlphaAssets",
+      "storage": "AlphaBurned",
+      "codec": "token",
+      "default": 0,
+      "map": "Twox64Concat"
+    },
+    "tracked_issuance": {
+      "pallet": "AlphaAssets",
+      "storage": "TotalAlphaIssuance",
+      "codec": "token",
+      "default": 0,
+      "map": "Twox64Concat"
+    }
+  }
+}

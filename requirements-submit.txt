@@ -1,0 +1,5 @@
+# Submission-only compatibility environment for the unchanged upstream script.
+# Tested with Python 3.12. The applications do not import these packages.
+bittensor==9.12.2
+async-substrate-interface==1.6.4
+websockets==15.0.1

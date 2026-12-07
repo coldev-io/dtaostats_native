@@ -1,0 +1,15 @@
+services:
+  simulator:
+    build: .
+    environment:
+      SUBTENSOR_ENDPOINT: ${SUBTENSOR_ENDPOINT:-https://archive.chain.opentensor.ai:443}
+    volumes:
+      - stats:/app/output
+      - cache:/app/cache
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+volumes:
+  stats:
+  cache:
