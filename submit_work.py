@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 
 def prepare(root, args):
@@ -29,6 +30,43 @@ def prepare(root, args):
             "netuid": args.netuid, "network": args.network, "hash": args.hash,
             "payload_type": "Raw40", "deadline_block": args.deadline,
             "wait_for_finalization": True, "dry_run": args.dry_run}
+
+
+def decode_commitment(registration):
+    """Strictly read the Raw40 payload from either SDK storage result shape."""
+    registration = getattr(registration, "value", registration)
+    fields = registration["info"]["fields"]
+    if len(fields) != 1 or len(fields[0]) != 1 or set(fields[0][0]) != {"Raw40"}:
+        raise ValueError("Expected exactly one Raw40 commitment field")
+    payload = fields[0][0]["Raw40"]
+    if len(payload) == 1 and isinstance(payload[0], (bytes, list, tuple)):
+        payload = payload[0]
+    raw = bytes(payload)
+    if len(raw) != 40:
+        raise ValueError("Expected exactly 40 commitment bytes")
+    recorded = raw.decode("ascii")
+    if not re.fullmatch(r"[0-9a-f]{40}", recorded):
+        raise ValueError("Commitment is not a full lowercase Git hash")
+    return int(registration["block"]), recorded
+
+
+def verify_finalized(substrate, netuid, hotkey, expected, attempts=20):
+    # Public RPC endpoints can briefly serve a finalized head behind the
+    # transaction receipt. Retry reads only; never resubmit a signed transaction.
+    observed = None
+    for attempt in range(attempts):
+        finalized_hash = substrate.get_chain_finalised_head()
+        registration = substrate.query(module="Commitments", storage_function="CommitmentOf",
+            params=[netuid, hotkey], block_hash=finalized_hash)
+        if getattr(registration, "value", registration) is not None:
+            committed_at, recorded = decode_commitment(registration)
+            observed = {"commitment_block": committed_at, "hash": recorded,
+                        "finalized_head_hash": finalized_hash}
+            if recorded == expected:
+                return observed
+        if attempt + 1 < attempts:
+            time.sleep(3)
+    raise RuntimeError(f"Finalized readback differs; inspect the chain before retrying: {observed}")
 
 
 def main(argv=None):
@@ -69,17 +107,15 @@ def main(argv=None):
                 wait_for_inclusion=True, wait_for_finalization=True, period=32)
             if not success:
                 raise RuntimeError("Publisher did not report success; inspect the chain before retrying")
-            uid = st.get_uid_for_hotkey_on_subnet(hotkey_ss58=plan["hotkey"], netuid=args.netuid)
-            recorded = st.get_commitment(netuid=args.netuid, uid=uid)
-            if recorded != args.hash:
-                raise RuntimeError("Finalized readback differs; inspect the chain before retrying")
-            registration = st.substrate.query(module="Commitments", storage_function="CommitmentOf",
-                params=[args.netuid, plan["hotkey"]]).value
-            committed_at = int(registration["block"])
+            # get_commitment() first downloads a metagraph using a legacy runtime
+            # API incompatible with runtime 498's NetUid wrapper. Query storage
+            # directly at the finalized head, and accept plain or ScaleObj results.
+            receipt = verify_finalized(st.substrate, args.netuid, plan["hotkey"], args.hash)
+            committed_at = receipt["commitment_block"]
             if committed_at >= args.deadline:
                 raise RuntimeError(f"Commitment finalized but was included too late, at {committed_at}")
             print(json.dumps({"finalized": True, "readback_matches": True,
-                              "commitment_block": committed_at, "hash": recorded}))
+                              **receipt}))
         return 0
     except Exception as error:
         print(f"Submission failed: {error}", file=sys.stderr)

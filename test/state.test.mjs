@@ -1,11 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { schema, keyFor, decode, metrics, price } from '../src/state.mjs';
+import { schema, schemaFor, capture, keyFor, decode, metrics, price } from '../src/state.mjs';
 import { CachedProvider } from '../src/provider.mjs';
 import { attachReturns, compactAt, decodeStake, validatePositions } from '../src/positions.mjs';
 
 const snapshot=JSON.parse(await readFile(new URL('../examples/snapshot-9631241.json',import.meta.url),'utf8'));
+
+test('runtime dispatch supports audited versions and rejects unknown versions before reading storage',async()=>{
+  for(const version of [497,498])assert.equal(schemaFor(version).spec_version,version);
+  for(const version of [496,499,'498'])assert.throws(()=>schemaFor(version),/Unsupported runtime/);
+  await assert.rejects(capture({runtimeVersion:{specName:'node-subtensor',specVersion:499}},{}),/Unsupported runtime/);
+  await assert.rejects(capture({runtimeVersion:{specName:'other',specVersion:498}},{}),/Unsupported runtime/);
+});
+test('runtime 498 fixture decodes every aggregate field for all 134 subnets',async()=>{
+  const s=JSON.parse(await readFile(new URL('../examples/snapshot-9671240.json',import.meta.url),'utf8'));
+  const spec=schemaFor(s.source.spec_version);assert.equal(s.subnets.length,134);
+  for(const [target,netuid,fields] of [[s.globals,undefined,spec.globals],...s.subnets.map(x=>[x,x.netuid,spec.subnets])]){
+    for(const [name,field] of Object.entries(fields)){
+      const actual=field.constant?field.default:decode(s.raw_storage[keyFor(field,netuid)],field);
+      assert.deepEqual(actual,name==='timestamp'?s.source.timestamp*1000:target[name],`${netuid}/${name}`);
+    }
+  }
+});
 
 test('Substrate key and live SN72 price agree with the Python fixture',()=>{
   assert.equal(keyFor(schema.subnets.tao,72),'0x658faa385070e074c85bf6b568cf05557a57dce016211512d1700561066b85a34800');

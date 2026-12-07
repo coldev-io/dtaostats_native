@@ -49,7 +49,7 @@ def main(argv=None):
                   "commit": git("rev-parse", "HEAD") if not status else None,
                   "chain_submission_performed": False,
                   "remaining_checks": ["Hotkey currently registered on SN72", "Commitment finalized before deadline",
-                                       "On-chain commitment matches this exact Git hash", "Reveal PR within 24h after deadline; keep PR unchanged"]}
+                                       "On-chain commitment matches this exact Git hash", "After on-chain commitment, publish PR no later than 24h after deadline; keep PR unchanged"]}
         print(json.dumps(result, indent=2))
         return 0
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:

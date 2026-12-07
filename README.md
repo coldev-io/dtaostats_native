@@ -9,7 +9,7 @@ Node **24+**:
 ```bash
 npm ci --ignore-scripts
 npm test
-node src/main.mjs --block 9631241 --blocks 360
+node src/main.mjs --block 9671240 --blocks 360
 ```
 
 Docker:
@@ -36,11 +36,11 @@ Output files:
 
 The fork starts from the actual on-chain code and state. No balances, rewards, authorities, or weights are rewritten. Timestamp inherents are created by Chopsticks. No discretionary transactions, new oracle updates, drand feeds, or queued cross-chain messages are injected; existing on-chain scheduled calls and hooks still execute. Signature mocking is disabled.
 
-Runtime 497 imports custom BLS host functions that Chopsticks does not implement. The executor permits these imports at instantiation; **calling an unresolved function traps**. It does not substitute a successful BLS result. A state whose execution needs an unsupported host call must fail and requires extending the executor. The runner does not claim that every possible Subtensor state is supported.
+Runtimes 497 and 498 import custom BLS host functions that Chopsticks does not implement. The executor permits these imports at instantiation; **calling an unresolved function traps**. It does not substitute a successful BLS result. A state whose execution needs an unsupported host call must fail and requires extending the executor. The runner does not claim that every possible Subtensor state is supported.
 
 The executed Wasm SHA-256, source block/hash, genesis hash, spec version, final block/hash, requested horizon, elapsed time and RPC statistics are included in output. The fork follows the starting runtime and any upgrades already scheduled in its state; no unknown future release is injected.
 
-The aggregate extractor currently validates runtime **497**. On a new version, review storage names, types/defaults and the getter definitions in `src/runtime-497.json`, add fixtures and run parity checks. This is a small explicit compatibility surface; there is no long-lived chain fork to merge.
+The aggregate extractor supports audited runtimes **497 and 498** using version-specific schemas in `src/runtime-497.json` and `src/runtime-498.json`. Unknown versions fail before storage decoding. For a new version, review storage names, types/defaults and getter definitions, add a versioned schema and fixtures, and run parity checks. This is a small explicit compatibility surface; there is no long-lived chain fork to merge.
 
 For actual reference-position returns, supply `--positions positions.json`. The file is an array of `{ "netuid": 72, "hotkey": "PUBLIC_SS58_OR_HEX", "coldkey": "PUBLIC_SS58_OR_HEX" }` records, at most one per subnet. The runner invokes `StakeInfoRuntimeApi_get_stake_info_for_hotkey_coldkey_netuid` inside the Wasm at both endpoints. It retains exact stake amounts as base-unit strings, then computes position growth and combined price return. Zero initial stake produces no invented yield. Existing direct owner/miner deposits or scheduled transfers into a selected position are included, so choose an ordinary delegator position to observe passive stake growth.
 
@@ -52,6 +52,6 @@ The output can be opened directly in the Part 1 frontend. For a numerical compar
 
 `npm test` checks storage key compatibility, malformed decoding, data units and read-only RPC behavior. Full-runtime smoke tests use a fixed real block and verify block advancement. End-to-end results and measured limits are recorded in `VALIDATION.md`; no four-week speed claim should be inferred from a short smoke run.
 
-The public hotkey is in `coldev.json`. Preserve `LICENSE`, run `python3 tools/preflight.py`, then commit the final files and use the SDK-compatible `submit_work.py` in a compatible SDK environment to commit the exact 40-character hash before block **9680000**. Verify finalization and readback. Reveal the code and PR after the deadline and within 24 hours, then keep the PR unchanged until evaluation. This repository performs no live-chain registration, signing or submission during simulation.
+The public hotkey is in `coldev.json`. Preserve `LICENSE`, run `python3 tools/preflight.py`, then commit the final files and use the SDK-compatible `submit_work.py` in a compatible SDK environment to commit the exact 40-character hash before block **9680000**. Verify finalization and readback. After the on-chain commitment, publish the code and PR no later than 24 hours after the deadline, then keep the PR unchanged until evaluation. This repository performs no live-chain registration, signing or submission during simulation.
 
-The original submission script is retained in `tools/upstream_submit_work.py`. The compatible `submit_work.py` preserves its UTF-8 Raw40 payload and whitelist, adds an offline `--dry-run`, checks a clean exact-HEAD checkout, waits for finalization and verifies the stored hash and commitment block. Install `requirements-submit.lock` in a separate Python 3.12 environment. The unsigned Raw40 call was successfully encoded against live Finney metadata; no signed submission was sent.
+The original submission script is retained in `tools/upstream_submit_work.py`. The compatible `submit_work.py` preserves its UTF-8 Raw40 payload and whitelist, adds an offline `--dry-run`, checks a clean exact-HEAD checkout, waits for finalization and verifies the stored hash and commitment block. Install `requirements-submit.lock` in a separate Python 3.12 environment. The Raw40 call was successfully encoded against live Finney metadata. Live submission is a separate, explicit signing command; the application and tests never submit transactions.

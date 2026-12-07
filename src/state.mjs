@@ -1,7 +1,13 @@
 import { readFile } from 'node:fs/promises';
 import { blake2AsU8a, xxhashAsU8a } from '@polkadot/util-crypto';
 
-export const schema=JSON.parse(await readFile(new URL('runtime-497.json',import.meta.url),'utf8'));
+const schemas=new Map(await Promise.all([497,498].map(async version=>[version,
+  JSON.parse(await readFile(new URL(`runtime-${version}.json`,import.meta.url),'utf8'))])));
+export function schemaFor(version) {
+  if(!schemas.has(version))throw new Error(`Unsupported runtime version ${version}; review and validate the schema first`);
+  return schemas.get(version);
+}
+export const schema=schemaFor(498);
 export const prefix=(pallet,storage)=>Buffer.concat([Buffer.from(xxhashAsU8a(pallet,128)),Buffer.from(xxhashAsU8a(storage,128))]);
 export function keyFor(field,netuid) {
   let key=prefix(field.pallet,field.storage);
@@ -40,7 +46,8 @@ export function decode(raw,field) {
 
 export async function capture(head,source) {
   const version=await head.runtimeVersion;
-  if(version.specName!=='node-subtensor'||version.specVersion!==schema.spec_version)throw new Error(`Unsupported runtime ${version.specName}/${version.specVersion}`);
+  if(version.specName!=='node-subtensor')throw new Error(`Unsupported runtime ${version.specName}/${version.specVersion}`);
+  const schema=schemaFor(version.specVersion);
   const networkPrefix='0x'+prefix('SubtensorModule','NetworksAdded').toString('hex');
   let startKey,networkKeys=[];
   for(let page=0;page<1024;page++) {
